@@ -1,0 +1,18 @@
+[package]
+name = "automater-voice-models"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Voice model data shared by Automater apps: the voice-models.json pointer, the default models directory, the model catalog and the model downloader."
+publish = false
+
+[dependencies]
+anyhow = "1"
+bzip2 = "0.6"
+dunce = "1"
+reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+time = { version = "0.3", features = ["formatting", "parsing"] }

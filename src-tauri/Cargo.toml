@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "automater-mini"
+version = "0.1.0"
+description = "Automater Mini: hotkey dictation and agents that talk back, on your own hardware"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+# The `_lib` suffix keeps the lib name distinct from the bin name (Windows link
+# conflict, https://github.com/rust-lang/cargo/issues/8519).
+name = "automater_mini_lib"
+
+[features]
+# Production (embedded dist/) by default; `tauri dev` passes
+# --no-default-features itself to get the devUrl build.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+automater-dictation = { path = "../crates/automater-dictation" }
+automater-voice-models = { path = "../crates/automater-voice-models" }
+# The worker's `pcm16` field (the version automater-voice uses).
+base64 = "0.22"
+# Microphone capture (WASAPI, CoreAudio, ALSA), at Lite's version.
+cpal = "0.15"
+# The speak endpoint's token (the version the workspace already uses).
+getrandom = "0.2"
+open = "5.3.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+# Start at login (Settings), at Lite's pin.
+tauri-plugin-autostart = "2.5.1"
+# The folder pickers (Agents: a project; Settings: the models folder), called
+# from Rust only.
+tauri-plugin-dialog = "2"
+# The dictation hotkey, at Lite's pin.
+tauri-plugin-global-shortcut = "2"
+# A second launch shows the running window (no deep links).
+tauri-plugin-single-instance = "2.4.3"
+# RFC 3339 take times, and the time in Lite's endpoint file (already in the
+# tree through automater-dictation, with both features).
+time = { version = "0.3", features = ["formatting", "parsing"] }
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The window in front at a hotkey press (where the take pastes), the quoted
+# login Run value, and the hotkey's key listener (low-level keyboard hook,
+# the shared check, the Start menu mask), and whether Lite's process runs, at
+# the workspace's version.
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows-core = "0.61"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-graphics = { version = "0.25.0", features = ["elcapitan"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication", "NSWorkspace"] }
+# macOSPrivateApi (transparent window) is opted into by tauri.macos.conf.json
+# only, and tauri-build fails when the feature and the config disagree, so the
+# feature stays macOS-scoped.
+tauri = { version = "2", features = ["macos-private-api"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("official", "private-updater"))'] }

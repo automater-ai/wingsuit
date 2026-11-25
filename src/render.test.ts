@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: MPL-2.0
+import { describe, expect, it } from 'vitest';
+import type { HotkeyState } from './contracts/ipc';
+import { BOARDS, FIXTURE_NOW, KOKORO_BYTES, type BoardName } from './fixtures';
+import { renderApp, TABS, type View } from './ui/app';
+import { bytesProgress, countdownRing, errorSentence, escapeHtml, formatElapsed, relativeTime } from './ui/parts';
+import { shortPath } from './ui/settings';
+import { liveWords } from './ui/voice';
+
+function render(name: BoardName, overrides: Partial<View> = {}): string {
+  const board = BOARDS[name];
+  return renderApp({
+    state: board.state,
+    history: board.history,
+    agents: board.agents ?? [],
+    tab: board.tab,
+    now: FIXTURE_NOW,
+    failure: null,
+    capturingHotkey: false,
+    ...overrides,
+  });
+}
+
+/** Text content, tags stripped, whitespace collapsed. */
+function text(html: string): string {
+  return html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+}
+
+const KEY_COPY: Record<BoardName, string[]> = {
+  Main: [
+    'Dictation',
+    'Ready',
+    'Press once to start, again to finish.',
+    'Last takes',
+    'Voice activity',
+    'explain why the payments test is flaky',
+    '12 min ago',
+    '34 min ago',
+    '1 hr ago',
+  ],
+  VoiceListening: [
+    'Listening',
+    '0:04',
+    'open the settings file and change the default model to',
+    'Stop pastes the take where your cursor is. Cancel throws it away.',
+  ],
+  BarPress: [
+    'Dictation',
+    'Listening',
+    '0:03',
+    'open the settings file and change the default',
+    'Stop pastes the take where your cursor is. Cancel throws it away.',
+  ],
+  BarDone: [
+    'Dictation',
+    'Pasted',
+    'Pasted where your cursor was.',
+    'Hold to talk, release to finish.',
+    'Last takes',
+    'All history',
+    'Just now',
+    '5',
+  ],
+  VoiceResult: [
+    'Pasted',
+    'open the settings file and change the default model to the small one',
+    'Pasted where your cursor was.',
+    'Just now',
+  ],
+  FirstRun: [
+    'Getting your models',
+    'Downloading',
+    'It downloads them once, 716 MB in all, then dictation turns on.',
+    '312 MB of 716 MB',
+    '44%',
+    'Parakeet TDT 0.6b v3',
+    '266 of 670 MB',
+    '44 MB done',
+    '2 MB done',
+    'Hears where speech starts and stops',
+    'Automater Lite uses the same folder, so nothing downloads twice.',
+    'Pause',
+  ],
+  HandledByLite: [
+    'Standby',
+    'Dictation is handled by Automater Lite',
+    'Mini is standing by with its hotkey off, so only one app listens at a time.',
+    'Take over',
+    'Last takes in Mini',
+    'Yesterday',
+  ],
+  History: [
+    'Voice activity',
+    'Clear activity',
+    'Parakeet',
+    'Pasted',
+    '4.8 s',
+    'af_heart',
+    '2.1 s',
+    'draft a reply saying the build is green',
+    '3 hr ago',
+  ],
+  Agents: [
+    'Agents talk back',
+    'af_heart',
+    'Test speak',
+    'Add voice to Claude Code',
+    'shop-frontend',
+    '3 hooks added',
+    'Add a project folder',
+    'Listening on',
+    '127.0.0.1:45733',
+    'This computer only',
+  ],
+  Settings: [
+    'Settings layout',
+    'V1 is the list of settings. V2 opens on an overview.',
+    'Account',
+    'On this computer',
+    'Mini works without an account.',
+    'Appearance',
+    'Mini default',
+    'Dark · Built-in appearance',
+    'Dictation',
+    'Shortcut ready',
+    'Speech models',
+    'Agent talk-back',
+    'Voice activity',
+    'Startup',
+    'Stable channel · Mini v0.1.0',
+    'Ctrl+Alt+Shift+Space',
+  ],
+  SettingsV1: [
+    'Hotkey',
+    'Microphone',
+    'Default microphone',
+    'Headset microphone',
+    'Models folder',
+    'Automater/voice-models',
+    'DirectML',
+    'CUDA',
+    'Windows pill',
+    'Use the pill during dictation. The top bar shows while this is off.',
+    'Start with Windows',
+
+  ],
+};
+
+describe('comp boards', () => {
+  for (const name of Object.keys(BOARDS) as BoardName[]) {
+    it(`${name} renders its key copy`, () => {
+      const html = render(name);
+      const bar = BOARDS[name].state.bar !== null;
+      expect(html.startsWith(bar ? '<div class="mini is-bar">' : '<div class="mini">')).toBe(true);
+      const shown = text(html);
+      expect(html.includes('class="status quick-footer"')).toBe(!bar);
+      for (const copy of KEY_COPY[name]) expect(shown).toContain(copy);
+    });
+  }
+
+  it('shows the Windows pill board as native-only, not in the webview', () => {
+    expect(Object.keys(BOARDS)).not.toContain('HudPill');
+  });
+
+  it('opens the tab each board is drawn on', () => {
+    expect(render('History')).toContain('id="tab-history" role="tab" class="tab" aria-selected="true"');
+    expect(render('Settings')).toContain('id="tab-settings" role="tab" class="tab" aria-selected="true"');
+  });
+});
+
+describe('the navigation style', () => {
+  it('switches every full-window tab from its label to an accessible icon', () => {
+    const state = BOARDS.Main.state;
+    const labels = render('Main');
+    const iconTabs = render('Main', { state: { ...state, settings: { ...state.settings, navigationStyle: 'icons' } } });
+    for (const { tab, label, icon } of TABS) {
+      expect(labels).toContain(`data-tab="${tab}">${label}</button>`);
+      expect(iconTabs).toContain(`aria-label="${label}" title="${label}" data-action="tab" data-tab="${tab}">${icon}</button>`);
+    }
+  });
+
+  it('keeps the compact bar on icons with the Labels preference', () => {
+    const html = render('BarPress');
+    for (const { tab, icon } of TABS) {
+      expect(html).toContain(`data-tab="${tab}">${icon}</button>`);
+    }
+  });
+});
+
+describe('the bar', () => {
+  it('shows only the head row and the Dictation card while the take runs', () => {
+    const html = render('BarPress');
+    for (const tab of ['Voice', 'Activity', 'Agents', 'Settings', 'Close']) expect(html).toContain(`aria-label="${tab}"`);
+    expect(html).toContain('id="tab-voice" role="tab" class="tab" aria-selected="true"');
+    expect(text(html)).not.toContain('Last takes');
+    expect(html).not.toContain('class="countdown"');
+    expect(html).not.toContain('class="status');
+  });
+
+  it('draws the Voice card whatever tab the window was left on', () => {
+    const html = render('BarPress', { tab: 'settings' });
+    expect(html).toContain('id="tab-voice" role="tab" class="tab" aria-selected="true"');
+    expect(text(html)).not.toContain('Windows pill');
+  });
+
+  it('adds only the newest take, with the countdown at the right of its row', () => {
+    const html = render('BarDone');
+    expect(text(html)).not.toContain(BOARDS.BarDone.history[1].text);
+    expect(html).toContain('aria-pressed="true" data-action="set" data-key="hotkeyMode" data-value="hold"');
+    const row = html.slice(html.indexOf('class="take is-fresh"'));
+    expect(row.indexOf('data-action="copy"')).toBeLessThan(row.indexOf('class="countdown"'));
+    expect(html).toContain('<span class="countdown-digit">5</span>');
+  });
+
+  it('drains the ring from where the host clock is, with the whole seconds left inside', () => {
+    expect(countdownRing(null)).toBe('');
+    const ring = countdownRing({ leftMs: 1_200, totalMs: 5_000 });
+    expect(ring).toContain('<span class="countdown-digit">2</span>');
+    expect(ring).toContain('animation-duration:5000ms;animation-delay:-3800ms');
+    expect(ring).toContain('stroke-dashoffset:38.20');
+    expect(ring).toContain('aria-hidden="true"');
+  });
+
+  it('drops the ring once stopped and fades the whole bar out', () => {
+    const bar = BOARDS.BarDone.state.bar!;
+    const stopped = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null } } });
+    expect(stopped).not.toContain('class="countdown"');
+    expect(text(stopped)).toContain('Last takes');
+    const fading = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null, fading: true } } });
+    expect(fading.startsWith('<div class="mini is-bar is-fading">')).toBe(true);
+  });
+
+  it('says why a failed take or a refused press stopped, on the card', () => {
+    const state = { ...BOARDS.BarDone.state, phase: 'error' as const, lastResult: null, errorMessage: 'mic_unavailable' };
+    const shown = text(render('BarDone', { state }));
+    expect(shown).toContain('Error');
+    expect(shown).toContain('No microphone found.');
+    expect(shown).toContain('Last takes');
+  });
+
+  it('is the normal window again once the host clears it', () => {
+    const html = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: null } });
+    expect(html.startsWith('<div class="mini">')).toBe(true);
+    expect(text(html)).toContain('words dictated');
+  });
+});
+
+describe('safety and formats', () => {
+  it('escapes markup in a take', () => {
+    const hostile = { ...BOARDS.Main.history[0], text: '<img src=x onerror=alert(1)>' };
+    const html = render('Main', { history: [hostile] });
+    // The head's own mark is the only image; the take's tag must stay text.
+    expect(html).not.toContain('<img src=x');
+    expect(html.match(/<img/g)).toHaveLength(1);
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(escapeHtml(`"a" & 'b'`)).toBe('&quot;a&quot; &amp; &#39;b&#39;');
+  });
+
+  it('prints the FirstRun progress as 312 MB of 716 MB', () => {
+    const { models } = BOARDS.FirstRun.state;
+    expect(bytesProgress(models.doneBytes, models.totalBytes)).toBe('312 MB of 716 MB');
+  });
+
+  it('formats elapsed time, relative time and the models folder', () => {
+    expect(formatElapsed(4_000)).toBe('0:04');
+    expect(formatElapsed(83_500)).toBe('1:23');
+    expect(relativeTime(new Date(FIXTURE_NOW - 30_000).toISOString(), FIXTURE_NOW)).toBe('Just now');
+    expect(relativeTime(new Date(FIXTURE_NOW - 125 * 60_000).toISOString(), FIXTURE_NOW)).toBe('2 hr ago');
+    expect(shortPath('C:\\Users\\you\\AppData\\Local\\Automater\\voice-models')).toBe('Automater/voice-models');
+    expect(shortPath('/var/data/Automater/voice-models/')).toBe('Automater/voice-models');
+  });
+});
+
+describe('build flavour and failures', () => {
+  it('names the community build and keeps the Automater mark out of it', () => {
+    const community = { ...BOARDS.Main.state, official: false };
+    const html = render('Main', { state: community });
+    expect(html).toContain('aria-label="Mini (community build) v0.1.0"');
+    expect(text(html)).not.toContain('Automater Mini');
+    expect(html).toContain('<div class="logo" aria-hidden="true" data-tauri-drag-region></div>');
+    expect(html).not.toContain('automater-mark');
+    expect(render('Main')).toContain('<img class="logo-mark" src="/automater-mark.png"');
+  });
+
+  it('shows a failed command as one line above the status box, in plain words', () => {
+    const html = render('Agents', { failure: errorSentence('not_implemented') });
+    const failure = html.indexOf('class="status failure"');
+    expect(failure).toBeGreaterThan(-1);
+    expect(failure).toBeLessThan(html.lastIndexOf('class="status quick-footer"'));
+    expect(text(html)).toContain('Not available in this build yet.');
+    expect(text(html)).not.toContain('not_implemented');
+  });
+
+  it('hides the endpoint row while nothing listens', () => {
+    const quiet = { ...BOARDS.Agents.state, talkBack: { ...BOARDS.Agents.state.talkBack, endpoint: { listening: false, address: null } } };
+    expect(text(render('Agents', { state: quiet }))).not.toContain('Listening on');
+  });
+
+  it('records a hotkey in Settings', () => {
+    const shown = text(render('SettingsV1', { capturingHotkey: true }));
+    expect(shown).toContain('Press the key combination');
+    expect(shown).toContain('Cancel');
+  });
+});
+
+describe('error copy', () => {
+  it('turns every host code into its sentence and anything else into one fallback', () => {
+    const copy: Record<string, string> = {
+      not_implemented: 'Not available in this build yet.',
+      models_missing: 'The speech models are not downloaded yet.',
+      engine_missing: 'The speech engine is missing from this build.',
+      engine_failed: 'The speech engine stopped. Try again.',
+      mic_unavailable: 'No microphone found.',
+      mic_denied: 'Mini cannot use the microphone. Check your system privacy settings.',
+      owner_foreign: 'Another app is handling dictation.',
+      invalid_hotkey: 'That key combination cannot be used.',
+      invalid_models_dir: 'That folder cannot be used.',
+      settings_not_saved: 'Your settings could not be saved.',
+      seat_unavailable: 'Dictation could not start. Try again.',
+      take_failed: 'Dictation could not start. Try again.',
+      invalid_mic_device_id: 'That microphone cannot be used.',
+      settings_unavailable: 'Your settings could not be saved.',
+      hotkey_unavailable: 'That hotkey is already used by another app.',
+      download_failed: 'The download stopped. Check your connection and try again.',
+      download_busy: 'Another Automater app is downloading this model.',
+      talkback_port_unavailable: 'Mini could not open its local speech port.',
+      voice_missing: 'The voice is not downloaded yet.',
+      invalid_voice: 'That voice cannot be used.',
+      hooks_not_installed: "Mini could not change that project's settings.",
+    };
+    for (const [code, sentence] of Object.entries(copy)) expect(errorSentence(code)).toBe(sentence);
+    expect(errorSentence('folder_not_chosen')).toBe('');
+    expect(errorSentence('settings_not_saved: Permission denied (os error 13)')).toBe('Your settings could not be saved.');
+    for (const unknown of ['', 'no_host', 'download', 'toString', 'Document is not focused.']) {
+      expect(errorSentence(unknown)).toBe('Something went wrong.');
+    }
+  });
+
+  it('shows a hotkey or download refusal as its sentence, never the code', () => {
+    const html = render('Settings', { failure: errorSentence('hotkey_unavailable') });
+    expect(text(html)).toContain('That hotkey is already used by another app.');
+    expect(text(html)).not.toContain('hotkey_unavailable');
+    const busy = text(render('FirstRun', { failure: errorSentence('download_busy') }));
+    expect(busy).toContain('Another Automater app is downloading this model.');
+    expect(text(render('FirstRun', { failure: errorSentence('download_failed') }))).toContain(
+      'The download stopped. Check your connection and try again.',
+    );
+  });
+
+  it('shows a failed take in plain words on the Voice card', () => {
+    const failed = { ...BOARDS.Main.state, phase: 'error' as const, errorMessage: 'engine_failed' };
+    const shown = text(render('Main', { state: failed }));
+    expect(shown).toContain('Error');
+    expect(shown).toContain('The speech engine stopped. Try again.');
+    expect(shown).not.toContain('engine_failed');
+  });
+
+  it('names low memory instead of blaming the engine', () => {
+    const sentence = 'Your computer is low on memory, so Mini could not load its speech model. Close some apps and try again.';
+    expect(errorSentence('memory_low')).toBe(sentence);
+    const failed = { ...BOARDS.Main.state, phase: 'error' as const, errorMessage: 'memory_low' };
+    const shown = text(render('Main', { state: failed }));
+    expect(shown).toContain(sentence);
+    expect(shown).not.toContain('memory_low');
+    expect(shown).not.toContain('The speech engine stopped.');
+  });
+});
+
+describe('live take', () => {
+  it('draws the not-yet-final tail grey after the final words', () => {
+    const html = render('VoiceListening');
+    expect(html).toContain('open the settings file and change the default <span class="live-tentative">model to</span>');
+    const { state } = BOARDS.VoiceListening;
+    expect(liveWords({ ...state, liveText: '', liveTentative: 'hello' })).toBe('<span class="live-tentative">hello</span>');
+    expect(liveWords({ ...state, liveText: 'hello', liveTentative: '' })).toBe('hello');
+    expect(liveWords({ ...state, liveText: 'a <b>', liveTentative: '<i>' })).toBe('a &lt;b&gt; <span class="live-tentative">&lt;i&gt;</span>');
+  });
+
+  it('says on the listening card at once when the final pass cannot load', () => {
+    const low = { ...BOARDS.VoiceListening.state, errorMessage: 'memory_low' };
+    const shown = text(render('VoiceListening', { state: low }));
+    expect(shown).toContain('Your computer is low on memory, so Mini could not load its speech model. Close some apps and try again.');
+    expect(shown).toContain('Listening');
+    expect(shown).not.toContain('memory_low');
+    expect(text(render('VoiceListening'))).not.toContain('low on memory');
+  });
+
+  it('says on the result card why it holds the live words', () => {
+    const line = 'Mini saved the live words because the final pass failed.';
+    const { state } = BOARDS.VoiceResult;
+    const kept = { ...state, errorMessage: 'memory_low', lastResult: { ...state.lastResult!, inserted: false, kept: true } };
+    const shown = text(render('VoiceResult', { state: kept }));
+    expect(shown).toContain(line);
+    expect(shown).toContain(state.lastResult!.text);
+    expect(shown).not.toContain('Pasted where your cursor was.');
+    expect(text(render('VoiceResult'))).not.toContain('Mini saved the live words');
+  });
+
+  it('says Stop pastes only when the take will paste', () => {
+    const pastes = 'Stop pastes the take where your cursor is. Cancel throws it away.';
+    const stays = 'Stop keeps the take here for you to copy. Cancel throws it away.';
+    const hotkey = text(render('VoiceListening'));
+    expect(hotkey).toContain(pastes);
+    expect(hotkey).not.toContain(stays);
+    // A mic button take, or any take on macOS and Linux.
+    const here = text(render('VoiceListening', { state: { ...BOARDS.VoiceListening.state, willPaste: false } }));
+    expect(here).toContain(stays);
+    expect(here).not.toContain(pastes);
+  });
+
+  it('disables Stop and Cancel while the take is transcribing', () => {
+    const listening = render('VoiceListening');
+    expect(listening).toContain('data-action="dictation-stop">Stop</button>');
+    expect(listening).toContain('data-action="dictation-cancel">Cancel</button>');
+    const transcribing = render('VoiceListening', { state: { ...BOARDS.VoiceListening.state, phase: 'transcribing' } });
+    expect(text(transcribing)).toContain('Transcribing');
+    expect(transcribing).toContain('data-action="dictation-stop" disabled>Stop</button>');
+    expect(transcribing).toContain('data-action="dictation-cancel" disabled>Cancel</button>');
+  });
+
+  it('starts a take from the mic on the idle and result cards', () => {
+    expect(render('Main')).toContain('aria-label="Start dictation" data-action="dictation-start"');
+    expect(render('VoiceResult')).toContain('data-action="dictation-start"');
+    expect(render('VoiceListening')).not.toContain('data-action="dictation-start"');
+  });
+});
+
+describe('first run downloads', () => {
+  const { models } = BOARDS.FirstRun.state;
+  const board = (files: typeof models.files, paused = false) => {
+    const state = { ...BOARDS.FirstRun.state, models: { ...models, files, paused } };
+    return render('FirstRun', { state });
+  };
+  const parakeet = (state: (typeof models.files)[number]['state']) => [{ ...models.files[0], state }, ...models.files.slice(1)];
+
+  it('offers Pause while a model downloads', () => {
+    const html = render('FirstRun');
+    expect(text(html)).toContain('Downloading');
+    expect(html).toContain('data-action="models-pause"');
+    expect(html).not.toContain('data-action="models-start"');
+  });
+
+  it('offers Resume once paused, with the partial kept', () => {
+    const html = board(parakeet('paused'), true);
+    const shown = text(html);
+    expect(shown).toContain('Paused');
+    expect(shown).toContain('Resume');
+    expect(shown).toContain('266 of 670 MB');
+    expect(html).toContain('data-action="models-start"');
+    expect(html).not.toContain('data-action="models-pause"');
+  });
+
+  it('offers Download before the first start and after a failed file', () => {
+    const missing = models.files.map((file) => ({ ...file, state: 'missing' as const, doneBytes: 0 }));
+    for (const html of [board(missing), board(parakeet('error'))]) {
+      const shown = text(html);
+      expect(shown).toContain('Download');
+      expect(shown).not.toContain('Downloading');
+      expect(shown).not.toContain('Paused');
+      expect(html).toContain('data-action="models-start"');
+    }
+    expect(text(board(parakeet('error')))).toContain('266 of 670 MB');
+  });
+});
+
+describe('agents tab', () => {
+  const agents = BOARDS.Agents.state;
+  const withTalkBack = (talkBack: Partial<typeof agents.talkBack>) =>
+    render('Agents', { state: { ...agents, talkBack: { ...agents.talkBack, ...talkBack } } });
+  const normalHint = 'Your agent says a short line when a turn finishes, reads its notifications, and tells you when a subagent is done.';
+
+  it('shows talk back off with the switch off and nothing listening', () => {
+    const html = render('Agents', { state: BOARDS.Main.state, tab: 'agents' });
+    expect(html).toContain('role="switch" class="switch" aria-checked="false" aria-label="Agents talk back"');
+    expect(text(html)).toContain(normalHint);
+    expect(text(html)).not.toContain('Listening on');
+    expect(html).toContain('data-action="talkback-test">Test speak</button>');
+  });
+
+  it('shows talk back on and listening on the loopback address', () => {
+    const html = render('Agents');
+    expect(html).toContain('aria-checked="true" aria-label="Agents talk back"');
+    expect(text(html)).toContain('Listening on 127.0.0.1:45733 This computer only');
+    expect(html).toContain('data-action="talkback-test">Test speak</button>');
+  });
+
+  it('says how much of the voice has arrived and holds Test speak while it downloads', () => {
+    const html = withTalkBack({ voiceModel: { state: 'downloading', totalBytes: KOKORO_BYTES, doneBytes: 120_400_000 } });
+    expect(text(html)).toContain('Getting the voice: 120 MB of 350 MB.');
+    expect(text(html)).not.toContain(normalHint);
+    expect(html).toContain('data-action="talkback-test" disabled>Test speak</button>');
+    // Paused (talk back went off) or failed: the usual line, and Test speak answers why.
+    for (const state of ['paused', 'error', 'missing'] as const) {
+      const quiet = withTalkBack({ voiceModel: { state, totalBytes: KOKORO_BYTES, doneBytes: 10_000_000 } });
+      expect(text(quiet)).toContain(normalHint);
+      expect(quiet).toContain('data-action="talkback-test">Test speak</button>');
+    }
+  });
+
+  it('lists a project with all three hooks and one with fewer, each with Remove', () => {
+    const html = withTalkBack({
+      projects: [
+        { path: 'D:\\code\\shop-frontend', name: 'shop-frontend', hooksInstalled: 3 },
+        { path: '/work/api', name: 'api', hooksInstalled: 1 },
+        { path: '/work/web', name: 'web', hooksInstalled: 2 },
+      ],
+    });
+    const shown = text(html);
+    expect(shown).toContain('shop-frontend 3 hooks added');
+    expect(shown).toContain('api 1 hook added');
+    expect(shown).toContain('web 2 hooks added');
+    expect(html).toContain('data-action="hooks-remove" data-path="/work/api"');
+    expect(html.match(/data-action="hooks-remove"/g)).toHaveLength(3);
+    expect(html).toContain('data-action="hooks-add"');
+  });
+
+  it('says open chats need a restart, under the projects, only once one is listed', () => {
+    const line = 'Chats that are already open pick this up after you restart them.';
+    const shown = text(render('Agents'));
+    expect(shown).toContain(line);
+    expect(shown.indexOf('3 hooks added')).toBeLessThan(shown.indexOf(line));
+    expect(shown.indexOf(line)).toBeLessThan(shown.indexOf('Add a project folder'));
+    const none = { ...BOARDS.Agents.state, talkBack: { ...BOARDS.Agents.state.talkBack, projects: [] } };
+    expect(text(render('Agents', { state: none }))).not.toContain(line);
+  });
+
+  it('escapes a project name and path', () => {
+    const html = withTalkBack({ projects: [{ path: '/x/"><b>', name: '<b>bold</b>', hooksInstalled: 3 }] });
+    expect(html).not.toContain('<b>');
+    expect(html).toContain('data-path="/x/&quot;&gt;&lt;b&gt;"');
+  });
+});
+
+describe('hotkey line', () => {
+  const voiceRefused = 'That hotkey is already used by another app. Pick another one in Settings.';
+  const settingsRefused = 'That hotkey is already used by another app.';
+  const shared = 'Another app uses this hotkey too, so both react when you press it.';
+  const on = (board: 'Main' | 'SettingsV1', hotkeyState: HotkeyState) =>
+    render(board, { state: { ...BOARDS[board].state, hotkeyState } });
+
+  it('says nothing while the hotkey is armed or standing by', () => {
+    for (const hotkeyState of ['armed', 'standby'] as const) {
+      for (const board of ['Main', 'SettingsV1'] as const) {
+        const html = on(board, hotkeyState);
+        expect(text(html)).not.toContain(settingsRefused);
+        expect(text(html)).not.toContain(shared);
+        expect(html).not.toContain('has-note');
+      }
+    }
+  });
+
+  it('says a refused hotkey is taken, under the voice bar and under the Hotkey row', () => {
+    const voice = on('Main', 'refused');
+    expect(text(voice)).toContain(voiceRefused);
+    const line = voice.indexOf(voiceRefused);
+    expect(line).toBeGreaterThan(voice.indexOf('class="voice-bar"'));
+    expect(line).toBeLessThan(voice.indexOf('class="mode-row"'));
+    const settings = on('SettingsV1', 'refused');
+    expect(text(settings)).toContain(settingsRefused);
+    expect(text(settings)).not.toContain('Pick another one in Settings.');
+    expect(settings).toContain('<div class="setting-row has-note">');
+    expect(settings.indexOf(settingsRefused)).toBeGreaterThan(settings.indexOf('Change hotkey'));
+    expect(settings.indexOf(settingsRefused)).toBeLessThan(settings.indexOf('Microphone'));
+  });
+
+  it('says a shared hotkey makes both apps react, on both tabs', () => {
+    for (const board of ['Main', 'SettingsV1'] as const) {
+      const shown = text(on(board, 'shared'));
+      expect(shown).toContain(shared);
+      expect(shown).not.toContain(settingsRefused);
+    }
+  });
+});
+
+describe('platform rows', () => {
+  const settingsOn = (platform: 'windows' | 'macos' | 'linux') =>
+    text(render('SettingsV1', { state: { ...BOARDS.SettingsV1.state, platform } }));
+
+  it('shows the Windows pill and Start with Windows on Windows only', () => {
+    const windows = settingsOn('windows');
+    expect(windows).toContain('Windows pill');
+    expect(windows).toContain('Start with Windows');
+    expect(windows).not.toContain('Start at login');
+    for (const platform of ['macos', 'linux'] as const) {
+      const shown = settingsOn(platform);
+      expect(shown).not.toContain('Windows pill');
+      expect(shown).not.toContain('Start with Windows');
+      expect(shown).toContain('Start at login');
+    }
+    expect(render('SettingsV1', { state: { ...BOARDS.SettingsV1.state, platform: 'linux' } })).toContain('aria-label="Start at login"');
+  });
+});
+
+describe('voice activity', () => {
+  it('merges newest first and escapes text and replay ids', () => {
+    const agent = { ...BOARDS.History.agents[0], text: '<img onerror=x>', id: '" onclick="x' };
+    const html = render('History', { agents: [agent] });
+    expect(html.indexOf('aria-label="Play agent line"')).toBeLessThan(html.indexOf('aria-label="Copy dictation"'));
+    expect(html).toContain('&lt;img onerror=x&gt;');
+    expect(html).toContain('data-line="&quot; onclick=&quot;x"');
+    expect(html.match(/4\.8 s/g)).toHaveLength(1);
+    expect(html).toContain('Clear activity');
+  });
+
+  it('renders the agent bar as one escaped line without dictation controls', () => {
+    const state = { ...BOARDS.History.state, bar: {
+      content: 'agent' as const, stage: 'done' as const, countdown: null, fading: false,
+      agent: { text: '<script>agent</script>', durationMs: 2100 },
+    } };
+    const html = render('History', { state });
+    expect(html).toContain('is-agent-bar');
+    expect(html).toContain('&lt;script&gt;agent&lt;/script&gt;');
+    expect(html).toContain('Agent · 2.1 s');
+    expect(html).not.toContain('role="tab"');
+    expect(html).not.toContain('Clear activity');
+  });
+});
+
+describe('Next Mini boards', () => {
+  it('counts retained dictation words and exposes the quick actions disclosure', () => {
+    const [take] = BOARDS.Main.history;
+    const html = render('Main', {
+      history: [{ ...take, text: '  two\nwords  ', kept: true, inserted: false }],
+      quickOpen: true,
+    });
+    expect(text(html)).toContain('2 words dictated in retained dictation activity');
+    expect(html).toContain('aria-expanded="true" aria-controls="quick-actions"');
+    expect(html).toContain('data-action="destination" data-value="website"');
+    expect(html).toContain('data-action="destination" data-value="account"');
+    expect(text(render('Main', { history: [] }))).toContain('0 words dictated');
+  });
+
+  it('escapes the local note and dictionary values', () => {
+    const note = render('Main', { page: 'note', noteDraft: '<em>Remember</em>' });
+    expect(note).toContain('&lt;em&gt;Remember&lt;/em&gt;');
+    expect(note).toContain('data-action="note-copy"');
+    expect(note).toContain('data-action="note-clear"');
+
+    const state = { ...BOARDS.Settings.state, dictionary: [
+      { id: 'n1', preferred: 'Automater', spoken: 'automator', learned: true },
+      { id: 'n2', preferred: '<tag>', spoken: '', learned: false },
+    ] };
+    const dictionary = render('Settings', { page: 'dictionary', state });
+    expect(text(dictionary)).toContain('Learned');
+    expect(text(dictionary)).toContain('Manual');
+    expect(dictionary).toContain('&lt;tag&gt;');
+    expect(dictionary).toContain('Spoken variant (optional)');
+  });
+
+  it('shows updates only when the tray action is available', () => {
+    const state = { ...BOARDS.SettingsV1.state, updatesAvailable: true };
+    expect(text(render('SettingsV1'))).not.toContain('Updates');
+    expect(text(render('SettingsV1', { state }))).toContain('Updates Check from the tray');
+  });
+
+  it('describes support when correction learning is unavailable', () => {
+    const state = { ...BOARDS.SettingsV1.state, correctionLearningSupported: false };
+    const html = render('SettingsV1', { state });
+    expect(text(html)).toContain('Available in supported Windows apps.');
+    expect(html).toContain('aria-describedby="correction-learning-note" disabled');
+  });
+});

@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The microphone: the input device list, the cpal input stream, mono
+//! mixdown, resampling to 16 kHz and PCM16. Forked from the parts of Lite's
+//! native capture Mini needs (device list, the stream, the averaged
+//! resampler, resample-with-carry, PCM16), without its mic arbitration or
+//! always-on mode.
+//!
+//! The real-time callback only folds each frame to mono, pushes it into a
+//! lock-free single-producer ring and stores the block's level in an atomic:
+//! no lock, no allocation, no I/O. The take thread drains the ring and does
+//! everything else.
+
+use crate::state::Mic;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    Arc,
+};
+
+/// What the speech worker wants: 16 kHz mono.
+pub const STT_SAMPLE_RATE: u32 = 16_000;
+/// Per drain pass, in device-rate samples (~170 ms at 48 kHz).
+const DRAIN_SCRATCH_SAMPLES: usize = 8192;
+
+/// The open microphone's level, 0..=1000, for the Windows pill's meter.
+static LEVEL_X1000: AtomicU32 = AtomicU32::new(0);
+
+/// The live input level, 0.0..=1.0 (0 with no microphone open).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn level() -> f32 {
+    LEVEL_X1000.load(Ordering::Relaxed).min(1000) as f32 / 1000.0
+}
+
+/// Lite's meter curve (`note_capture_level_rms`): floor 0.008, ceiling 0.2,
+/// square root, and a slow fall so the bars do not flicker.
+fn next_level(previous: u32, rms: f32) -> u32 {
+    let (floor, ceiling) = (0.008_f32, 0.2_f32);
+    let linear = if !rms.is_finite() || rms <= floor {
+        0.0
+    } else if rms >= ceiling {
+        1.0
+    } else {
+        (rms - floor) / (ceiling - floor)
+    };
+    let level = (linear.clamp(0.0, 1.0).sqrt() * 1000.0).round() as u32;
+    if level >= previous {
+        level
+    } else {
+        previous.saturating_sub(40).max(level)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureError {
+    /// No input device, or it would not open (`mic_unavailable`).
+    Unavailable,
+    /// The OS refused the microphone (`mic_denied`).
+    Denied,
+}
+
+impl CaptureError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "mic_unavailable",
+            Self::Denied => "mic_denied",
+        }
+    }
+}
+
+/// Where a take's audio comes from. The dictation flow only sees this, so
+/// tests feed it synthetic samples.
+pub trait AudioSource: Send + Sync {
+    /// The input devices, the default first.
+    fn devices(&self) -> Vec<Mic>;
+    /// Opens `device_id` (a name from [`AudioSource::devices`]), or the
+    /// default device when it is `None` or gone. Called on the take thread,
+    /// which owns the result.
+    fn open(&self, device_id: Option<&str>) -> Result<Box<dyn Capture>, CaptureError>;
+}
+
+/// An open input. Dropping it closes the microphone.
+pub trait Capture {
+    /// Appends the 16 kHz mono audio captured since the last call.
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<(), CaptureError>;
+}
+
+/// Lite's anti-aliased downsample: each output sample is the area average of
+/// the input window it covers (point sampling would fold 8-24 kHz content
+/// into the speech band). At or below `to_rate` the input passes through.
+pub fn resample_mono_averaged(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if from_rate <= to_rate || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let ratio = from_rate as f64 / to_rate as f64;
+    // Integer length, so a whole block (441 in at 44.1 kHz) is exactly 160 out.
+    let out_len = (samples.len() as u64 * to_rate as u64 / from_rate as u64) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for index in 0..out_len {
+        let start = index as f64 * ratio;
+        let end = (start + ratio).min(samples.len() as f64);
+        let first = start.floor() as usize;
+        let last = (end.ceil() as usize).min(samples.len());
+        let (mut total, mut weight) = (0.0f64, 0.0f64);
+        for (source, sample) in samples.iter().enumerate().take(last).skip(first) {
+            let cover = (((source + 1) as f64).min(end) - (source as f64).max(start)).max(0.0);
+            total += *sample as f64 * cover;
+            weight += cover;
+        }
+        out.push(if weight > 0.0 { (total / weight) as f32 } else { 0.0 });
+    }
+    out
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// Resample-with-carry over [`resample_mono_averaged`]: input is consumed in
+/// whole `from/gcd` blocks (48 kHz: 3 in, 1 out; 44.1 kHz: 441 in, 160 out)
+/// so chunked input gives the same length as one block; the rest carries
+/// (under 30 ms, dropped at the end of a take).
+pub struct Resampler {
+    from_rate: u32,
+    carry: Vec<f32>,
+}
+
+impl Resampler {
+    pub fn new(from_rate: u32) -> Self {
+        Self { from_rate: from_rate.max(1), carry: Vec::new() }
+    }
+
+    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.from_rate <= STT_SAMPLE_RATE {
+            out.extend_from_slice(input);
+            return;
+        }
+        self.carry.extend_from_slice(input);
+        let step = (self.from_rate / gcd(self.from_rate, STT_SAMPLE_RATE)) as usize;
+        let aligned = self.carry.len() / step * step;
+        if aligned > 0 {
+            out.extend(resample_mono_averaged(&self.carry[..aligned], self.from_rate, STT_SAMPLE_RATE));
+            self.carry.drain(..aligned);
+        }
+    }
+}
+
+/// 16-bit little-endian PCM; out-of-range samples clamp, NaN is silence.
+pub fn pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for sample in samples {
+        let clamped = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+        bytes.extend_from_slice(&((clamped * 32_767.0).round() as i16).to_le_bytes());
+    }
+    bytes
+}
+
+/// The worker's `pcm16` field: base64 of [`pcm16_le`].
+pub fn pcm16_base64(samples: &[f32]) -> String {
+    STANDARD.encode(pcm16_le(samples))
+}
+
+/// A lock-free single-producer, single-consumer ring of f32 samples (bit
+/// patterns in atomic cells). A full ring drops the newest samples and counts
+/// them; the producer never waits.
+struct Ring {
+    cells: Box<[AtomicU32]>,
+    mask: usize,
+    /// Free-running cursors: the consumer owns `read`, the producer `write`.
+    read: AtomicUsize,
+    write: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+/// The producer half, moved into the one audio callback. Not `Clone`.
+pub struct RingWriter(Arc<Ring>);
+/// The consumer half, owned by the take thread.
+pub struct RingReader(Arc<Ring>);
+
+pub fn ring(min_capacity: usize) -> (RingWriter, RingReader) {
+    let capacity = min_capacity.max(2).next_power_of_two();
+    let ring = Arc::new(Ring {
+        cells: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
+        mask: capacity - 1,
+        read: AtomicUsize::new(0),
+        write: AtomicUsize::new(0),
+        dropped: AtomicUsize::new(0),
+    });
+    (RingWriter(Arc::clone(&ring)), RingReader(ring))
+}
+
+impl RingWriter {
+    /// Real-time safe: atomics only.
+    pub fn push(&self, samples: impl Iterator<Item = f32>) {
+        let ring = &*self.0;
+        // Acquire pairs with the reader's Release: cells below `read` are free.
+        let read = ring.read.load(Ordering::Acquire);
+        let mut write = ring.write.load(Ordering::Relaxed);
+        let mut dropped = 0;
+        for sample in samples {
+            if write.wrapping_sub(read) >= ring.cells.len() {
+                dropped += 1;
+                continue;
+            }
+            ring.cells[write & ring.mask].store(sample.to_bits(), Ordering::Relaxed);
+            write = write.wrapping_add(1);
+        }
+        ring.write.store(write, Ordering::Release);
+        if dropped > 0 {
+            ring.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+}
+
+impl RingReader {
+    /// Moves up to `out.len()` of the oldest samples into `out`.
+    pub fn drain(&self, out: &mut [f32]) -> usize {
+        let ring = &*self.0;
+        // Acquire pairs with the writer's Release: cells below `write` are written.
+        let write = ring.write.load(Ordering::Acquire);
+        let read = ring.read.load(Ordering::Relaxed);
+        let count = write.wrapping_sub(read).min(out.len());
+        for (offset, slot) in out[..count].iter_mut().enumerate() {
+            *slot = f32::from_bits(ring.cells[read.wrapping_add(offset) & ring.mask].load(Ordering::Relaxed));
+        }
+        ring.read.store(read.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    pub fn dropped(&self) -> usize {
+        self.0.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Lite's match of a saved device name against an enumerated one.
+fn device_name_matches(preferred: &str, name: &str) -> bool {
+    let (preferred, name) = (preferred.trim(), name.trim());
+    !preferred.is_empty() && (preferred == name || preferred.eq_ignore_ascii_case(name))
+}
+
+/// OS refusals read as "access denied" in the backend's message (WASAPI
+/// `E_ACCESSDENIED` when microphone privacy is off); anything else is a
+/// device that is gone or will not open.
+fn classify(error: impl std::fmt::Display) -> CaptureError {
+    let message = error.to_string().to_ascii_lowercase();
+    eprintln!("[mini] capture: {message}");
+    if ["denied", "permission", "0x80070005", "not authorized"].iter().any(|needle| message.contains(needle)) {
+        CaptureError::Denied
+    } else {
+        CaptureError::Unavailable
+    }
+}
+
+/// The system's microphones through cpal (WASAPI, CoreAudio, ALSA).
+pub struct CpalSource;
+
+struct CpalCapture {
+    // Held for its Drop, which closes the stream.
+    _stream: cpal::Stream,
+    reader: RingReader,
+    failed: Arc<AtomicBool>,
+    resampler: Resampler,
+    scratch: Vec<f32>,
+    reported_drops: usize,
+}
+
+impl AudioSource for CpalSource {
+    fn devices(&self) -> Vec<Mic> {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|device| device.name().ok());
+        let mut devices: Vec<(bool, Mic)> = host
+            .input_devices()
+            .map(|devices| {
+                devices
+                    .filter_map(|device| device.name().ok())
+                    .map(|name| (Some(&name) == default_name.as_ref(), Mic { id: name.clone(), label: name }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        devices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+        devices.into_iter().map(|(_, mic)| mic).collect()
+    }
+
+    fn open(&self, device_id: Option<&str>) -> Result<Box<dyn Capture>, CaptureError> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let host = cpal::default_host();
+        let chosen = device_id.and_then(|id| {
+            host.input_devices()
+                .ok()?
+                .find(|device| device.name().is_ok_and(|name| device_name_matches(id, &name)))
+        });
+        if device_id.is_some() && chosen.is_none() {
+            eprintln!("[mini] capture: the chosen microphone is gone; using the default");
+        }
+        let device = chosen
+            .or_else(|| host.default_input_device())
+            .ok_or(CaptureError::Unavailable)?;
+        let config = device.default_input_config().map_err(classify)?;
+        let sample_rate = config.sample_rate().0;
+        let channels = (config.channels() as usize).max(1);
+        // Two seconds at the device rate: the take thread drains every 100 ms.
+        let (writer, reader) = ring(sample_rate as usize * 2);
+        let failed = Arc::new(AtomicBool::new(false));
+        let stream_config: cpal::StreamConfig = config.clone().into();
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, channels, writer, &failed, |v| v),
+            cpal::SampleFormat::I16 => {
+                build_stream::<i16>(&device, &stream_config, channels, writer, &failed, |v| v as f32 / 32768.0)
+            }
+            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, channels, writer, &failed, |v| {
+                (v as f32 - 32768.0) / 32768.0
+            }),
+            other => {
+                eprintln!("[mini] capture: unsupported sample format {other:?}");
+                return Err(CaptureError::Unavailable);
+            }
+        }?;
+        stream.play().map_err(classify)?;
+        Ok(Box::new(CpalCapture {
+            _stream: stream,
+            reader,
+            failed,
+            resampler: Resampler::new(sample_rate),
+            scratch: vec![0.0; DRAIN_SCRATCH_SAMPLES],
+            reported_drops: 0,
+        }))
+    }
+}
+
+fn build_stream<T: cpal::SizedSample + Send + 'static>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    writer: RingWriter,
+    failed: &Arc<AtomicBool>,
+    convert: fn(T) -> f32,
+) -> Result<cpal::Stream, CaptureError> {
+    use cpal::traits::DeviceTrait;
+    let failed = Arc::clone(failed);
+    device
+        .build_input_stream(
+            config,
+            // Real-time: fold each frame to mono, push, note the level; nothing else.
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let (mut squares, mut frames) = (0.0f32, 0usize);
+                writer.push(data.chunks(channels).map(|frame| {
+                    let mono = frame.iter().map(|value| convert(*value)).sum::<f32>() / frame.len() as f32;
+                    squares += mono * mono;
+                    frames += 1;
+                    mono
+                }));
+                if frames > 0 {
+                    let rms = (squares / frames as f32).sqrt();
+                    LEVEL_X1000.store(next_level(LEVEL_X1000.load(Ordering::Relaxed), rms), Ordering::Relaxed);
+                }
+            },
+            move |error| {
+                failed.store(true, Ordering::SeqCst);
+                eprintln!("[mini] capture: stream error: {error}");
+            },
+            None,
+        )
+        .map_err(classify)
+}
+
+impl Drop for CpalCapture {
+    fn drop(&mut self) {
+        LEVEL_X1000.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Capture for CpalCapture {
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<(), CaptureError> {
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(CaptureError::Unavailable);
+        }
+        loop {
+            let count = self.reader.drain(&mut self.scratch);
+            if count == 0 {
+                break;
+            }
+            self.resampler.push(&self.scratch[..count], out);
+        }
+        let dropped = self.reader.dropped();
+        if dropped > self.reported_drops {
+            eprintln!("[mini] capture: {} samples dropped (the take thread fell behind)", dropped - self.reported_drops);
+            self.reported_drops = dropped;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A synthetic microphone: 100 ms of a quiet tone per read, at 16 kHz.
+    pub(crate) struct FakeSource {
+        pub(crate) mics: Vec<Mic>,
+        pub(crate) open_error: Option<CaptureError>,
+        /// Reads after this many fail, like an unplugged device.
+        pub(crate) fail_after_reads: Option<usize>,
+        /// The device id each open asked for.
+        pub(crate) opened: Mutex<Vec<Option<String>>>,
+        /// Captures dropped so far (the microphone closed).
+        pub(crate) closed: Arc<AtomicUsize>,
+    }
+
+    impl FakeSource {
+        pub(crate) fn new() -> Self {
+            Self {
+                mics: vec![Mic { id: "Fake USB mic".into(), label: "Fake USB mic".into() }],
+                open_error: None,
+                fail_after_reads: None,
+                opened: Mutex::new(Vec::new()),
+                closed: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    struct FakeCapture {
+        reads: usize,
+        fail_after_reads: Option<usize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    impl AudioSource for FakeSource {
+        fn devices(&self) -> Vec<Mic> {
+            self.mics.clone()
+        }
+
+        fn open(&self, device_id: Option<&str>) -> Result<Box<dyn Capture>, CaptureError> {
+            self.opened.lock().expect("opened").push(device_id.map(str::to_string));
+            if let Some(error) = self.open_error {
+                return Err(error);
+            }
+            Ok(Box::new(FakeCapture { reads: 0, fail_after_reads: self.fail_after_reads, closed: Arc::clone(&self.closed) }))
+        }
+    }
+
+    impl Capture for FakeCapture {
+        fn read(&mut self, out: &mut Vec<f32>) -> Result<(), CaptureError> {
+            if self.fail_after_reads.is_some_and(|limit| self.reads >= limit) {
+                return Err(CaptureError::Unavailable);
+            }
+            self.reads += 1;
+            out.extend((0..1_600).map(|n| 0.1 * (n as f32 / 8.0).sin()));
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeCapture {
+        fn drop(&mut self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn resample_in_chunks(input: &[f32], from_rate: u32, chunk: usize) -> Vec<f32> {
+        let mut resampler = Resampler::new(from_rate);
+        let mut out = Vec::new();
+        for part in input.chunks(chunk) {
+            resampler.push(part, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn resampling_to_16k_keeps_exact_lengths_across_chunks() {
+        let second_48k = vec![0.5f32; 48_000];
+        for chunk in [1, 7, 480, 1000, 48_000] {
+            let out = resample_in_chunks(&second_48k, 48_000, chunk);
+            assert_eq!(out.len(), 16_000, "48 kHz in chunks of {chunk}");
+            assert!(out.iter().all(|sample| (sample - 0.5).abs() < 1e-6));
+        }
+        let second_44k = vec![-0.25f32; 44_100];
+        for chunk in [441, 512, 1024, 44_100] {
+            assert_eq!(resample_in_chunks(&second_44k, 44_100, chunk).len(), 16_000, "44.1 kHz in chunks of {chunk}");
+        }
+        assert_eq!(resample_mono_averaged(&[0.0; 441], 44_100, 16_000).len(), 160);
+        let already = [0.1f32, -0.2, 0.3];
+        assert_eq!(resample_in_chunks(&already, 16_000, 2), already);
+        assert_eq!(resample_mono_averaged(&already, 8_000, 16_000), already, "never upsampled");
+    }
+
+    #[test]
+    fn resampling_averages_away_content_above_8k() {
+        // A 24 kHz tone at 48 kHz: point sampling would keep it at full scale.
+        let tone: Vec<f32> = (0..4_800).map(|n| if n % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let out = resample_mono_averaged(&tone, 48_000, 16_000);
+        assert_eq!(out.len(), 1_600);
+        assert!(out.iter().all(|sample| sample.abs() <= 0.34), "aliasing left in: {:?}", &out[..4]);
+        // A 1 kHz tone (well inside speech) survives.
+        let speech: Vec<f32> = (0..48_000)
+            .map(|n| (2.0 * std::f32::consts::PI * 1_000.0 * n as f32 / 48_000.0).sin())
+            .collect();
+        let peak = resample_mono_averaged(&speech, 48_000, 16_000).into_iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!(peak > 0.9, "1 kHz peak {peak}");
+    }
+
+    #[test]
+    fn pcm16_is_little_endian_clamped_and_base64() {
+        let bytes = pcm16_le(&[0.0, 1.0, -1.0, 0.5, 2.0, -3.0, f32::NAN, f32::INFINITY]);
+        let values: Vec<i16> = bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+        assert_eq!(values, [0, 32_767, -32_767, 16_384, 32_767, -32_767, 0, 0]);
+        assert_eq!(&bytes[2..4], &[0xff, 0x7f]);
+        assert_eq!(pcm16_base64(&[0.0, 1.0]), "AAD/fw==");
+        assert_eq!(pcm16_base64(&[]), "");
+    }
+
+    #[test]
+    fn the_ring_keeps_order_across_wrap_and_drops_the_newest_when_full() {
+        let (writer, reader) = ring(8);
+        let mut out = [0.0f32; 8];
+        writer.push([1.0, 2.0, 3.0, 4.0, 5.0].into_iter());
+        assert_eq!(reader.drain(&mut out[..3]), 3);
+        assert_eq!(&out[..3], &[1.0, 2.0, 3.0]);
+        writer.push((6..=12).map(|n| n as f32));
+        assert_eq!(reader.drain(&mut out), 8);
+        assert_eq!(out, [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        assert_eq!(reader.dropped(), 1, "12.0 did not fit");
+        assert_eq!(reader.drain(&mut out), 0);
+
+        // Producer and consumer on two threads: every sample once, in order.
+        let (writer, reader) = ring(64);
+        let producer = std::thread::spawn(move || {
+            for block in 0..200 {
+                writer.push((0..16).map(|n| (block * 16 + n) as f32));
+                std::thread::yield_now();
+            }
+        });
+        let mut seen = Vec::new();
+        let mut buffer = [0.0f32; 32];
+        while seen.len() + reader.dropped() < 3_200 {
+            let count = reader.drain(&mut buffer);
+            seen.extend_from_slice(&buffer[..count]);
+        }
+        producer.join().expect("producer");
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "out of order");
+        assert_eq!(seen.len() + reader.dropped(), 3_200);
+    }
+
+    #[test]
+    fn the_level_follows_lites_meter_curve_and_falls_slowly() {
+        assert_eq!(next_level(0, 0.0), 0);
+        assert_eq!(next_level(0, 0.008), 0, "the floor is silence");
+        assert_eq!(next_level(0, f32::NAN), 0);
+        assert_eq!(next_level(0, 0.5), 1000, "the ceiling is full scale");
+        let mid = next_level(0, 0.104);
+        assert!((700..=710).contains(&mid), "{mid}: square root of a half");
+        assert_eq!(next_level(1000, 0.0), 960, "it falls 40 a block");
+        assert_eq!(next_level(1000, 0.104), 960);
+        assert_eq!(next_level(500, 0.5), 1000, "it rises at once");
+        assert_eq!(level(), 0.0, "no microphone open in tests");
+    }
+
+    #[test]
+    fn capture_errors_name_their_codes() {
+        assert_eq!(classify("Access is denied. (0x80070005)"), CaptureError::Denied);
+        assert_eq!(classify("The requested device is no longer available."), CaptureError::Unavailable);
+        assert_eq!(CaptureError::Denied.code(), "mic_denied");
+        assert_eq!(CaptureError::Unavailable.code(), "mic_unavailable");
+        assert!(device_name_matches(" USB Headset ", "usb headset"));
+        assert!(!device_name_matches("", "usb headset"));
+    }
+}
