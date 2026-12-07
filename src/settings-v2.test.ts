@@ -17,6 +17,8 @@ function render(name: BoardName, overrides: Partial<View> = {}): string {
     now: FIXTURE_NOW,
     failure: null,
     capturingHotkey: false,
+    settingsSection: board.settingsSection,
+    usagePopover: board.usagePopover,
     ...overrides,
   });
 }
@@ -85,16 +87,17 @@ describe('the Overview', () => {
     expect(html.match(/class="overview-summary"/g)).toHaveLength(3);
   });
 
-  it('shows one tile for each of the eight settings destinations', () => {
+  it('shows one tile for each of the nine settings destinations', () => {
     const html = overview();
     expect(html).toContain('class="overview-tiles"');
-    expect(html.match(/class="overview-tile"/g)).toHaveLength(8);
+    expect(html.match(/class="overview-tile"/g)).toHaveLength(9);
     expect(html).toContain('data-action="settings-section" data-value="apps"');
+    expect(html).toContain('data-action="settings-section" data-value="usage"');
   });
 
   it('sends every tile to a destination that exists', () => {
     const html = overview();
-    const destinations = ['dictation', 'models', 'talkback', 'activity', 'appearance', 'updates', 'core', 'apps'] as const;
+    const destinations = ['dictation', 'models', 'talkback', 'activity', 'usage', 'appearance', 'updates', 'core', 'apps'] as const;
     for (const destination of destinations) {
       expect(html).toContain(`id="mini-open-${destination}" data-action="settings-section" data-value="${destination}"`);
       const page = render('Settings', { settingsSection: destination });

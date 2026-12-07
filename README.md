@@ -1,22 +1,87 @@
 # Automater™ Mini
 
-Mini is a free, open-source app for on-device dictation. Press a hotkey, speak
-and paste into the app you’re using. Review recent takes and save your preferred
-spellings. Optional Talk Back reads Claude Code notifications aloud. Windows has
-a floating dictation pill option. Hotkey paste on macOS needs
-Accessibility permission. Linux automatic paste uses X11 with `xdotool` and
-`xclip`. Copy remains available in the Mini window.
+<p align="center">
+  <img src="docs/media/compact-bar.webp" alt="Mini's compact bar after a take: pasted where your cursor was, with Copy and a 5 second countdown" width="400">
+</p>
 
-Mini has no account or telemetry. Speech runs locally. Mini downloads its speech
-models on first use.
+Free, local dictation, talk-back voice, Core 5 local AI session viewer, and `Ctrl+K` Search Everything for your apps. Your voice and transcripts never leave your computer.
 
-[Find official downloads on automater.ai](https://automater.ai/downloads/?app=mini&src=mini-github)
-or [read the Mini changelog](https://automater.ai/changelog/?app=mini).
+MPL-2.0 · Windows · macOS · Linux · No account · Runs locally on your hardware
 
-For a searchable local library of your AI sessions, see [Automater Lite](https://automater.ai/?src=mini-github).
-For the full workspace, see [Automater Desktop](https://automater.ai/desktop/?src=mini-github).
+[Download for Windows](https://automater.ai/downloads/?app=mini&src=mini-github)
+· [Changelog](https://automater.ai/changelog/?app=mini)
+· [Standalone Recall MCP](https://github.com/automater-ai/recall)
 
-## Build and test the community edition
+## What it does
+
+**Hotkey dictation.** Hold or toggle. Key chords or modifiers only, like
+Ctrl+Win. Works next to apps that use the same keys.
+
+**A bar, not a window.** Takes show in a small bar at the top centre, then
+fade. Your app keeps focus.
+
+**Local Chats (Core 5).** Browse, filter, and read your local AI coding
+conversations across **Claude Code**, **OpenAI Codex**, **Gemini CLI**,
+**Grok CLI**, and **Grok Bot**. Indexed locally with SQLite FTS5; 16 secret
+rules mask credentials before anything is written to disk, and thinking/tool
+payloads stay excluded.
+
+**`Ctrl+K` Search Everything.** One keyboard shortcut searches across your
+Core 5 conversations, dictation history, spoken agent lines, and quick actions
+in a single unified palette.
+
+**Built-in Recall MCP.** Shares `~/.automater-recall/index.db`
+(`%LOCALAPPDATA%\automater-recall\index.db` on Windows) concurrently over
+SQLite WAL with the standalone [Automater™ Recall](https://github.com/automater-ai/recall)
+MCP server (`npx -y @automater-ai/recall`), or run `automater-mini mcp`
+directly over stdio.
+
+**Voice activity.** Every take is kept with Copy. Agent replies are kept with
+Play.
+
+**Agents talk back.** One click adds Claude Code hooks, so finished tasks are
+read aloud.
+
+**Learns your spelling.** A dictionary, plus corrections you make after a paste
+(Windows).
+
+**AI usage at a glance.** Rings for two AI providers you pick, like Claude and
+Codex.
+
+## Screenshots
+
+| Voice activity | Voice, with usage rings | Settings, Usage |
+| --- | --- | --- |
+| ![Voice activity: each take with its length, Pasted, and Copy](docs/media/voice-activity.webp) | ![Voice tab with the last takes and Claude and Codex usage rings in the footer](docs/media/voice-usage-rings.webp) | ![Settings, Usage: pick up to two providers for the footer](docs/media/settings-usage.webp) |
+
+Mini on Windows 11. The usage numbers are sample values.
+
+## What touches the network
+
+| What | When | Goes to |
+| --- | --- | --- |
+| Speech models | First run, once | The model host |
+| Update check | At start, daily | automater.ai |
+| Usage rings | Only after you pick providers, every 10 min | That provider only |
+| Local chats & Recall index | Never | Stays on your computer |
+| Your voice, your text | Never | Stays on your computer |
+
+## Want 70+ providers, semantic search, and cross-device sync?
+
+Automater Lite tracks usage across every AI tool you use, warns before limits,
+and indexes 70+ tools (including IDEs and web chats) with semantic vector
+search, session digests, notes, and cross-device sync. When Lite runs, Mini
+uses its usage numbers and yields the dictation seat automatically.
+
+<p align="center">
+  <img src="docs/media/usage-pop.webp" alt="A usage ring opened: Claude's weekly and 5-hour limits, from Automater Lite" width="320">
+</p>
+
+[Get Automater Lite](https://automater.ai/?src=mini-github)
+· [Standalone Recall MCP](https://github.com/automater-ai/recall)
+· [Automater Desktop](https://automater.ai/desktop/?src=mini-github)
+
+## Build from source
 
 Install Rust, Node.js 22, pnpm 10.29.2, Python 3 and the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
@@ -40,5 +105,12 @@ directory. See the worker project's instructions for its native library
 requirements.
 
 This source export builds **Mini (community build)** with a neutral icon.
+Speech uses the [automater-voice](https://github.com/automater-ai/automater-voice)
+worker, and local session search uses the MIT-licensed `automater-local-index`
+and `automater-recall-bin` crates shared with [Automater™ Recall](https://github.com/automater-ai/recall).
 See [licensing and dependency notices](THIRD-PARTY-NOTICES.md),
 [trademark policy](TRADEMARKS.md), and the [contribution guide](CONTRIBUTING.md).
+
+MPL-2.0 for the Mini app code; Apache-2.0 for dictation/voice-model crates; MIT
+for local-index and Recall crates. Automater and the Automater mark are
+trademarks; see TRADEMARKS.md. Made by [AUTOMATER.ai](https://automater.ai/?src=mini-github).

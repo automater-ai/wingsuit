@@ -6,15 +6,20 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { STATE_EVENT, type BarActivity, type CommandName, type Commands, type Destination, type MiniState, type SettingsPatch, type Take } from './contracts/ipc';
-import { BOARDS, FIXTURE_NOW, isBoardName } from './fixtures';
+import { STATE_EVENT, type BarActivity, type ChatProviderId, type CommandName, type Commands, type Destination, type MiniState, type SearchScope, type SettingsPatch, type Take, type UsageProviderId } from './contracts/ipc';
+import { BOARDS, FIXTURE_NOW, isBoardName, type Board } from './fixtures';
 import { shortcutRecorder, type ShortcutCapture } from './shortcut';
 import { renderApp, TABS, type Tab, type View } from './ui/app';
+import { emptyChatsView, type ChatProviderFilter } from './ui/chats';
+import { emptyPaletteState, flattenPaletteItems, localSearchFallback, type PaletteItem } from './ui/palette';
 import { isSettingsSection } from './ui/settings';
 import { errorSentence } from './ui/parts';
 import { installSharedLook, refreshSharedLook, stampSharedLook } from './shared-look';
+import { stateGate } from './state-gate';
 
 const HISTORY_LIMIT = 200;
+/** A command's state reply never overwrites a newer state event. */
+const replies = stateGate();
 const hasHost = '__TAURI_INTERNALS__' in window;
 const root = document.getElementById('app') as HTMLElement;
 /** The fixtures' relative times are measured from their own clock. */
@@ -27,6 +32,10 @@ let recorder = shortcutRecorder('windows');
 let barHeight = 0;
 let pointerInside = false;
 let activityRequest = 0;
+let chatsRequest = 0;
+let chatsDebounce: number | undefined;
+let paletteRequest = 0;
+let paletteDebounce: number | undefined;
 let settingsOpenerId = '';
 let noteSaving = false;
 
@@ -64,11 +73,15 @@ function updateChildren(parent: Node, next: Node): void {
         if (!desired.hasAttribute(name)) current.removeAttribute(name);
       }
       for (const { name, value } of desired.attributes) {
+        if (current instanceof HTMLInputElement && name === 'value' && current === document.activeElement) continue;
         if (current.getAttribute(name) !== value) current.setAttribute(name, value);
       }
       // Value changes for mounted editors are explicit actions, never a render side effect.
       if (!(current instanceof HTMLTextAreaElement)) updateChildren(current, desired);
       if (current instanceof HTMLSelectElement && desired instanceof HTMLSelectElement && current.value !== desired.value) {
+        current.value = desired.value;
+      }
+      if (current instanceof HTMLInputElement && desired instanceof HTMLInputElement && current !== document.activeElement && current.value !== desired.value) {
         current.value = desired.value;
       }
     } else if (current.nodeValue !== desired.nodeValue) {
@@ -157,8 +170,9 @@ async function refreshHistory(): Promise<void> {
 }
 
 async function setSettings(patch: SettingsPatch): Promise<void> {
+  const mark = replies.mark();
   const state = await run('mini_set_settings', { patch });
-  if (state) {
+  if (state && replies.fresh(mark)) {
     view.state = state;
     render();
   }
@@ -210,6 +224,198 @@ function setCapture(active: boolean): void {
   if (hasHost) void run('mini_hotkey_recording', { active });
 }
 
+function chatsState() {
+  return (view.chats ??= emptyChatsView());
+}
+
+function paletteState() {
+  return (view.palette ??= emptyPaletteState());
+}
+
+function isChatProviderFilter(value: string | undefined): value is ChatProviderFilter {
+  return value === 'all' || value === 'claude-code' || value === 'codex' || value === 'gemini' || value === 'grok' || value === 'grok-bot';
+}
+
+function isSearchScope(value: string | undefined): value is SearchScope {
+  return value === 'all' || value === 'chats' || value === 'takes' || value === 'agents' || value === 'actions';
+}
+
+async function loadChatsList(append = false, cursor: number | null = null): Promise<void> {
+  const chats = chatsState();
+  if (!hasHost) {
+    render();
+    return;
+  }
+  const req = ++chatsRequest;
+  chats.loading = true;
+  render();
+  const res = await run('mini_chats_list', {
+    query: chats.query.trim() || null,
+    provider: chats.provider === 'all' ? null : (chats.provider satisfies ChatProviderId),
+    project: null,
+    limit: 20,
+    cursor: append ? cursor : null,
+  });
+  if (req !== chatsRequest) return;
+  chats.loading = false;
+  if (res) {
+    chats.hits = append ? [...chats.hits, ...res.hits] : res.hits;
+    chats.nextCursor = res.nextCursor;
+  }
+  render();
+}
+
+async function openChatSession(sessionId: string, append = false, cursor: number | null = null): Promise<void> {
+  const chats = chatsState();
+  view.tab = 'chats';
+  view.page = undefined;
+  view.settingsSection = undefined;
+  if (!hasHost) {
+    render();
+    return;
+  }
+  chats.detailLoading = true;
+  if (!append) chats.detail = null;
+  render();
+  const res = await run('mini_chats_get', {
+    sessionId,
+    level: 'full',
+    around: null,
+    cursor: append ? cursor : null,
+    maxTokens: null,
+  });
+  chats.detailLoading = false;
+  if (res) {
+    if (append && chats.detail && chats.detail.sessionId === res.sessionId) {
+      const seen = new Set(chats.detail.messages.map((m) => m.ordinal));
+      chats.detail = {
+        ...res,
+        messages: [...chats.detail.messages, ...res.messages.filter((m) => !seen.has(m.ordinal))],
+      };
+    } else {
+      chats.detail = res;
+    }
+  }
+  render();
+}
+
+async function refreshChatsIndex(): Promise<void> {
+  const chats = chatsState();
+  if (!hasHost) return;
+  chats.loading = true;
+  render();
+  const mark = replies.mark();
+  const state = await run('mini_chats_refresh');
+  if (state && replies.fresh(mark)) view.state = state;
+  await loadChatsList(false, null);
+}
+
+async function runPaletteSearch(): Promise<void> {
+  const palette = paletteState();
+  if (!hasHost) {
+    palette.result = localSearchFallback(palette.query, palette.scope, chatsState().hits, view.history, view.agents);
+    palette.activeIndex = 0;
+    palette.loading = false;
+    render();
+    return;
+  }
+  const req = ++paletteRequest;
+  palette.loading = true;
+  render();
+  const res = await run('mini_search_everything', {
+    query: palette.query,
+    scope: palette.scope,
+    limit: 8,
+  });
+  if (req !== paletteRequest) return;
+  palette.loading = false;
+  if (res) {
+    palette.result = res;
+    const total = flattenPaletteItems(res).length;
+    palette.activeIndex = total > 0 ? Math.min(palette.activeIndex, total - 1) : 0;
+  }
+  render();
+}
+
+function openPalette(): void {
+  if (view.state.bar) return;
+  setCapture(false);
+  closeQuickMenu();
+  view.usagePopover = undefined;
+  const palette = paletteState();
+  palette.open = true;
+  palette.activeIndex = 0;
+  render();
+  const input = root.querySelector<HTMLInputElement>('#palette-input');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+  void runPaletteSearch();
+}
+
+function closePalette(): void {
+  const palette = paletteState();
+  if (!palette.open) return;
+  palette.open = false;
+  render();
+}
+
+function executePaletteItem(item: PaletteItem): void {
+  closePalette();
+  switch (item.kind) {
+    case 'chat':
+      void openChatSession(item.hit.sessionId);
+      break;
+    case 'take':
+      void copy(item.take.text);
+      activateTab('history');
+      break;
+    case 'agent':
+      void copy(item.agent.text);
+      activateTab('history');
+      break;
+    case 'action':
+      switch (item.action.id) {
+        case 'start-dictation':
+          activateTab('voice');
+          void run('mini_dictation_start');
+          break;
+        case 'tab-chats':
+          activateTab('chats');
+          break;
+        case 'refresh-chats':
+          activateTab('chats');
+          void refreshChatsIndex();
+          break;
+        case 'note-open':
+          view.tab = 'voice';
+          view.page = 'note';
+          render();
+          break;
+        case 'dictionary-open':
+          view.tab = 'settings';
+          view.page = 'dictionary';
+          render();
+          focus('dictionary-preferred');
+          break;
+        case 'tab-history':
+          activateTab('history');
+          break;
+        case 'tab-agents':
+          activateTab('agents');
+          break;
+        case 'settings-usage':
+          openUsageSettings();
+          break;
+        case 'tab-settings':
+          activateTab('settings');
+          break;
+      }
+      break;
+  }
+}
+
 function activateTab(tab: Tab, moveFocus = false): void {
   setCapture(false);
   view.tab = tab;
@@ -217,7 +423,9 @@ function activateTab(tab: Tab, moveFocus = false): void {
   settingsOpenerId = '';
   view.page = undefined;
   view.settingsSection = undefined;
+  view.usagePopover = undefined;
   render();
+  if (tab === 'chats' && hasHost && !chatsState().detail) void loadChatsList(false, null);
   if (moveFocus) focus(`tab-${tab}`);
   barActivity('open');
 }
@@ -261,6 +469,16 @@ function onInput(event: Event): void {
     const draft = view.dictionaryDraft ??= { spoken: '', preferred: '' };
     if (target.name === 'preferred') draft.preferred = target.value;
     if (target.name === 'spoken') draft.spoken = target.value;
+  } else if (target instanceof HTMLInputElement && target.id === 'chats-query') {
+    chatsState().query = target.value;
+    window.clearTimeout(chatsDebounce);
+    chatsDebounce = window.setTimeout(() => void loadChatsList(false, null), 140);
+  } else if (target instanceof HTMLInputElement && target.id === 'palette-input') {
+    const palette = paletteState();
+    palette.query = target.value;
+    palette.activeIndex = 0;
+    window.clearTimeout(paletteDebounce);
+    paletteDebounce = window.setTimeout(() => void runPaletteSearch(), 90);
   }
 }
 
@@ -291,14 +509,124 @@ async function onDictionarySubmit(event: SubmitEvent): Promise<void> {
   if (state) setDictionaryFields();
 }
 
+function isUsageProvider(value: string | undefined): value is UsageProviderId {
+  return value === 'claude' || value === 'codex' || value === 'kimi' || value === 'zai';
+}
+
+function openUsageSettings(): void {
+  setCapture(false);
+  view.tab = 'settings';
+  view.page = undefined;
+  view.settingsSection = 'usage';
+  view.confirmSettingsAction = undefined;
+  view.usagePopover = undefined;
+  render();
+  focus('mini-settings-heading');
+  const mark = replies.mark();
+  void run('mini_usage_refresh').then((state) => {
+    if (state && replies.fresh(mark)) {
+      view.state = state;
+      render();
+    }
+  });
+}
+
+function toggleUsageProvider(id: UsageProviderId): void {
+  const picks = view.state.settings.usageProviders;
+  const next = picks.includes(id) ? picks.filter((item) => item !== id) : picks.length < 2 ? [...picks, id] : picks;
+  if (next.length === picks.length && next.every((item, index) => item === picks[index])) return;
+  void setSettings({ usageProviders: next });
+}
+
 function onClick(event: MouseEvent): void {
   if (!view || !(event.target instanceof Element)) return;
   const target = event.target.closest<HTMLElement>('[data-action]');
   if (!event.target.closest('.quick-footer')) closeQuickMenu();
+  if (view.usagePopover && !event.target.closest('.usage-ring, .usage-pop')) {
+    view.usagePopover = undefined;
+    if (!target) {
+      render();
+      return;
+    }
+  }
   if (!target || target.tagName === 'SELECT') return;
-  const { action, tab, key, value, take, path, line } = target.dataset;
+  const { action, tab, key, value, take, path, line, session, ordinal, cursor, index } = target.dataset;
   if (target.tagName === 'A') event.preventDefault();
   switch (action) {
+    case 'palette-open':
+      openPalette();
+      break;
+    case 'palette-close':
+      closePalette();
+      break;
+    case 'palette-stop':
+      break;
+    case 'palette-scope':
+      if (isSearchScope(value)) {
+        const palette = paletteState();
+        palette.scope = value;
+        palette.activeIndex = 0;
+        void runPaletteSearch();
+        focus('palette-input');
+      }
+      break;
+    case 'recall-copy-mcp': {
+      const snippet = JSON.stringify(
+        { mcpServers: { 'automater-recall': { command: 'npx', args: ['-y', '@automater-ai/recall'] } } },
+        null,
+        2,
+      );
+      void copy(snippet);
+      break;
+    }
+    case 'palette-select': {
+      const idx = Number(index);
+      const item = flattenPaletteItems(paletteState().result)[idx];
+      if (item) executePaletteItem(item);
+      break;
+    }
+    case 'chats-provider':
+      if (isChatProviderFilter(value)) {
+        chatsState().provider = value;
+        void loadChatsList(false, null);
+      }
+      break;
+    case 'chats-refresh':
+      void refreshChatsIndex();
+      break;
+    case 'chats-more':
+      if (cursor !== undefined) void loadChatsList(true, Number(cursor));
+      break;
+    case 'chat-open':
+      if (session) void openChatSession(session);
+      break;
+    case 'chat-back':
+      chatsState().detail = null;
+      render();
+      break;
+    case 'chat-load-more': {
+      const detail = chatsState().detail;
+      if (detail && cursor !== undefined) void openChatSession(detail.sessionId, true, Number(cursor));
+      break;
+    }
+    case 'chat-copy-msg': {
+      const msg = chatsState().detail?.messages.find((m) => String(m.ordinal) === ordinal);
+      if (msg) void copy(msg.text);
+      break;
+    }
+    case 'chat-copy-all': {
+      const detail = chatsState().detail;
+      if (detail) {
+        const formatted = detail.messages
+          .map((m) => `${m.role === 'user' ? 'You' : detail.providerLabel}:\n${m.text}`)
+          .join('\n\n');
+        void copy(formatted);
+      }
+      break;
+    }
+    case 'chat-open-folder':
+      if (session) void run('mini_chats_open_folder', { sessionId: session });
+      break;
     case 'tab':
       activateTab(tab as Tab, target.tagName === 'A');
       break;
@@ -401,11 +729,28 @@ function onClick(event: MouseEvent): void {
         settingsOpenerId = target.id;
         view.settingsSection = value;
         view.confirmSettingsAction = undefined;
+        view.usagePopover = undefined;
         render();
         focus('mini-settings-heading');
         // These pages show the saved appearance report. Read it once when opened.
         if (value === 'appearance' || value === 'core' || value === 'apps') refreshSharedLook();
+        if (value === 'usage') {
+          const mark = replies.mark();
+          void run('mini_usage_refresh').then((state) => {
+            if (state && replies.fresh(mark)) {
+              view.state = state;
+              render();
+            }
+          });
+        }
       }
+      break;
+    case 'show-usage':
+      openUsageSettings();
+      break;
+    case 'usage-ring':
+      view.usagePopover = view.usagePopover === value ? undefined : isUsageProvider(value) ? value : undefined;
+      render();
       break;
     case 'settings-back': {
       setCapture(false);
@@ -514,6 +859,11 @@ function onClick(event: MouseEvent): void {
 }
 
 function onChange(event: Event): void {
+  const target = event.target;
+  if (target instanceof HTMLInputElement && target.dataset.action === 'usage-toggle' && isUsageProvider(target.dataset.value)) {
+    toggleUsageProvider(target.dataset.value);
+    return;
+  }
   const select = event.target as HTMLSelectElement;
   const { action, key } = select.dataset;
   if (action === 'talkback-voice') {
@@ -533,7 +883,42 @@ function stopCapture(): void {
 function onKeyDown(event: KeyboardEvent): void {
   if (!view) return;
   if (!view.capturingHotkey) {
-    if (event.key === 'Escape' && view.quickOpen) {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (paletteState().open) closePalette();
+      else openPalette();
+      return;
+    }
+    if (paletteState().open) {
+      const palette = paletteState();
+      const items = flattenPaletteItems(palette.result);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closePalette();
+      } else if (event.key === 'ArrowDown' && items.length > 0) {
+        event.preventDefault();
+        palette.activeIndex = (palette.activeIndex + 1) % items.length;
+        render();
+      } else if (event.key === 'ArrowUp' && items.length > 0) {
+        event.preventDefault();
+        palette.activeIndex = (palette.activeIndex - 1 + items.length) % items.length;
+        render();
+      } else if (event.key === 'Enter' && items.length > 0) {
+        event.preventDefault();
+        const item = items[palette.activeIndex];
+        if (item) executePaletteItem(item);
+      }
+      return;
+    }
+    if (event.key === 'Escape' && view.tab === 'chats' && chatsState().detail) {
+      event.preventDefault();
+      chatsState().detail = null;
+      render();
+    } else if (event.key === 'Escape' && view.usagePopover) {
+      event.preventDefault();
+      view.usagePopover = undefined;
+      render();
+    } else if (event.key === 'Escape' && view.quickOpen) {
       event.preventDefault();
       closeQuickMenu();
     } else if (event.key === 'Escape' && !event.isComposing && !(event.target instanceof HTMLSelectElement)
@@ -614,8 +999,20 @@ async function boot(): Promise<void> {
 
   if (!hasHost) {
     const name = new URLSearchParams(location.search).get('board');
-    const board = BOARDS[isBoardName(name) ? name : 'Main'];
-    view = { state: board.state, history: board.history, agents: 'agents' in board ? board.agents : [], tab: board.tab, now: FIXTURE_NOW, failure: null, capturingHotkey: false };
+    const board: Board = BOARDS[isBoardName(name) ? name : 'Main'];
+    view = {
+      state: board.state,
+      history: board.history,
+      agents: board.agents ?? [],
+      tab: board.tab,
+      now: FIXTURE_NOW,
+      failure: null,
+      capturingHotkey: false,
+      settingsSection: board.settingsSection,
+      usagePopover: board.usagePopover,
+      chats: board.chats ?? emptyChatsView(),
+      palette: board.palette ?? emptyPaletteState(),
+    };
     render();
     return;
   }
@@ -629,9 +1026,21 @@ async function boot(): Promise<void> {
     changed: () => { if (view.tab === 'settings') render(); },
   });
   refreshSharedLook();
-  view = { state, history: [], agents: [], tab: 'voice', now: Date.now(), failure: null, capturingHotkey: false };
+  view = {
+    state,
+    history: [],
+    agents: [],
+    tab: 'voice',
+    now: Date.now(),
+    failure: null,
+    capturingHotkey: false,
+    chats: emptyChatsView(),
+    palette: emptyPaletteState(),
+  };
   render();
+  if (state.settings.usageProviders.length) void run('mini_usage_refresh');
   await listen<MiniState>(STATE_EVENT, (event) => {
+    replies.heard();
     const before = view.state;
     view.state = event.payload;
     // The only settings key the state event re-stamps; dataset writes only,
@@ -648,6 +1057,13 @@ async function boot(): Promise<void> {
     if (pointerInside && view.state.bar?.countdown && !before.bar?.countdown) barActivity('hover');
     render();
     if (before.activityRevision !== view.state.activityRevision) void refreshHistory();
+    const chatsChanged =
+      before.chats?.lastRefreshedAt !== view.state.chats?.lastRefreshedAt ||
+      before.chats?.totalSessions !== view.state.chats?.totalSessions;
+    if (chatsChanged) {
+      if (view.tab === 'chats' && !chatsState().detail) void loadChatsList(false, null);
+      if (paletteState().open) void runPaletteSearch();
+    }
   });
   await refreshHistory();
   // Keeps "12 min ago" honest while the window stays open.

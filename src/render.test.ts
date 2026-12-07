@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 import { describe, expect, it } from 'vitest';
 import type { HotkeyState } from './contracts/ipc';
-import { BOARDS, FIXTURE_NOW, KOKORO_BYTES, type BoardName } from './fixtures';
+import { BOARDS, FIXTURE_NOW, KOKORO_BYTES, type Board, type BoardName } from './fixtures';
 import { renderApp, TABS, type View } from './ui/app';
 import { bytesProgress, countdownRing, errorSentence, escapeHtml, formatElapsed, relativeTime } from './ui/parts';
 import { shortPath } from './ui/settings';
 import { liveWords } from './ui/voice';
 
 function render(name: BoardName, overrides: Partial<View> = {}): string {
-  const board = BOARDS[name];
+  const board: Board = BOARDS[name];
   return renderApp({
     state: board.state,
     history: board.history,
@@ -17,6 +17,10 @@ function render(name: BoardName, overrides: Partial<View> = {}): string {
     now: FIXTURE_NOW,
     failure: null,
     capturingHotkey: false,
+    settingsSection: board.settingsSection,
+    usagePopover: board.usagePopover,
+    chats: board.chats,
+    palette: board.palette,
     ...overrides,
   });
 }
@@ -143,6 +147,69 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Use the pill during dictation. The top bar shows while this is off.',
     'Start with Windows',
 
+  ],
+  UsageRings: [
+    'Dictation',
+    'Claude',
+    '42%',
+    'Codex',
+    '78%',
+  ],
+  UsagePopover: [
+    'Codex',
+    'checked by Mini',
+    'Weekly limit',
+    'See every provider in Automater Lite',
+  ],
+  UsageFirst: [
+    'Dictation',
+    'Show usage',
+    'words dictated',
+  ],
+  SettingsUsage: [
+    'Usage',
+    'Show in the footer (2 max)',
+    'Claude Code',
+    'Codex',
+    'Kimi Code',
+    'Z.ai GLM',
+    'Checked by Mini',
+    'Get Lite',
+  ],
+  SettingsUsageNeedsLite: [
+    'Needs Lite',
+    'Claude only answers its own app. Usage comes from Automater Lite.',
+    'Lite shows them all',
+  ],
+  SettingsUsageLite: [
+    'Numbers from Automater Lite',
+    'Get Lite',
+  ],
+  Chats: [
+    'Chats',
+    '3 local',
+    'Fix webhook retry backoff in payments-api',
+    'Async shader compilation stall',
+    'Nightly release verification',
+    'Core 5 local index',
+  ],
+  ChatDetail: [
+    'Chats',
+    'Fix webhook retry backoff in payments-api',
+    'Copy all',
+    'Open folder',
+    'Why did the Stripe webhook retry loop time out in CI?',
+    'Raised the webhook timeout to 15 seconds',
+  ],
+  SearchPalette: [
+    'Chats',
+    'Dictations',
+    'Agent speech',
+    'Actions',
+    'Fix webhook retry backoff in payments-api',
+    'explain why the payments test is flaky',
+    'The payment tests passed.',
+    'Ctrl+K',
   ],
 };
 

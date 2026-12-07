@@ -50,6 +50,14 @@ const ERROR_COPY: Record<string, string> = {
   activity_line_missing: 'This agent line is no longer in voice activity.',
   invalid_voice: 'That voice cannot be used.',
   hooks_not_installed: "Mini could not change that project's settings.",
+  usage_refresh_failed: 'Mini could not refresh usage right now.',
+  chats_unavailable: 'Mini could not open the local chat index.',
+  chats_refresh_failed: 'Mini could not refresh local chats right now.',
+  chats_search_failed: 'Mini could not search local chats right now.',
+  chats_read_failed: 'Mini could not read that chat session.',
+  chat_session_missing: 'That chat session is no longer in the local index.',
+  chat_folder_unavailable: 'That project folder is not available on this computer.',
+  invalid_provider: 'That provider filter is not recognized.',
   // The user closed the folder picker: nothing to say.
   folder_not_chosen: '',
 };
@@ -126,6 +134,9 @@ const MIC = '<rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5
 
 export const icons = {
   micTab: svg(16, '<rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"></path>'),
+  chat: svg(16, '<path d="M21 12a8 8 0 0 1-8 8H6l-3 2 1.2-3.6A8 8 0 1 1 21 12z"></path>'),
+  search: svg(15, '<circle cx="11" cy="11" r="6.5"></circle><path d="m20 20-4.2-4.2"></path>'),
+  refresh: svg(14, '<path d="M20 11a8 8 0 0 0-14.5-4.5M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5M20 20v-4h-4"></path>'),
   history: svg(16, '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path>'),
   speaker: svg(16, '<path d="M4 10v4h3l5 4V6L7 10zM15.5 9a4 4 0 0 1 0 6"></path>'),
   sliders: svg(16, '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"></path><circle cx="16" cy="7" r="2"></circle><circle cx="8" cy="17" r="2"></circle>'),

@@ -15,6 +15,8 @@ use std::{
 };
 
 const SHARED_STATE_DIR_ENV: &str = "AUTOMATER_SHARED_STATE_DIR";
+/// Lite's redacted plan-usage file, beside `dictation-owner.lock`.
+pub const USAGE_SNAPSHOT_FILE: &str = "usage-snapshot.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Os {

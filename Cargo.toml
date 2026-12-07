@@ -1,5 +1,11 @@
 [workspace]
-members = ["src-tauri", "crates/automater-dictation", "crates/automater-voice-models"]
+members = [
+  "src-tauri",
+  "crates/automater-dictation",
+  "crates/automater-local-index",
+  "crates/automater-recall-bin",
+  "crates/automater-voice-models",
+]
 resolver = "2"
 
 [profile.dev]

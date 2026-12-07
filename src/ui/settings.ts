@@ -12,6 +12,7 @@ import { renderAgents } from './agents';
 import { renderHistory } from './history';
 import { modeRow } from './voice';
 import { bytesProgress, escapeHtml, hotkeyLine, icons, keyChips, megabytes, settingsGroup, toggleSwitch } from './parts';
+import { usageSettings } from './usage';
 
 const ENGINES = [
   ['auto', 'Auto'],
@@ -26,6 +27,7 @@ const SECTION_TITLES = {
   models: 'Speech models',
   talkback: 'Agent talk-back',
   activity: 'Voice activity',
+  usage: 'Usage',
   appearance: 'Appearance',
   updates: 'Startup & updates',
   core: 'Automater Core',
@@ -337,6 +339,26 @@ function modelsStatus(state: MiniState): StatusLine {
   return { value: 'Not downloaded', detail: 'Mini needs the local speech files before dictation.', semantics: 'attention' };
 }
 
+function usageStatus(state: MiniState): StatusLine {
+  const picks = state.settings.usageProviders;
+  if (picks.length === 0) {
+    return { value: 'Off', detail: 'Pick up to two providers for the footer.', semantics: 'elective-off' };
+  }
+  const names = picks
+    .map((id) => state.usage.readings.find((row) => row.provider === id)?.label
+      ?? state.usage.available.find((row) => row.provider === id)?.label
+      ?? id)
+    .join(' · ');
+  const readings = state.usage.readings.filter((row) => picks.includes(row.provider));
+  if (readings.some((row) => row.state === 'needs-lite')) {
+    return { value: names, detail: 'Needs Automater Lite for a provider.', semantics: 'attention' };
+  }
+  if (readings.some((row) => row.state === 'signin')) {
+    return { value: names, detail: 'A provider needs a fresh sign-in.', semantics: 'attention' };
+  }
+  return { value: names, detail: 'Shown in the footer.', semantics: 'reported' };
+}
+
 function talkbackStatus(state: MiniState): StatusLine {
   const talk = state.talkBack;
   if (!talk.enabled) return { value: 'Off', detail: 'Agent replies stay on screen.', semantics: 'elective-off' };
@@ -412,6 +434,7 @@ function overviewTiles(state: MiniState, view: View): string {
   const models = modelsStatus(state);
   const talk = talkbackStatus(state);
   const dictation = dictationStatus(state);
+  const usage = usageStatus(state);
   const takes = view.history.length;
   const replies = view.agents.length;
   const pill: { value: StatusCopy; detail: StatusCopy } =
@@ -432,6 +455,7 @@ function overviewTiles(state: MiniState, view: View): string {
     ${tile('models', { text: models.value, semantics: models.semantics }, { text: models.detail })}
     ${tile('talkback', { text: talk.value, semantics: talk.semantics }, { text: talk.detail })}
     ${tile('activity', { text: `${takes} take${takes === 1 ? '' : 's'}` }, { text: `${replies} spoken repl${replies === 1 ? 'y' : 'ies'} kept.` })}
+    ${tile('usage', { text: usage.value, semantics: usage.semantics }, { text: usage.detail })}
     ${tile('appearance', pill.value, pill.detail)}
     ${tile('updates', { text: autostart ? 'Starts at login' : 'Manual start', semantics: autostart ? 'healthy' : 'elective-off' }, { text: `${channel} · Mini v${state.version}` })}
     ${tile('core', { text: look.status === 'report' ? 'Saved appearance report' : 'No confirmed report', semantics: look.status === 'report' ? 'reported' : 'unknown' }, { text: 'Managed in Desktop or Lite' })}
@@ -531,6 +555,7 @@ function detailContent(view: View, id: SettingsSection): string {
     case 'models': return modelsDetail(state);
     case 'talkback': return renderAgents(state, 'settings');
     case 'activity': return renderHistory(view, 'settings');
+    case 'usage': return usageSettings(state);
     case 'appearance':
       return settingsGroup('Computer appearance', coreLookRow(state, false, true))
         + settingsGroup('Window', navigationRow(state) + pillRow(state));

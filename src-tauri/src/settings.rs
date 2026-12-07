@@ -3,6 +3,7 @@
 //! (temp file, then rename). A missing or unreadable file yields the defaults
 //! and stays untouched until the next save.
 
+use crate::usage::{self, UsageProviderId};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use std::{
     fs,
@@ -105,6 +106,9 @@ pub struct Settings {
     /// Project folders whose Claude Code hooks Mini wrote, in the order added.
     pub talk_back_projects: Vec<String>,
     pub note: String,
+    /// Up to two providers whose plan usage Mini shows. Empty until the user picks.
+    #[serde(default, deserialize_with = "usage_providers")]
+    pub usage_providers: Vec<UsageProviderId>,
 }
 
 impl Default for Settings {
@@ -127,6 +131,7 @@ impl Default for Settings {
             talk_back_voice: DEFAULT_VOICE.to_string(),
             talk_back_projects: Vec::new(),
             note: String::new(),
+            usage_providers: Vec::new(),
         }
     }
 }
@@ -153,6 +158,7 @@ pub struct SettingsPatch {
     pub note: Option<String>,
     pub correction_learning: Option<bool>,
     pub follow_core_look: Option<bool>,
+    pub usage_providers: Option<Vec<UsageProviderId>>,
 }
 
 /// A present key, `null` included, becomes `Some(..)`.
@@ -186,7 +192,18 @@ pub fn load(path: &Path) -> Settings {
     if !voice_is_valid(&settings.talk_back_voice) {
         settings.talk_back_voice = DEFAULT_VOICE.to_string();
     }
+    settings.usage_providers = usage::sanitize_usage_providers(settings.usage_providers);
     settings
+}
+
+fn usage_providers<'de, D>(deserializer: D) -> Result<Vec<UsageProviderId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer).unwrap_or_default();
+    Ok(usage::sanitize_usage_providers(
+        raw.into_iter().filter_map(|id| UsageProviderId::parse(&id)),
+    ))
 }
 
 /// One of the 28 Kokoro voices the speech worker knows.
@@ -282,6 +299,9 @@ pub fn apply(current: &Settings, patch: SettingsPatch) -> Result<Settings, Strin
         }
         next.note = note;
     }
+    if let Some(providers) = patch.usage_providers {
+        next.usage_providers = usage::sanitize_usage_providers(providers);
+    }
     Ok(next)
 }
 
@@ -369,6 +389,34 @@ mod tests {
         assert_eq!(json["talkBackEnabled"], false);
         assert_eq!(json["talkBackVoice"], "af_heart");
         assert_eq!(json["talkBackProjects"], serde_json::json!([]));
+        assert_eq!(json["usageProviders"], serde_json::json!([]));
+        assert!(settings.usage_providers.is_empty());
+    }
+
+    #[test]
+    fn usage_providers_of_three_are_cut_to_two_on_load() {
+        let scratch = Scratch::new("settings-usage");
+        let path = settings_path(&scratch.0);
+        fs::write(
+            &path,
+            serde_json::json!({
+                "hotkey": "Ctrl+Alt+Shift+Space",
+                "hotkeyMode": "hold",
+                "micDeviceId": null,
+                "modelsDir": null,
+                "engineProvider": "auto",
+                "hudEnabled": false,
+                "autostart": false,
+                "updateChannel": "stable",
+                "usageProviders": ["claude", "codex", "kimi", "claude"]
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let settings = load(&path);
+        assert_eq!(settings.usage_providers, vec![UsageProviderId::Claude, UsageProviderId::Codex]);
+        let next = apply(&settings, patch(serde_json::json!({ "usageProviders": ["kimi", "zai", "claude"] }))).unwrap();
+        assert_eq!(next.usage_providers, vec![UsageProviderId::Kimi, UsageProviderId::Zai]);
     }
 
     #[test]

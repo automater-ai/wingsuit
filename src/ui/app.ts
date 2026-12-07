@@ -3,14 +3,17 @@
 // failure line, and the status box. As the bar: the head row and the
 // Dictation card, then the newest take with the countdown once the take ends.
 
-import type { AgentLine, BarState, MiniState, Take } from '../contracts/ipc';
+import type { AgentLine, BarState, MiniState, Take, UsageProviderId } from '../contracts/ipc';
 import { renderAgents } from './agents';
+import { emptyChatsView, renderChats, type ChatsViewState } from './chats';
 import { renderHistory } from './history';
+import { renderPalette, type PaletteState } from './palette';
 import { countdownRing, durationSeconds, escapeHtml, icons, productLine } from './parts';
 import { renderDictionary, renderSettings, type SettingsSection } from './settings';
+import { usageFooter } from './usage';
 import { dictationCard, lastTakes, renderVoice } from './voice';
 
-export type Tab = 'voice' | 'history' | 'agents' | 'settings';
+export type Tab = 'voice' | 'chats' | 'history' | 'agents' | 'settings';
 
 export interface View {
   state: MiniState;
@@ -31,10 +34,17 @@ export interface View {
   noteDraft?: string;
   dictionaryDraft?: { id?: string; spoken: string; preferred: string };
   dictionaryBusy?: boolean;
+  /** The footer ring whose popover is open. */
+  usagePopover?: UsageProviderId;
+  /** Local Core-5 Chats tab state (loaded on demand via IPC). */
+  chats?: ChatsViewState;
+  /** Ctrl+K Search Everything modal state. */
+  palette?: PaletteState;
 }
 
 export const TABS: { tab: Tab; label: string; icon: string }[] = [
   { tab: 'voice', label: 'Voice', icon: icons.micTab },
+  { tab: 'chats', label: 'Chats', icon: icons.chat },
   { tab: 'history', label: 'Activity', icon: icons.history },
   { tab: 'agents', label: 'Agents', icon: icons.speaker },
   { tab: 'settings', label: 'Settings', icon: icons.sliders },
@@ -52,23 +62,29 @@ function head(view: View): string {
     ({ tab, label, icon }) =>
       `<button type="button" id="tab-${tab}" role="tab" class="tab" aria-selected="${view.tab === tab}"${view.state.bar ? '' : ' aria-controls="mini-panel"'} tabindex="${view.tab === tab ? 0 : -1}" aria-label="${label}"${!showLabels && !view.state.bar ? ` title="${label}"` : ''} data-action="tab" data-tab="${tab}">${showLabels ? label : icon}</button>`,
   ).join('');
+  const searchBtn = view.state.bar
+    ? ''
+    : `<button type="button" id="search-toggle" class="icon-button" aria-label="Search everything (Ctrl+K)" title="Search everything (Ctrl+K)" data-action="palette-open">${icons.search}</button>`;
   // The Automater mark belongs to the official build only.
   return `<div class="head" data-tauri-drag-region>
     ${mark(view.state.official)}
     <div class="tabs${showLabels ? ' has-labels' : ''}" role="tablist" aria-label="Sections" data-tauri-drag-region>${tabs}</div>
+    ${searchBtn}
     <button type="button" class="icon-button" aria-label="Close" data-action="close">${icons.close}</button>
   </div>`;
 }
 
 function footer(view: View): string {
   const words = view.history.reduce((total, take) => total + (take.text.match(/\S+/gu)?.length ?? 0), 0);
+  const wordsHtml = `<span title="Words in retained dictation activity">${words.toLocaleString()} ${words === 1 ? 'word' : 'words'} dictated<span class="visually-hidden"> in retained dictation activity</span></span>`;
   return `<footer class="status quick-footer" aria-label="${escapeHtml(productLine(view.state))}">
     <button type="button" id="quick-toggle" class="chip-button quick-toggle" aria-label="Quick actions" aria-expanded="${Boolean(view.quickOpen)}" aria-controls="quick-actions" data-action="quick-toggle">+</button>
-    <span title="Words in retained dictation activity">${words.toLocaleString()} ${words === 1 ? 'word' : 'words'} dictated<span class="visually-hidden"> in retained dictation activity</span></span>
+    ${usageFooter(view.state.usage, view.state.settings.usageProviders, wordsHtml, view.usagePopover, view.now)}
     <div class="quick-actions" id="quick-actions"${view.quickOpen ? '' : ' hidden'}>
+      <button type="button" data-action="palette-open">Search everything (Ctrl+K)</button>
+      <button type="button" data-action="note-open">Notepad</button>
       <button type="button" data-action="destination" data-value="website">Automater apps <span aria-hidden="true">↗</span></button>
       <button type="button" data-action="destination" data-value="account">Account <span aria-hidden="true">↗</span></button>
-      <button type="button" data-action="note-open">Notepad</button>
     </div>
   </footer>`;
 }
@@ -92,6 +108,8 @@ function body(view: View): string {
   if (view.page === 'note') return renderNote(view);
   if (view.page === 'dictionary') return renderDictionary(view);
   switch (view.tab) {
+    case 'chats':
+      return renderChats(view.chats ?? emptyChatsView(), view.state.chats, view.now);
     case 'history':
       return renderHistory(view);
     case 'agents':
@@ -128,6 +146,7 @@ export function renderApp(view: View): string {
     ? `<div class="status failure" role="alert">${escapeHtml(view.failure)}</div>`
     : '';
   if (view.state.bar) return renderBar(view, view.state.bar, failure);
+  const palette = view.palette?.open ? renderPalette(view.palette, view.now) : '';
   return `<div class="mini">
     ${head(view)}
     <main class="main-panel" id="mini-panel" role="tabpanel" aria-labelledby="tab-${view.tab}" tabindex="0" data-render-key="${view.page ?? view.settingsSection ?? (view.tab === 'settings' ? `settings-${view.state.settings.settingsVersion ?? 'v2'}` : view.tab)}">
@@ -135,5 +154,6 @@ export function renderApp(view: View): string {
     </main>
     ${failure}
     ${footer(view)}
+    ${palette}
   </div>`;
 }

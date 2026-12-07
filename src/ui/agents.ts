@@ -48,6 +48,16 @@ export function renderAgents(state: MiniState, presentation: 'tab' | 'settings' 
       + settingsGroup('Claude Code projects', `${projects}${restart}${addProject}`)
       + (endpoint ? settingsGroup('Local listener', endpoint) : '');
   }
+  const indexed = state.chats?.totalSessions ?? 0;
+  const recallBadge = state.chats?.indexing ? 'Indexing' : `${indexed} local`;
+  const recallCard = `<div class="card">
+    <div class="card-head"><b class="card-title">Recall MCP</b><span class="badge ${state.chats?.indexing ? 'badge-downloading' : 'badge-ready'}">${escapeHtml(recallBadge)}</span></div>
+    <span class="hint">Let Claude Code, Codex or Gemini search your Core 5 local sessions over MCP (shares Mini's index).</span>
+    <div class="button-row">
+      <button type="button" class="chip-button" data-action="recall-copy-mcp">Copy MCP config</button>
+      <button type="button" class="link-button" data-action="tab" data-tab="chats">Open Chats</button>
+    </div>
+  </div>`;
   return `<div class="card">
     <div class="card-head"><b class="card-title">Agents talk back</b>${enable}</div>
     <span class="hint">${hint}</span>
@@ -62,5 +72,6 @@ export function renderAgents(state: MiniState, presentation: 'tab' | 'settings' 
     ${restart}
     ${addProject}
   </div>
+  ${recallCard}
   ${endpoint}`;
 }

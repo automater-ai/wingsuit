@@ -6,13 +6,16 @@
 use crate::{
     activity::RecentActivity,
     bar,
+    chats::{SearchScope, UnifiedSearchResult},
     dictation::Notify,
     settings::SettingsPatch,
     state::{MiniHost, MiniState, Take},
 };
+use automater_local_index::{GetResult, SearchResult};
 use std::{
     path::PathBuf,
     sync::{atomic::{AtomicBool, Ordering}, Arc},
+    thread,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -98,12 +101,24 @@ pub fn mini_shared_look_read(host: State<'_, MiniHost>) -> Result<crate::shared_
 pub fn mini_set_settings(app: AppHandle, patch: SettingsPatch) -> Result<MiniState, String> {
     let host = app.state::<MiniHost>();
     let start_at_login = host.current_settings().autostart;
+    let before = host.current_settings().usage_providers;
     host.set_settings(patch)?;
     let now = host.current_settings().autostart;
     if now != start_at_login {
         crate::autostart::apply(&app, now);
     }
-    Ok(emit_state(&app, &host))
+    let picks_changed = host.current_settings().usage_providers != before;
+    let state = emit_state(&app, &host);
+    if picks_changed {
+        let handle = app.clone();
+        let _ = thread::Builder::new().name("mini-usage".into()).spawn(move || {
+            let host = handle.state::<MiniHost>();
+            if host.poll_usage(true) {
+                emit_state(&handle, &host);
+            }
+        });
+    }
+    Ok(state)
 }
 
 #[tauri::command(async)]
@@ -174,6 +189,18 @@ pub fn mini_window_hide(app: AppHandle) -> Result<(), String> {
 pub fn mini_bar_activity(app: AppHandle, kind: bar::Activity) -> Result<(), String> {
     bar::activity(&app, kind);
     Ok(())
+}
+
+/// Re-read Lite's snapshot or check the picked providers.
+#[tauri::command]
+pub async fn mini_usage_refresh(app: AppHandle) -> Result<MiniState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<MiniHost>();
+        host.poll_usage(true);
+        emit_state(&app, &host)
+    })
+    .await
+    .map_err(|_| "usage_refresh_failed".to_string())
 }
 
 /// The bar's content height (CSS px), as the webview measured it.
@@ -303,6 +330,87 @@ pub fn mini_models_dir_pick(app: AppHandle, window: WebviewWindow) -> Result<Min
     let host = app.state::<MiniHost>();
     host.set_settings(SettingsPatch { models_dir: Some(Some(folder.to_string_lossy().into_owned())), ..SettingsPatch::default() })?;
     Ok(emit_state(&app, &host))
+}
+
+/// Query or list local Core-5 chat sessions from the shared SQLite FTS5 index.
+#[tauri::command]
+pub async fn mini_chats_list(
+    app: AppHandle,
+    query: Option<String>,
+    provider: Option<String>,
+    project: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<usize>,
+) -> Result<SearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<MiniHost>()
+            .chats
+            .list_sessions(query, provider, project, limit, cursor)
+    })
+    .await
+    .map_err(|_| "chats_search_failed".to_string())?
+}
+
+/// Read one masked chat session (bounded full transcript or excerpt window).
+#[tauri::command]
+pub async fn mini_chats_get(
+    app: AppHandle,
+    session_id: String,
+    level: Option<String>,
+    around: Option<u32>,
+    cursor: Option<u32>,
+    max_tokens: Option<usize>,
+) -> Result<GetResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<MiniHost>()
+            .chats
+            .get_session(session_id, level, around, cursor, max_tokens)
+    })
+    .await
+    .map_err(|_| "chats_read_failed".to_string())?
+}
+
+/// Force an incremental refresh of the shared Core-5 chat index and emit state.
+#[tauri::command]
+pub async fn mini_chats_refresh(app: AppHandle) -> Result<MiniState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<MiniHost>();
+        let _ = host.chats.refresh(true)?;
+        Ok(emit_state(&app, &host))
+    })
+    .await
+    .map_err(|_| "chats_refresh_failed".to_string())?
+}
+
+/// Unified `Ctrl+K` Search Everything: Core-5 chats + dictation takes + agent
+/// speech lines + built-in quick actions.
+#[tauri::command]
+pub async fn mini_search_everything(
+    app: AppHandle,
+    query: String,
+    scope: Option<SearchScope>,
+    limit: Option<usize>,
+) -> Result<UnifiedSearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<MiniHost>();
+        let takes = host.activity.recent_takes(200);
+        let agents = host.activity.recent_agents(200);
+        host.chats
+            .search_everything(query, scope.unwrap_or_default(), limit, takes, agents)
+    })
+    .await
+    .map_err(|_| "chats_search_failed".to_string())?
+}
+
+/// Open a chat session's local project folder in the OS file manager.
+#[tauri::command]
+pub async fn mini_chats_open_folder(app: AppHandle, session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = app.state::<MiniHost>().chats.session_folder(&session_id)?;
+        open::that_detached(&folder).map_err(|_| "chat_folder_unavailable".to_string())
+    })
+    .await
+    .map_err(|_| "chat_folder_unavailable".to_string())?
 }
 
 #[cfg(test)]

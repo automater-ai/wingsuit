@@ -102,6 +102,8 @@ export interface Settings {
   talkBackVoice: string;
   /** Project folders with Mini's Claude Code hooks; changed by the hook commands only. */
   talkBackProjects: string[];
+  /** Up to two providers whose plan usage Mini shows. Empty until the user picks. */
+  usageProviders: UsageProviderId[];
 }
 
 /** What `mini_set_settings` may change: everything but the talk-back keys. */
@@ -164,6 +166,119 @@ export interface MiniState {
   dictionary: DictionaryEntry[];
   correctionLearningSupported: boolean;
   updatesAvailable?: boolean;
+  usage: MiniUsage;
+  chats?: ChatsSummary;
+}
+
+export type ChatProviderId = 'claude-code' | 'codex' | 'gemini' | 'grok' | 'grok-bot';
+
+export interface ChatsSummary {
+  ready: boolean;
+  indexing: boolean;
+  totalSessions: number;
+  byProvider: Record<string, number>;
+  lastRefreshedAt: string | null;
+  incompleteCount: number;
+}
+
+export interface ChatSearchEvidence {
+  ordinal: number;
+  matchText: string;
+  reply: string | null;
+}
+
+export interface ChatSearchHit {
+  sessionId: string;
+  provider: ChatProviderId;
+  providerLabel: string;
+  project: string | null;
+  projectRaw: string | null;
+  title: string;
+  lastAt: string | null;
+  turns: number;
+  isSubagent: boolean;
+  ask: string;
+  evidence: ChatSearchEvidence | null;
+}
+
+export interface ChatSearchResult {
+  hits: ChatSearchHit[];
+  returnedHits: number;
+  consideredHits: number;
+  relaxed: 'none' | 'identifiers' | 'or';
+  truncated: boolean;
+  nextCursor: number | null;
+  incomplete: string[];
+  discoveryIncomplete: boolean;
+}
+
+export interface ChatMessage {
+  ordinal: number;
+  role: 'user' | 'assistant';
+  text: string;
+  at: string | null;
+}
+
+export interface ChatSessionDetail {
+  sessionId: string;
+  provider: ChatProviderId;
+  providerLabel: string;
+  project: string | null;
+  projectRaw: string | null;
+  title: string;
+  startedAt: string | null;
+  lastAt: string | null;
+  turns: number;
+  isSubagent: boolean;
+  level: 'excerpt' | 'full';
+  messages: ChatMessage[];
+  firstOrdinal: number;
+  lastOrdinal: number;
+  truncatedBefore: boolean;
+  truncatedAfter: boolean;
+  nextCursor: number | null;
+}
+
+export type SearchScope = 'all' | 'chats' | 'takes' | 'agents' | 'actions';
+
+export interface PaletteAction {
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+}
+
+export interface UnifiedSearchResult {
+  query: string;
+  chats: ChatSearchHit[];
+  takes: Take[];
+  agents: AgentLine[];
+  actions: PaletteAction[];
+  indexing: boolean;
+}
+
+export type UsageProviderId = 'claude' | 'codex' | 'kimi' | 'zai';
+
+export interface UsageWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetsAt: string | null;
+}
+
+export interface UsageReading {
+  provider: UsageProviderId;
+  label: string;
+  source: 'mini' | 'lite';
+  state: 'ok' | 'signin' | 'needs-lite' | 'unavailable' | 'error' | 'checking';
+  windows: UsageWindow[];
+  checkedAt: string | null;
+}
+
+export interface MiniUsage {
+  available: { provider: UsageProviderId; label: string; signedIn: boolean; needsLite: boolean }[];
+  readings: UsageReading[];
+  liteRunning: boolean;
 }
 
 /** One bounded read of the report Core saves beside the shared discovery
@@ -209,6 +324,18 @@ export interface Commands {
   mini_bar_activity: [{ kind: BarActivity }, void];
   /** The compact content's height in CSS px, measured after each render as the bar. */
   mini_bar_size: [{ height: number }, void];
+  /** Re-read Lite's snapshot or check the picked providers. */
+  mini_usage_refresh: [undefined, MiniState];
+  /** Query or list local Core-5 chat sessions from the shared SQLite FTS5 index. */
+  mini_chats_list: [{ query?: string | null; provider?: string | null; project?: string | null; limit?: number | null; cursor?: number | null }, ChatSearchResult];
+  /** Read one masked chat session (bounded full transcript or excerpt). */
+  mini_chats_get: [{ sessionId: string; level?: 'excerpt' | 'full' | null; around?: number | null; cursor?: number | null; maxTokens?: number | null }, ChatSessionDetail];
+  /** Refresh the shared Core-5 chat index and emit state. */
+  mini_chats_refresh: [undefined, MiniState];
+  /** Unified Ctrl+K search across Core-5 chats, dictation takes, agent speech and quick actions. */
+  mini_search_everything: [{ query: string; scope?: SearchScope | null; limit?: number | null }, UnifiedSearchResult];
+  /** Open a chat session's local project directory in the OS file manager. */
+  mini_chats_open_folder: [{ sessionId: string }, void];
 }
 
 export type CommandName = keyof Commands;

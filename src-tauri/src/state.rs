@@ -5,6 +5,7 @@
 use crate::{
     calibration::{Calibration, ChoiceKey},
     capture::{AudioSource, CpalSource},
+    chats::{ChatsStore, ChatsSummary},
     activity::{ActivityStore, AgentLine},
     dictation::{Dictation, Notify, Origin, Prewarm, TakeSetup, Warmup},
     downloads::{DownloadSetup, Downloader, Downloads, Fetch, NoFetch},
@@ -14,6 +15,7 @@ use crate::{
     paths,
     presence::{self, Presence, Ranked},
     settings::{self, Settings, SettingsPatch},
+    usage::{self, MiniUsage, UsageHttp, UsagePoller},
     speak::{self, OnSpeak, SpeakServer},
     speech::{CpalSink, Line, NoSink, Speech, TEST_LINE},
 };
@@ -243,6 +245,8 @@ pub struct MiniState {
     /// Set while the window is the bar (`bar.rs`).
     pub bar: Option<crate::bar::BarState>,
     pub activity_revision: u64,
+    pub usage: MiniUsage,
+    pub chats: ChatsSummary,
 }
 
 /// Everything behind the commands. Base paths come in from the caller, so
@@ -300,6 +304,11 @@ pub struct MiniHost {
     pub mini_exe: Option<PathBuf>,
     /// What the bar's driver says for `MiniState.bar`.
     pub bar: crate::bar::BarCell,
+    /// User home for provider sign-in files. Tests pass a temp dir.
+    pub home: PathBuf,
+    pub usage_http: Arc<dyn UsageHttp>,
+    usage: Mutex<UsagePoller>,
+    pub chats: Arc<ChatsStore>,
 }
 
 /// Lite and Desktop outrank Mini (decided 2026-11-13): what the seat poll
@@ -340,6 +349,8 @@ impl MiniHost {
         let activity = Arc::new(ActivityStore::new(app_data_dir.clone()));
         let dictionary = Arc::new(crate::dictionary::Dictionary::load(&app_data_dir));
         let corrections = Arc::new(crate::corrections::Learning::new(settings.correction_learning));
+        let home = app_data_dir.clone();
+        let chats = Arc::new(ChatsStore::for_test_dir(&app_data_dir));
         Self {
             app_data_dir,
             shared,
@@ -372,6 +383,10 @@ impl MiniHost {
             activity,
             mini_exe: None,
             bar: Arc::default(),
+            home,
+            usage_http: Arc::new(usage::NoHttp),
+            usage: Mutex::new(UsagePoller::default()),
+            chats,
         }
     }
 
@@ -390,8 +405,12 @@ impl MiniHost {
             paths::resolve_shared_state_paths(&app_data_dir, paths::Os::current(), paths::process_env);
         let default_models_dir = resolve_default_voice_models_dir(&app_data_dir);
         let automater_home = paths::resolve_automater_home(&app_data_dir, paths::Os::current(), paths::process_env);
+        let home = paths::user_home(paths::Os::current(), &paths::process_env).unwrap_or_else(|| app_data_dir.clone());
         let mut host = Self::new(app_data_dir, shared, default_models_dir, version);
         host.automater_home = automater_home;
+        host.home = home;
+        host.chats = Arc::new(ChatsStore::for_process());
+        host.usage_http = Arc::new(usage::ReqwestHttp::new());
         host.speak_port = speak::PREFERRED_PORT;
         host.engine = Arc::new(Engine::start(bundled_worker(resource_dir.clone())));
         host.speech = Arc::new(Speech::start(
@@ -767,12 +786,72 @@ impl MiniHost {
             return Err(format!("settings_not_saved: {error}"));
         }
         self.corrections.set_enabled(next.correction_learning);
+        let picks_changed = next.usage_providers != current.usage_providers;
         *self.settings.lock().map_err(|_| "settings_unavailable".to_string())? = next;
         // Away from `auto` and back measures again: the saved choice goes too.
         if provider_changed {
             self.calibration.forget();
         }
+        drop(_arming);
+        if picks_changed {
+            lock(&self.usage).mark_due();
+        }
         Ok(())
+    }
+
+    /// Re-read Lite's snapshot or check the picked providers. True when the
+    /// published usage changed. A take that is listening or transcribing waits.
+    /// HTTP runs with `self.usage` released so [`Self::snapshot`] is not blocked.
+    pub fn poll_usage(&self, force: bool) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        let now = (self.clock)();
+        let lite_running = presence::read(
+            &self.automater_home,
+            &self.shared.read_path(presence::DESKTOP_HEARTBEAT_FILE),
+            now,
+        )
+        .iter()
+        .any(|row| row.app == Ranked::Lite);
+        let picks = self.current_settings().usage_providers;
+        let last = {
+            let poller = lock(&self.usage);
+            if !force && !poller.due(now, &picks) {
+                return false;
+            }
+            poller.snapshot()
+        };
+        let next = usage::refresh(
+            &self.home,
+            paths::Os::current(),
+            &self.shared.read_path(paths::USAGE_SNAPSHOT_FILE),
+            &picks,
+            self.usage_http.as_ref(),
+            &self.version,
+            now,
+            &last.readings,
+            lite_running,
+        );
+        lock(&self.usage).store(now, next)
+    }
+
+    /// Incrementally refresh the shared local Core-5 chat index when due.
+    /// Skips while a dictation take is listening or transcribing so disk I/O
+    /// never contends with microphone capture or STT.
+    pub fn poll_chats(&self, force: bool) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        self.chats.refresh(force).unwrap_or(false)
     }
 
     /// Talk back on or off, saved. On opens the speak endpoint first, so a
@@ -969,6 +1048,8 @@ impl MiniHost {
             platform: Platform::current(),
             bar: lock(&self.bar).clone(),
             activity_revision: self.activity.revision(),
+            usage: lock(&self.usage).snapshot(),
+            chats: self.chats.summary(),
         }
     }
 }
@@ -2010,5 +2091,98 @@ pub(crate) mod tests {
         assert_eq!(state["hotkeyState"], "standby");
         assert!(["windows", "macos", "linux"].contains(&state["platform"].as_str().unwrap_or("")));
         assert!(!scratch.0.join("app-data").exists(), "a snapshot writes nothing");
+    }
+
+    struct HoldHttp {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl UsageHttp for HoldHttp {
+        fn get(&self, _url: &str, _headers: &[(&str, String)]) -> Result<usage::HttpReply, String> {
+            let _ = self.started.send(());
+            if let Some(rx) = self.release.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                let _ = rx.recv();
+            }
+            Ok(usage::HttpReply {
+                status: 200,
+                body: serde_json::json!({
+                    "five_hour": { "utilization": 42.5, "resets_at": "2026-07-16T01:00:00.000Z" },
+                    "seven_day": { "utilization": 61, "resets_at": "2026-07-21T00:00:00.000Z" }
+                })
+                .to_string(),
+                retry_after: None,
+            })
+        }
+    }
+
+    fn write_claude_creds(home: &Path) {
+        let path = home.join(".claude").join(".credentials.json");
+        fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        fs::write(
+            &path,
+            r#"{"claudeAiOauth":{"accessToken":"secret-claude-token","refreshToken":"secret-refresh"}}"#,
+        )
+        .expect("creds");
+    }
+
+    #[test]
+    fn snapshot_does_not_wait_while_usage_http_runs() {
+        let scratch = Scratch::new("usage-lock");
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        write_claude_creds(&host.home);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        host.usage_http = Arc::new(HoldHttp { started: started_tx, release: Mutex::new(Some(release_rx)) });
+        let patch = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "usageProviders": ["claude"] })).expect("patch");
+        assert_eq!(host.set_settings(patch), Ok(()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                host.poll_usage(true);
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).expect("http started");
+            let began = std::time::Instant::now();
+            let _ = host.snapshot();
+            assert!(
+                began.elapsed() < Duration::from_millis(400),
+                "snapshot waited on usage HTTP"
+            );
+            let _ = release_tx.send(());
+        });
+    }
+
+    #[test]
+    fn set_settings_does_not_run_usage_http_inline() {
+        let scratch = Scratch::new("usage-set-settings");
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        write_claude_creds(&host.home);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        host.usage_http = Arc::new(HoldHttp { started: started_tx, release: Mutex::new(Some(release_rx)) });
+        let patch = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "usageProviders": ["claude"] })).expect("patch");
+        let began = std::time::Instant::now();
+        assert_eq!(host.set_settings(patch), Ok(()));
+        assert!(began.elapsed() < Duration::from_millis(400));
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "set_settings started usage HTTP"
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(host.poll_usage(false), "picking marks the poll due");
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).expect("poll after pick");
+            let _ = release_tx.send(());
+        });
     }
 }

@@ -274,10 +274,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "automater-local-index"
+version = "0.1.0"
+dependencies = [
+ "libsqlite3-sys",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.17",
+ "time",
+ "walkdir",
+]
+
+[[package]]
 name = "automater-mini"
 version = "0.1.0"
 dependencies = [
  "automater-dictation",
+ "automater-local-index",
+ "automater-recall-bin",
  "automater-voice-models",
  "base64 0.22.1",
  "core-foundation",
@@ -286,6 +302,7 @@ dependencies = [
  "getrandom 0.2.16",
  "objc2-app-kit",
  "open",
+ "reqwest 0.12.24",
  "serde",
  "serde_json",
  "tauri",
@@ -298,6 +315,15 @@ dependencies = [
  "unicode-segmentation",
  "windows 0.61.3",
  "windows-core 0.61.2",
+]
+
+[[package]]
+name = "automater-recall-bin"
+version = "0.1.0"
+dependencies = [
+ "automater-local-index",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1350,6 +1376,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dff15bf788c671c1934e366d07e30c1814a8ef514e1af724a602e8a2fbe1b10"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -2291,6 +2318,17 @@ checksum = "416f7e718bdb06000964960ffa43b4335ad4012ae8b99060261aa4a8088d5ccb"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -3357,7 +3395,9 @@ checksum = "9d0946410b9f7b082a427e4ef5c8ff541a88b357bc6c637c40db3a68ac70a36f"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -5059,6 +5099,12 @@ dependencies = [
  "serde",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"

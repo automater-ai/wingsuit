@@ -9,6 +9,7 @@ mod activity;
 mod bar;
 mod calibration;
 mod capture;
+mod chats;
 mod commands;
 mod corrections;
 mod dictation;
@@ -31,6 +32,7 @@ mod speak;
 mod speech;
 mod state;
 mod tray;
+mod usage;
 #[cfg(all(windows, feature = "private-updater"))]
 mod private_update;
 
@@ -41,6 +43,12 @@ use tauri::{Manager, RunEvent, WindowEvent};
 /// through the first Automater app that accepts it. No window, no Tauri.
 pub fn run_hook() -> i32 {
     hook::run()
+}
+
+/// `automater-mini mcp`: standalone Recall MCP server over stdio against the
+/// shared local SQLite FTS5 index. No window, no Tauri.
+pub fn run_mcp() -> i32 {
+    automater_recall_lib::run_cli(&[])
 }
 
 /// How often Mini looks at who holds the dictation seat.
@@ -105,7 +113,13 @@ pub fn run() {
             thread::spawn(move || {
                 let host = handle.state::<state::MiniHost>();
                 host.refresh_mics();
+                if host.chats.load_cached_summary() {
+                    commands::emit_state(&handle, &host);
+                }
                 commands::emit_state(&handle, &host);
+                if host.poll_chats(false) {
+                    commands::emit_state(&handle, &host);
+                }
             });
             // Nothing tells Mini when Lite claims or releases the seat, or
             // when Lite or Desktop starts: look now (start-up arms the hotkey
@@ -122,12 +136,14 @@ pub fn run() {
                 loop {
                     let host = handle.state::<state::MiniHost>();
                     let acted = host.poll_seat();
+                    let usage_changed = host.poll_usage(false);
+                    let chats_changed = host.poll_chats(false);
                     let changed = watch.changed(host.owner_state());
                     let now_ready = host.models_ready();
                     let flipped = ready.replace(now_ready).is_some_and(|was| was != now_ready);
                     let now_heard = host.hotkey_state();
                     let moved = heard.replace(now_heard) != Some(now_heard);
-                    if acted || changed || flipped || moved {
+                    if acted || changed || flipped || moved || usage_changed || chats_changed {
                         commands::emit_state(&handle, &host);
                     }
                     thread::sleep(OWNER_POLL);
@@ -185,6 +201,12 @@ pub fn run() {
             commands::mini_models_dir_pick,
             commands::mini_bar_activity,
             commands::mini_bar_size,
+            commands::mini_usage_refresh,
+            commands::mini_chats_list,
+            commands::mini_chats_get,
+            commands::mini_chats_refresh,
+            commands::mini_search_everything,
+            commands::mini_chats_open_folder,
         ])
         .build(tauri::generate_context!())
         .expect("build Automater Mini")

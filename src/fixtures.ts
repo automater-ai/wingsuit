@@ -2,14 +2,21 @@
 // One state per approved comp board, for the dev preview (`?board=Main`) and
 // the tests. Values are the comp's; sizes are the model catalog's.
 
-import type { AgentLine, MiniState, ModelFileState, Settings, Take } from './contracts/ipc';
+import type { AgentLine, ChatSearchHit, ChatSessionDetail, ChatsSummary, MiniState, MiniUsage, ModelFileState, Settings, Take, UsageProviderId, UsageReading } from './contracts/ipc';
 import type { Tab } from './ui/app';
+import type { ChatsViewState } from './ui/chats';
+import { DEFAULT_PALETTE_ACTIONS, type PaletteState } from './ui/palette';
+import type { SettingsSection } from './ui/settings';
 
 export interface Board {
   state: MiniState;
   history: Take[];
   agents?: AgentLine[];
   tab: Tab;
+  settingsSection?: SettingsSection;
+  usagePopover?: UsageProviderId;
+  chats?: ChatsViewState;
+  palette?: PaletteState;
 }
 
 /** The boards' clock: relative times are measured from here. */
@@ -53,6 +60,143 @@ const SETTINGS: Settings = {
   talkBackEnabled: false,
   talkBackVoice: 'af_heart',
   talkBackProjects: [],
+  usageProviders: [],
+};
+
+const EMPTY_USAGE: MiniUsage = { available: [], readings: [], liteRunning: false };
+
+const SAMPLE_CHAT_HITS: ChatSearchHit[] = [
+  {
+    sessionId: 'claude-code:demo-payments',
+    provider: 'claude-code',
+    providerLabel: 'Claude Code',
+    project: 'payments-api',
+    projectRaw: 'D:\\code\\payments-api',
+    title: 'Fix webhook retry backoff in payments-api',
+    lastAt: ago(18),
+    turns: 14,
+    isSubagent: false,
+    ask: 'Why did the Stripe webhook retry loop time out in CI?',
+    evidence: {
+      ordinal: 4,
+      matchText: 'Raised the webhook timeout to 15 seconds and switched to exponential backoff.',
+      reply: null,
+    },
+  },
+  {
+    sessionId: 'gemini:shader-perf',
+    provider: 'gemini',
+    providerLabel: 'Gemini CLI',
+    project: 'render-kit',
+    projectRaw: 'D:\\code\\render-kit',
+    title: 'Async shader compilation stall',
+    lastAt: ago(95),
+    turns: 6,
+    isSubagent: false,
+    ask: 'Why did pipeline compilation block the UI thread?',
+    evidence: null,
+  },
+  {
+    sessionId: 'grok-bot:nightly-ops',
+    provider: 'grok-bot',
+    providerLabel: 'Grok Bot',
+    project: 'Deploy Bot',
+    projectRaw: null,
+    title: 'Nightly release verification',
+    lastAt: ago(220),
+    turns: 8,
+    isSubagent: false,
+    ask: 'Summarize the nightly staging health check.',
+    evidence: null,
+  },
+];
+
+const SAMPLE_CHAT_DETAIL: ChatSessionDetail = {
+  sessionId: 'claude-code:demo-payments',
+  provider: 'claude-code',
+  providerLabel: 'Claude Code',
+  project: 'payments-api',
+  projectRaw: 'D:\\code\\payments-api',
+  title: 'Fix webhook retry backoff in payments-api',
+  startedAt: ago(32),
+  lastAt: ago(18),
+  turns: 2,
+  isSubagent: false,
+  level: 'full',
+  messages: [
+    { ordinal: 0, role: 'user', text: 'Why did the Stripe webhook retry loop time out in CI?', at: ago(32) },
+    { ordinal: 1, role: 'assistant', text: 'Raised the webhook timeout to 15 seconds and added jittered backoff.', at: ago(18) },
+  ],
+  firstOrdinal: 0,
+  lastOrdinal: 1,
+  truncatedBefore: false,
+  truncatedAfter: false,
+  nextCursor: null,
+};
+
+const EMPTY_CHATS_SUMMARY: ChatsSummary = {
+  ready: true,
+  indexing: false,
+  totalSessions: 0,
+  byProvider: {},
+  lastRefreshedAt: null,
+  incompleteCount: 0,
+};
+
+const SAMPLE_CHATS_SUMMARY: ChatsSummary = {
+  ready: true,
+  indexing: false,
+  totalSessions: 3,
+  byProvider: { 'claude-code': 1, gemini: 1, 'grok-bot': 1 },
+  lastRefreshedAt: ago(2),
+  incompleteCount: 0,
+};
+
+function usageReading(provider: UsageProviderId, label: string, windows: UsageReading['windows'], extra: Partial<UsageReading> = {}): UsageReading {
+  return {
+    provider, label, source: 'mini', state: 'ok', windows,
+    checkedAt: '2026-11-11T14:58:00Z',
+    ...extra,
+  };
+}
+
+const SIGNED_IN = [
+  { provider: 'claude' as const, label: 'Claude', signedIn: true, needsLite: false },
+  { provider: 'codex' as const, label: 'Codex', signedIn: true, needsLite: false },
+  { provider: 'kimi' as const, label: 'Kimi', signedIn: true, needsLite: false },
+  { provider: 'zai' as const, label: 'Z.ai', signedIn: true, needsLite: false },
+];
+
+const USAGE_TWO: MiniUsage = {
+  available: SIGNED_IN,
+  readings: [
+    usageReading('claude', 'Claude', [
+      { id: 'five_hour', label: '5-hour', usedPercent: 42, resetsAt: '2026-11-11T21:10:00Z' },
+      { id: 'weekly', label: 'Weekly', usedPercent: 31, resetsAt: null },
+    ]),
+    usageReading('codex', 'Codex', [
+      { id: 'five_hour', label: '5-hour', usedPercent: 22, resetsAt: null },
+      { id: 'weekly', label: 'Weekly', usedPercent: 78, resetsAt: '2026-11-16T00:00:00Z' },
+    ]),
+  ],
+  liteRunning: false,
+};
+
+const USAGE_NEEDS: MiniUsage = {
+  available: [
+    { provider: 'claude', label: 'Claude', signedIn: true, needsLite: true },
+    { provider: 'codex', label: 'Codex', signedIn: true, needsLite: false },
+    { provider: 'kimi', label: 'Kimi', signedIn: true, needsLite: false },
+    { provider: 'zai', label: 'Z.ai', signedIn: true, needsLite: false },
+  ],
+  readings: [
+    usageReading('claude', 'Claude', [], { state: 'needs-lite' }),
+    usageReading('codex', 'Codex', [
+      { id: 'five_hour', label: '5-hour', usedPercent: 22, resetsAt: null },
+      { id: 'weekly', label: 'Weekly', usedPercent: 78, resetsAt: '2026-11-16T00:00:00Z' },
+    ]),
+  ],
+  liteRunning: false,
 };
 
 /** The Kokoro archive, as the catalog sizes it. */
@@ -107,6 +251,8 @@ function state(overrides: Partial<MiniState> = {}): MiniState {
     activityRevision: 0,
     dictionary: [],
     correctionLearningSupported: true,
+    usage: EMPTY_USAGE,
+    chats: EMPTY_CHATS_SUMMARY,
     ...overrides,
   };
 }
@@ -198,6 +344,98 @@ export const BOARDS = {
     }),
     history: [],
     tab: 'settings',
+  },
+  UsageRings: {
+    state: state({ settings: { ...SETTINGS, usageProviders: ['claude', 'codex'] }, usage: USAGE_TWO }),
+    history: TAKES.slice(0, 3),
+    tab: 'voice',
+  },
+  UsagePopover: {
+    state: state({ settings: { ...SETTINGS, usageProviders: ['claude', 'codex'] }, usage: USAGE_TWO }),
+    history: TAKES.slice(0, 3),
+    tab: 'voice',
+    usagePopover: 'codex',
+  },
+  UsageFirst: {
+    state: state(),
+    history: TAKES.slice(0, 3),
+    tab: 'voice',
+  },
+  SettingsUsage: {
+    state: state({
+      settings: { ...SETTINGS, usageProviders: ['claude', 'codex'] },
+      usage: USAGE_TWO,
+    }),
+    history: [],
+    tab: 'settings',
+    settingsSection: 'usage',
+  },
+  SettingsUsageNeedsLite: {
+    state: state({
+      settings: { ...SETTINGS, usageProviders: ['codex'] },
+      usage: USAGE_NEEDS,
+    }),
+    history: [],
+    tab: 'settings',
+    settingsSection: 'usage',
+  },
+  SettingsUsageLite: {
+    state: state({
+      settings: { ...SETTINGS, usageProviders: ['claude', 'codex'] },
+      usage: { ...USAGE_TWO, liteRunning: true, readings: USAGE_TWO.readings.map((row) => ({ ...row, source: 'lite' as const })) },
+    }),
+    history: [],
+    tab: 'settings',
+    settingsSection: 'usage',
+  },
+  Chats: {
+    state: state({ chats: SAMPLE_CHATS_SUMMARY }),
+    history: TAKES.slice(0, 2),
+    tab: 'chats',
+    chats: {
+      query: '',
+      provider: 'all',
+      hits: SAMPLE_CHAT_HITS,
+      nextCursor: null,
+      loading: false,
+      detail: null,
+      detailLoading: false,
+    },
+  },
+  ChatDetail: {
+    state: state({ chats: SAMPLE_CHATS_SUMMARY }),
+    history: [],
+    tab: 'chats',
+    chats: {
+      query: '',
+      provider: 'all',
+      hits: SAMPLE_CHAT_HITS,
+      nextCursor: null,
+      loading: false,
+      detail: SAMPLE_CHAT_DETAIL,
+      detailLoading: false,
+    },
+  },
+  SearchPalette: {
+    state: state({ chats: SAMPLE_CHATS_SUMMARY }),
+    history: TAKES.slice(0, 2),
+    agents: [AGENT],
+    tab: 'voice',
+    palette: {
+      open: true,
+      query: 'payment',
+      scope: 'all',
+      activeIndex: 0,
+      loading: false,
+      result: {
+        query: 'payment',
+        chats: [SAMPLE_CHAT_HITS[0]],
+        takes: [TAKES[0]],
+        agents: [AGENT],
+        actions: DEFAULT_PALETTE_ACTIONS.slice(0, 2),
+        indexing: false,
+      },
+    },
   },
 } satisfies Record<string, Board>;
 
