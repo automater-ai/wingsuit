@@ -12,7 +12,7 @@ import type {
   UnifiedSearchResult,
 } from '../contracts/ipc';
 import { providerBadgeLabel } from './chats';
-import { escapeHtml, icons, relativeTime } from './parts';
+import { escapeHtml, icons, pageControls, relativeTime } from './parts';
 
 export interface PaletteState {
   open: boolean;
@@ -189,7 +189,8 @@ export function renderPalette(palette: PaletteState, now: number): string {
         <button type="button" class="palette-esc" aria-label="Close search" data-action="palette-close">Esc</button>
       </div>
       <div class="palette-scopes" role="group" aria-label="Search scope">${scopes}</div>
-      <div class="palette-results" role="listbox" aria-label="Search results">${body}</div>
+      ${pageControls('palette-results')}
+      <div id="palette-results" class="palette-results" role="listbox" aria-label="Search results"><div class="page-content" role="presentation">${body}</div></div>
       <div class="palette-foot">
         <span>↑↓ Navigate · Enter Select</span>
         <span>Ctrl+K</span>

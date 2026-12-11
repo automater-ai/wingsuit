@@ -53,19 +53,14 @@ pub enum UpdateChannel {
     Beta,
 }
 
-/// Which settings layout the window shows. `V1` is the list of rows Mini has
-/// always shipped; `V2` is the Overview that opens first.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// The classic list, the overview, or the compact four-row settings menu.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingsVersion {
     V1,
     V2,
-}
-
-impl Default for SettingsVersion {
-    fn default() -> Self {
-        Self::V2
-    }
+    #[default]
+    V3,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -76,11 +71,25 @@ pub enum NavigationStyle {
     Icons,
 }
 
+/// Mini's own accent colour. Mint is Mini's product colour; Blue is the
+/// accent Mini shipped with before. Following the computer's look overrides it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Mint,
+    Blue,
+    Purple,
+    Orange,
+    Pink,
+    Steel,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// The layout the settings window shows. A file without the key, or with
-    /// a key Mini does not know, reads as the default (`v2`).
+    /// a key Mini does not know, reads as the default (`v3`).
     #[serde(default, deserialize_with = "stored_choice")]
     pub settings_version: SettingsVersion,
     #[serde(default, deserialize_with = "stored_choice")]
@@ -99,6 +108,9 @@ pub struct Settings {
     /// never what it saved; a missing or unreadable report keeps Mini's own
     /// dark look. Saved here, so it survives a restart and a layout switch.
     pub follow_core_look: bool,
+    /// An older file, or a colour Mini does not know, reads as Mint.
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub accent: Accent,
     /// Agents talk back: the local speak endpoint runs while this is on.
     pub talk_back_enabled: bool,
     /// One of the Kokoro voice ids (`state::KOKORO_VOICE_IDS`).
@@ -114,7 +126,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            settings_version: SettingsVersion::V2,
+            settings_version: SettingsVersion::default(),
             navigation_style: NavigationStyle::Labels,
             hotkey: DEFAULT_HOTKEY.to_string(),
             hotkey_mode: HotkeyMode::Hold,
@@ -127,6 +139,7 @@ impl Default for Settings {
             update_channel: UpdateChannel::Stable,
             correction_learning: true,
             follow_core_look: false,
+            accent: Accent::Mint,
             talk_back_enabled: false,
             talk_back_voice: DEFAULT_VOICE.to_string(),
             talk_back_projects: Vec::new(),
@@ -158,6 +171,7 @@ pub struct SettingsPatch {
     pub note: Option<String>,
     pub correction_learning: Option<bool>,
     pub follow_core_look: Option<bool>,
+    pub accent: Option<Accent>,
     pub usage_providers: Option<Vec<UsageProviderId>>,
 }
 
@@ -293,6 +307,9 @@ pub fn apply(current: &Settings, patch: SettingsPatch) -> Result<Settings, Strin
     if let Some(enabled) = patch.follow_core_look {
         next.follow_core_look = enabled;
     }
+    if let Some(accent) = patch.accent {
+        next.accent = accent;
+    }
     if let Some(note) = patch.note {
         if note.len() > MAX_NOTE_BYTES {
             return Err("note_too_large".into());
@@ -365,7 +382,7 @@ mod tests {
     #[test]
     fn defaults_match_the_product_defaults() {
         let settings = Settings::default();
-        assert_eq!(settings.settings_version, SettingsVersion::V2);
+        assert_eq!(settings.settings_version, SettingsVersion::V3);
         assert_eq!(settings.hotkey, "Ctrl+Alt+Shift+Space");
         assert_eq!(settings.hotkey_mode, HotkeyMode::Hold);
         assert_eq!(settings.engine_provider, EngineProvider::Auto);
@@ -375,7 +392,7 @@ mod tests {
         assert_eq!(settings.mic_device_id, None);
         assert_eq!(settings.models_dir, None);
         let json = serde_json::to_value(&settings).expect("json");
-        assert_eq!(json["settingsVersion"], "v2");
+        assert_eq!(json["settingsVersion"], "v3");
         assert_eq!(json["navigationStyle"], "labels");
         assert_eq!(json["hotkeyMode"], "hold");
         assert_eq!(json["correctionLearning"], true);
@@ -539,7 +556,7 @@ mod tests {
         let scratch = Scratch::new("settings-version");
         let path = settings_path(&scratch.0);
 
-        // A file from before the switch has no version key: it reads as v2
+        // A file from before the switch has no version key: it reads as v3
         // and every other value in the file stays as written.
         fs::write(
             &path,
@@ -547,17 +564,17 @@ mod tests {
         )
         .expect("write");
         let settings = load(&path);
-        assert_eq!(settings.settings_version, SettingsVersion::V2);
+        assert_eq!(settings.settings_version, SettingsVersion::V3);
         assert_eq!(settings.hotkey, "Ctrl+Shift+D");
         assert!(settings.autostart);
 
         // An unknown version falls back on its own; the rest of the file is
         // not rewritten by the fallback.
         let mut saved = serde_json::to_value(&settings).expect("json");
-        saved["settingsVersion"] = serde_json::json!("v3");
+        saved["settingsVersion"] = serde_json::json!("future");
         fs::write(&path, saved.to_string()).expect("write");
         let settings = load(&path);
-        assert_eq!(settings.settings_version, SettingsVersion::V2);
+        assert_eq!(settings.settings_version, SettingsVersion::V3);
         assert_eq!(settings.hotkey, "Ctrl+Shift+D");
         assert!(settings.autostart);
 
@@ -573,8 +590,14 @@ mod tests {
         assert_eq!(kept.settings_version, SettingsVersion::V1);
         assert!(!kept.autostart);
 
-        // An unknown version in a patch is refused, like every other value.
-        assert!(serde_json::from_value::<SettingsPatch>(serde_json::json!({ "settingsVersion": "v3" })).is_err());
+        for (value, version) in [("v2", SettingsVersion::V2), ("v3", SettingsVersion::V3)] {
+            let next = apply(&kept, patch(serde_json::json!({ "settingsVersion": value }))).expect("apply");
+            save(&path, &next).expect("save");
+            let loaded = load(&path);
+            assert_eq!(loaded.settings_version, version);
+            assert_eq!(loaded.hotkey, "Ctrl+Shift+D");
+        }
+        assert!(serde_json::from_value::<SettingsPatch>(serde_json::json!({ "settingsVersion": "future" })).is_err());
     }
 
     #[test]
@@ -636,5 +659,26 @@ mod tests {
         assert_eq!(back.settings_version, SettingsVersion::V2);
         assert_eq!(back.note, "kept");
         assert_eq!(serde_json::to_value(&back).expect("json")["followCoreLook"], true);
+    }
+
+    #[test]
+    fn the_accent_defaults_to_mint_falls_back_on_unknown_and_saves_a_choice() {
+        assert_eq!(Settings::default().accent, Accent::Mint);
+        assert_eq!(serde_json::to_value(Settings::default()).expect("json")["accent"], "mint");
+        let scratch = Scratch::new("settings-accent");
+        let path = settings_path(&scratch.0);
+        // An older file without the key, and a colour this build does not know,
+        // both read as Mint without touching the other values.
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        assert_eq!(load(&path).accent, Accent::Mint);
+        fs::write(&path, serde_json::json!({ "accent": "chartreuse", "note": "kept" }).to_string()).expect("write");
+        let settings = load(&path);
+        assert_eq!(settings.accent, Accent::Mint);
+        assert_eq!(settings.note, "kept");
+
+        let blue = apply(&settings, patch(serde_json::json!({ "accent": "blue" }))).expect("apply");
+        save(&path, &blue).expect("save");
+        assert_eq!(load(&path).accent, Accent::Blue);
+        assert!(serde_json::from_value::<SettingsPatch>(serde_json::json!({ "accent": "chartreuse" })).is_err());
     }
 }

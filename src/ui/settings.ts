@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-// The Settings tab: hotkey, microphone, models folder, engine, the Windows
-// pill (Windows only), autostart and the update channel. Two layouts share
-// the same rows: V1 is the list of rows Mini has always shipped, V2 opens on
-// an Overview whose tiles lead to those rows, one section at a time. The
-// choice is saved by the host, so it survives a reload and a restart.
+// The classic list, overview and compact menu share the same controls and preferences.
 
-import type { MiniState, SettingsVersion } from '../contracts/ipc';
-import { sharedLookState, sharedLookStatusLine, sharedLookSummary, type MiniSharedLookState } from '../shared-look';
+import { DEFAULT_SETTINGS_VERSION, SETTINGS_VERSIONS, type MiniAccent, type MiniState, type SettingsVersion } from '../contracts/ipc';
+import { sharedAccentLabel, sharedLookState, sharedLookStatusLine, sharedLookSummary, sharedModeLabel, type MiniSharedLookState } from '../shared-look';
 import type { View } from './app';
 import { renderAgents } from './agents';
 import { renderHistory } from './history';
@@ -20,6 +16,21 @@ const ENGINES = [
   ['directml', 'DirectML'],
   ['cuda', 'CUDA'],
 ] as const;
+
+/** Mini's accent choices, in swatch order; Mint first, as the default. */
+const ACCENTS: readonly (readonly [MiniAccent, string])[] = [
+  ['mint', 'Mint'],
+  ['blue', 'Blue'],
+  ['purple', 'Purple'],
+  ['orange', 'Orange'],
+  ['pink', 'Pink'],
+  ['steel', 'Steel'],
+];
+
+function accentLabel(state: MiniState): string {
+  const current = state.settings.accent ?? 'mint';
+  return ACCENTS.find(([id]) => id === current)?.[1] ?? 'Mint';
+}
 
 /** The sections the Overview leads to. */
 const SECTION_TITLES = {
@@ -37,6 +48,20 @@ export type SettingsSection = keyof typeof SECTION_TITLES;
 
 export function isSettingsSection(value: string | undefined): value is SettingsSection {
   return value !== undefined && Object.hasOwn(SECTION_TITLES, value);
+}
+
+/** Back and Escape follow the same section hierarchy as the visible links. */
+export function settingsParent(section: SettingsSection | undefined, version: SettingsVersion = DEFAULT_SETTINGS_VERSION): SettingsSection | undefined {
+  if (version !== 'v3') return undefined;
+  if (section === 'models') return 'dictation';
+  if (section === 'usage') return 'appearance';
+  return undefined;
+}
+
+function sectionTitle(section: SettingsSection, version: SettingsVersion = DEFAULT_SETTINGS_VERSION): string {
+  if (version === 'v3' && section === 'updates') return 'About & updates';
+  if (version === 'v3' && section === 'usage') return 'Usage on the strip';
+  return SECTION_TITLES[section];
 }
 
 /** The last two segments of the models dir: `Automater/voice-models`. */
@@ -195,23 +220,39 @@ function navigationRow(state: MiniState): string {
     </div>`;
 }
 
+/** Mini's own accent. While Mini follows a look Core saved, that look wins
+ * and the note says so; the choice is still saved for when it stops. */
+function accentRow(state: MiniState): string {
+  const current = state.settings.accent ?? 'mint';
+  const overridden = state.settings.followCoreLook === true && sharedLookState().status === 'report';
+  const swatches = ACCENTS.map(([id, label]) =>
+    `<button type="button" aria-label="${label}" title="${label}" aria-pressed="${current === id}" data-action="set" data-key="accent" data-value="${id}"></button>`,
+  ).join('');
+  return `<div ${rowClass()}>
+      <div class="model-names">
+        <span class="setting-label">Accent color</span>
+        <span class="setting-note">${overridden ? `${accentLabel(state)} · This computer's look is used while you follow it.` : accentLabel(state)}</span>
+      </div>
+      <div class="accent-swatches" role="group" aria-label="Accent color">${swatches}</div>
+    </div>`;
+}
+
 /** The pill is a Windows surface; elsewhere the take shows in the window. */
 function pillRow(state: MiniState, last = false): string {
   if (state.platform !== 'windows') return '';
   return `<div ${rowClass(last ? 'last' : undefined)}>
       <div class="model-names">
         <span class="setting-label">Windows pill</span>
-        <span class="setting-note">Use the pill during dictation. The top bar shows while this is off.</span>
+        <span class="setting-note">Show the pill for hotkey takes when the floating strip is closed.</span>
       </div>
       ${toggleSwitch('Windows pill', state.settings.hudEnabled, 'toggle-hud')}
     </div>`;
 }
 
-function autostartRow(state: MiniState, last = false): string {
-  const autostart = state.platform === 'windows' ? 'Start with Windows' : 'Start at login';
-  return `<div ${rowClass(last ? 'last' : undefined)}>
-      <span class="setting-label">${autostart}</span>
-      ${toggleSwitch(autostart, state.settings.autostart, 'toggle-autostart', 'push')}
+function autostartRow(state: MiniState, label = state.platform === 'windows' ? 'Start with Windows' : 'Start at login'): string {
+  return `<div class="setting-row">
+      <span class="setting-label">${label}</span>
+      ${toggleSwitch(label, state.settings.autostart, 'toggle-autostart', 'push')}
     </div>`;
 }
 
@@ -254,18 +295,17 @@ function hotkeySemantics(state: MiniState): SettingsStatusSemantics {
   return 'reported';
 }
 
-/** The V1 / V2 switch. It is in both layouts, and the host saves the choice. */
-function versionSwitch(saved: SettingsVersion, compact = false): string {
-  // An older native host can omit this field. Render the version the shell opened.
-  const version = saved === 'v1' ? 'v1' : 'v2';
-  const button = (value: SettingsVersion, label: string) =>
-    `<button type="button" aria-pressed="${version === value}" data-action="settings-version" data-value="${value}">${label}</button>`;
-  const choices = `<div class="segmented small" role="group" aria-label="Settings layout">${button('v1', 'V1')}${button('v2', 'V2')}</div>`;
+function versionSwitch(saved: SettingsVersion = DEFAULT_SETTINGS_VERSION, compact = false): string {
+  const names = { v1: 'Classic list', v2: 'Overview', v3: 'Compact settings' };
+  const buttons = SETTINGS_VERSIONS.map(value =>
+    `<button type="button" id="mini-layout-${value}" title="${names[value]}" aria-pressed="${saved === value}" data-action="settings-version" data-value="${value}">${value.toUpperCase()}</button>`,
+  ).join('');
+  const choices = `<div class="segmented small" role="group" aria-label="Settings layout">${buttons}</div>`;
   if (compact) return choices;
   return `<div ${rowClass()}>
       <div class="model-names">
         <span class="setting-label">Settings layout</span>
-        <span class="setting-note">V1 is the list of settings. V2 opens on an overview.</span>
+        <span class="setting-note">V1 list · V2 overview · V3 compact</span>
       </div>
       ${choices}
     </div>`;
@@ -317,10 +357,10 @@ function dictationStatus(state: MiniState): StatusLine {
   // Only a chord the host registered and listens for is confirmed ready; a
   // state this build does not know stays unclaimed rather than green.
   const armed = state.hotkeyState === 'armed';
-  return { value: armed ? 'Shortcut ready' : 'Shortcut not checked', detail: state.settings.hotkey, semantics: armed ? 'healthy' : 'unknown' };
+  return { value: armed ? 'Shortcut ready' : 'Shortcut not checked', detail: '', semantics: armed ? 'healthy' : 'unknown' };
 }
 
-function modelsStatus(state: MiniState): StatusLine {
+function modelsStatus(state: MiniState, missingLabel = 'Not downloaded'): StatusLine {
   const { models } = state;
   if (models.ready) {
     return {
@@ -336,13 +376,13 @@ function modelsStatus(state: MiniState): StatusLine {
   if (models.paused) {
     return { value: 'Paused', detail: 'The download can continue in Speech models.', semantics: 'elective-off' };
   }
-  return { value: 'Not downloaded', detail: 'Mini needs the local speech files before dictation.', semantics: 'attention' };
+  return { value: missingLabel, detail: 'Mini needs the local speech files before dictation.', semantics: 'attention' };
 }
 
 function usageStatus(state: MiniState): StatusLine {
   const picks = state.settings.usageProviders;
   if (picks.length === 0) {
-    return { value: 'Off', detail: 'Pick up to two providers for the footer.', semantics: 'elective-off' };
+    return { value: 'Off', detail: 'Pick up to two providers for the strip and footer.', semantics: 'elective-off' };
   }
   const names = picks
     .map((id) => state.usage.readings.find((row) => row.provider === id)?.label
@@ -356,7 +396,7 @@ function usageStatus(state: MiniState): StatusLine {
   if (readings.some((row) => row.state === 'signin')) {
     return { value: names, detail: 'A provider needs a fresh sign-in.', semantics: 'attention' };
   }
-  return { value: names, detail: 'Shown in the footer.', semantics: 'reported' };
+  return { value: names, detail: 'Shown in the strip and footer.', semantics: 'reported' };
 }
 
 function talkbackStatus(state: MiniState): StatusLine {
@@ -392,29 +432,39 @@ interface StatusLine {
   semantics: SettingsStatusSemantics;
 }
 
-/** The Overview's three current values. A summary links to the editor that
- * changes it; the Account card has no editor (Mini is account-free), so it
- * stays plain. The Dictation card marks the status and leaves the chord beside
- * it neutral; the Appearance card is a description of the look, so it stays
- * uncolored unless the opt-in has nothing to follow. */
+/** A single destination with its current readings. Long readings wrap inside the button. */
+function summaryButton(section: SettingsSection, value: string, details: StatusCopy[] = [], description = '', label: string = SECTION_TITLES[section]): string {
+  const hint = description ? ` title="${escapeHtml(description)}" aria-description="${escapeHtml(description)}"` : '';
+  const readings = details.map(({ text, semantics = 'reported' }) =>
+    statusText('span', 'overview-detail', text, semantics),
+  ).join('');
+  return `<button type="button" class="overview-summary" id="mini-open-${section}" data-action="settings-section" data-value="${section}"${hint}>
+    <span class="overview-label">${escapeHtml(label)}</span>
+    <span class="overview-readings">${statusText('strong', 'overview-value', value, 'reported')}${readings}</span>
+  </button>`;
+}
+
 function summaries(state: MiniState): string {
-  const status = dictationStatus(state);
-  const follow = state.settings.followCoreLook === true;
-  const appearance = sharedLookSummary(follow, sharedLookState());
-  const appearanceStatus: SettingsStatusSemantics =
-    follow && sharedLookState().status !== 'report' ? 'attention' : 'reported';
-  const body = (label: string, value: StatusCopy, detail: StatusCopy) =>
-    `<span class="overview-label">${escapeHtml(label)}</span>
-      ${statusText('strong', 'overview-value', value.text, value.semantics ?? 'reported')}
-      ${statusText('span', 'overview-detail', detail.text, detail.semantics ?? 'reported')}`;
-  const card = (label: string, value: StatusCopy, detail: StatusCopy, section?: SettingsSection) =>
-    section
-      ? `<button type="button" class="overview-summary" id="mini-summary-${section}" data-action="settings-section" data-value="${section}">${body(label, value, detail)}</button>`
-      : `<div class="overview-summary">${body(label, value, detail)}</div>`;
+  const { settings } = state;
+  const dictation = dictationStatus(state);
+  const look = sharedLookState();
+  const appearance = settings.followCoreLook
+    ? sharedLookSummary(true, look)
+    : { value: 'Mini default', detail: `Dark · ${accentLabel(state)} accent` };
+  const windowStatus: StatusCopy = state.platform === 'windows'
+    ? { text: settings.hudEnabled ? 'Pill on' : 'Pill off', semantics: settings.hudEnabled ? 'healthy' : 'elective-off' }
+    : { text: 'Built-in window' };
   return `<div class="overview-summaries">
-    ${card('Account', { text: 'On this computer' }, { text: 'Mini works without an account.' })}
-    ${card('Appearance', { text: appearance.value }, { text: appearance.detail, semantics: appearanceStatus }, 'appearance')}
-    ${card('Dictation', { text: status.value, semantics: status.semantics }, { text: status.detail }, 'dictation')}
+    <div class="overview-summary">
+      <span class="overview-label">Account</span>
+      <strong class="overview-value">On this computer</strong>
+      <span class="overview-detail">Mini works without an account.</span>
+    </div>
+    ${summaryButton('appearance', appearance.value, [
+      { text: appearance.detail, semantics: settings.followCoreLook && look.status !== 'report' ? 'attention' : 'reported' },
+      windowStatus,
+    ])}
+    ${summaryButton('dictation', settings.hotkey, [{ text: dictation.value, semantics: dictation.semantics }], dictation.detail)}
   </div>`;
 }
 
@@ -433,43 +483,50 @@ function tile(target: SettingsSection, value: StatusCopy, detail: StatusCopy): s
 function overviewTiles(state: MiniState, view: View): string {
   const models = modelsStatus(state);
   const talk = talkbackStatus(state);
-  const dictation = dictationStatus(state);
   const usage = usageStatus(state);
   const takes = view.history.length;
   const replies = view.agents.length;
-  const pill: { value: StatusCopy; detail: StatusCopy } =
-    state.platform === 'windows'
-      ? {
-          value: {
-            text: state.settings.hudEnabled ? 'Pill on' : 'Pill off',
-            semantics: state.settings.hudEnabled ? 'healthy' : 'elective-off',
-          },
-          detail: { text: 'Show live words while dictating.' },
-        }
-      : { value: { text: 'Built-in' }, detail: { text: 'Mini draws its own window on this platform.' } };
   const channel = state.settings.updateChannel === 'beta' ? 'Beta channel' : 'Stable channel';
   const autostart = state.settings.autostart;
   const look = sharedLookState();
   return `<div class="overview-tiles">
-    ${tile('dictation', { text: state.settings.hotkey }, { text: dictation.value, semantics: dictation.semantics })}
     ${tile('models', { text: models.value, semantics: models.semantics }, { text: models.detail })}
     ${tile('talkback', { text: talk.value, semantics: talk.semantics }, { text: talk.detail })}
     ${tile('activity', { text: `${takes} take${takes === 1 ? '' : 's'}` }, { text: `${replies} spoken repl${replies === 1 ? 'y' : 'ies'} kept.` })}
     ${tile('usage', { text: usage.value, semantics: usage.semantics }, { text: usage.detail })}
-    ${tile('appearance', pill.value, pill.detail)}
     ${tile('updates', { text: autostart ? 'Starts at login' : 'Manual start', semantics: autostart ? 'healthy' : 'elective-off' }, { text: `${channel} · Mini v${state.version}` })}
     ${tile('core', { text: look.status === 'report' ? 'Saved appearance report' : 'No confirmed report', semantics: look.status === 'report' ? 'reported' : 'unknown' }, { text: 'Managed in Desktop or Lite' })}
     ${tile('apps', { text: `Mini ${state.version}` }, { text: 'Apps for this computer and phone' })}
   </div>`;
 }
 
-/** The Overview: the three current values, then the tiles. */
+/** Account information and one entry for each settings section. */
 function overview(state: MiniState, view: View): string {
-  return `<div class="card settings settings-v2 fill">
+  return `<div class="card settings settings-v2 settings-surface fill">
     <b class="card-title">Settings</b>
     ${versionSwitch(state.settings.settingsVersion)}
     ${summaries(state)}
     ${overviewTiles(state, view)}
+  </div>`;
+}
+
+function compactSettings(state: MiniState): string {
+  const settings = state.settings;
+  const live = state.phase === 'listening' || state.phase === 'transcribing';
+  const dictation = state.models.ready || live ? dictationStatus(state) : modelsStatus(state, 'Download needed');
+  const look = sharedLookState();
+  const appearance = settings.followCoreLook && look.status === 'report'
+    ? `${sharedModeLabel(look.mode)} · ${sharedAccentLabel(look.accent)}`
+    : `Dark · ${accentLabel(state)}`;
+  return `<div class="card settings settings-v3 settings-surface fill">
+    <header class="mini-detail-tools compact-settings-head"><h2 class="card-title">Settings</h2>${versionSwitch(settings.settingsVersion, true)}</header>
+    <div class="compact-settings-rows">
+      ${summaryButton('dictation', settings.hotkey, [{ text: dictation.value, semantics: dictation.semantics }], dictation.detail)}
+      ${micRow(state)}
+      ${summaryButton('appearance', appearance, [], sharedLookStatusLine(settings.followCoreLook, look))}
+      ${autostartRow(state, 'Start at login')}
+    </div>
+    <button type="button" class="link-button compact-about" id="mini-open-updates" data-action="settings-section" data-value="updates">About &amp; updates</button>
   </div>`;
 }
 
@@ -533,8 +590,11 @@ function updateDetail(state: MiniState): string {
   const channel = state.settings.updateChannel === 'beta' ? 'beta' : 'stable';
   const options = (['stable', 'beta'] as const).map(value =>
     `<button type="button" aria-pressed="${channel === value}" data-action="set" data-key="updateChannel" data-value="${value}">${value === 'stable' ? 'Stable' : 'Beta'}</button>`).join('');
-  return settingsGroup('Startup', autostartRow(state))
-    + settingsGroup('Updates', infoRow('Release channel', 'Saved for Mini on this computer.',
+  const compact = (state.settings.settingsVersion ?? DEFAULT_SETTINGS_VERSION) === 'v3';
+  const firstGroup = compact
+    ? settingsGroup('About Mini', infoRow('On this computer', 'Mini works without an account.'))
+    : settingsGroup('Startup', autostartRow(state));
+  return firstGroup + settingsGroup('Updates', infoRow('Release channel', 'Saved for Mini on this computer.',
         `<div class="segmented small" role="group" aria-label="Release channel">${options}</div>`)
       + updatesRow(state)
       + infoRow('Build', `${state.official ? 'Official' : 'Community'} build · v${state.version}`));
@@ -542,23 +602,34 @@ function updateDetail(state: MiniState): string {
 
 function detailContent(view: View, id: SettingsSection): string {
   const { state } = view;
+  const version = state.settings.settingsVersion ?? DEFAULT_SETTINGS_VERSION;
+  const compact = version === 'v3';
   switch (id) {
     case 'dictation': {
       const heard = hotkeyLine(state, 'settings');
+      const models = modelsStatus(state, 'Download needed');
       return settingsGroup('Activation', hotkeyRow(state, view.capturingHotkey)
         + (heard ? statusHint(heard, hotkeySemantics(state)) : '')
         + `<div class="setting-row mini-mode"><span class="setting-label">Shortcut behavior</span>${modeRow(state)}</div>`
         + ownershipRow(view))
-        + settingsGroup('Input', micRow(state) + engineRow(state))
+        + (compact ? summaryButton('models', models.value, [], models.detail)
+          : settingsGroup('Input', micRow(state) + engineRow(state)))
         + settingsGroup('Spelling', dictionaryRow() + correctionRow(state));
     }
     case 'models': return modelsDetail(state);
     case 'talkback': return renderAgents(state, 'settings');
     case 'activity': return renderHistory(view, 'settings');
     case 'usage': return usageSettings(state);
-    case 'appearance':
-      return settingsGroup('Computer appearance', coreLookRow(state, false, true))
-        + settingsGroup('Window', navigationRow(state) + pillRow(state));
+    case 'appearance': {
+      const look = sharedLookState();
+      const report = compact && !state.settings.followCoreLook && look.status === 'report'
+        ? note(sharedLookStatusLine(true, look)) : '';
+      const usage = usageStatus(state);
+      return settingsGroup('Color', accentRow(state))
+        + settingsGroup('Computer appearance', coreLookRow(state, false, true) + report)
+        + settingsGroup('Window', navigationRow(state) + pillRow(state))
+        + (compact ? summaryButton('usage', usage.value, [], usage.detail, sectionTitle('usage', version)) : '');
+    }
     case 'updates': return updateDetail(state);
     case 'core': return coreDetail();
     case 'apps': return appsDetail(state);
@@ -572,8 +643,11 @@ function detailHeader(view: View, title: string, action: 'settings-back' | 'dict
 }
 
 function section(view: View, sectionId: SettingsSection): string {
-  return `<div class="settings-v2 settings-detail" data-mini-settings-page="${sectionId}">
-    ${detailHeader(view, SECTION_TITLES[sectionId], 'settings-back', 'Settings overview')}
+  const version = view.state.settings.settingsVersion ?? DEFAULT_SETTINGS_VERSION;
+  const parent = settingsParent(sectionId, version);
+  const back = parent ? SECTION_TITLES[parent] : version === 'v2' ? 'Settings overview' : 'Settings';
+  return `<div class="card settings-${version} settings-surface settings-detail" data-mini-settings-page="${sectionId}">
+    ${detailHeader(view, sectionTitle(sectionId, version), 'settings-back', back)}
     ${detailContent(view, sectionId)}
   </div>`;
 }
@@ -613,6 +687,7 @@ function legacy(state: MiniState, capturingHotkey: boolean): string {
     ${dictionaryRow()}
     ${correctionRow(state)}
     ${navigationRow(state)}
+    ${accentRow(state)}
     ${pillRow(state)}
     ${coreLookRow(state)}
     ${autostartRow(state)}
@@ -622,8 +697,10 @@ function legacy(state: MiniState, capturingHotkey: boolean): string {
 
 export function renderSettings(view: View): string {
   const { state } = view;
-  if (state.settings.settingsVersion === 'v1') return legacy(state, view.capturingHotkey);
-  return view.settingsSection ? section(view, view.settingsSection) : overview(state, view);
+  const version = state.settings.settingsVersion ?? DEFAULT_SETTINGS_VERSION;
+  if (view.settingsSection && (version !== 'v1' || view.settingsSection === 'usage')) return section(view, view.settingsSection);
+  if (version === 'v1') return legacy(state, view.capturingHotkey);
+  return version === 'v2' ? overview(state, view) : compactSettings(state);
 }
 
 export function renderDictionary(view: View): string {
@@ -648,8 +725,9 @@ export function renderDictionary(view: View): string {
         ${editing ? `<button type="button" class="link-button" data-action="dictionary-cancel"${disabled}>Cancel</button>` : ''}
       </div>
     </form>`;
-  if (view.state.settings.settingsVersion !== 'v1') {
-    return `<div class="dictionary settings-v2 settings-detail" data-mini-settings-page="dictionary">
+  const version = view.state.settings.settingsVersion ?? DEFAULT_SETTINGS_VERSION;
+  if (version !== 'v1') {
+    return `<div class="card dictionary settings-${version} settings-surface settings-detail" data-mini-settings-page="dictionary">
       ${detailHeader(view, 'Dictionary', 'dictionary-back', view.settingsSection === 'dictation' ? 'Dictation' : 'Settings')}
       ${settingsGroup(editing ? 'Edit term' : 'Add a term', form)}
       ${settingsGroup('Saved terms', entries || '<p class="hint">No saved terms yet.</p>')}

@@ -203,10 +203,10 @@ pub async fn mini_usage_refresh(app: AppHandle) -> Result<MiniState, String> {
     .map_err(|_| "usage_refresh_failed".to_string())
 }
 
-/// The bar's content height (CSS px), as the webview measured it.
+/// The strip or drawer height in CSS pixels, measured by the webview.
 #[tauri::command(async)]
-pub fn mini_bar_size(app: AppHandle, height: f64) -> Result<(), String> {
-    bar::resize(&app, height);
+pub fn mini_bar_size(app: AppHandle, height: f64, drawer: Option<bool>) -> Result<(), String> {
+    bar::resize(&app, height, drawer.unwrap_or(false));
     Ok(())
 }
 
@@ -215,7 +215,7 @@ pub fn mini_bar_size(app: AppHandle, height: f64) -> Result<(), String> {
 /// `owner_foreign`, `mic_unavailable` or `mic_denied`.
 #[tauri::command]
 pub async fn mini_dictation_start(app: AppHandle) -> Result<(), String> {
-    let notify = notifier(app.clone());
+    let notify = bar::track_take(&app, None, notifier(app.clone()), false);
     tauri::async_runtime::spawn_blocking(move || app.state::<MiniHost>().start_take(notify))
         .await
         .map_err(|_| "take_failed".to_string())?

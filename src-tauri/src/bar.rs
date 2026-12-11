@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The bar: what shows a hotkey take when the pill does not (Settings has
-//! the pill off, or this is not Windows). It is Mini's own window, compact,
-//! at the top centre of the screen the app in front is on, above other
-//! windows and without the keyboard focus. From the press it shows the head
-//! row and the Dictation card; when the take ends, also the newest take with
-//! a 5 s countdown, then it fades out and goes back to the tray at its own
-//! size and place. The pointer coming in, or a click, wheel or touch, stops
-//! the countdown; a click on a tab or "All history", or a key press, makes
-//! it the normal window where it is. A window the user opened is never
-//! touched.
+//! Mini's floating strip is its home window. A take or agent line briefly
+//! replaces the menu in place. When Mini was hidden, a temporary strip on
+//! the foreground monitor shows without focus and returns to the tray.
+//! An unused drawer folds back to the strip without activating the window.
 //!
 //! [`Driver`] is plain code over [`BarWindow`] with the time passed in, so
 //! tests run it with a fake window and their own clock. [`TauriBar`] is the
@@ -16,10 +10,11 @@
 //! rectangle are `cfg(windows)`.
 
 use crate::{
-    activity::AgentLine,
     dictation::Notify,
     paste::Target,
     settings::Settings,
+    speak::NoticeKind,
+    speech::Caption,
     state::{DictationPhase, MiniHost},
 };
 use serde::{Deserialize, Serialize};
@@ -42,24 +37,25 @@ const FADE: Duration = Duration::from_millis(200);
 const SHOW_WAIT: Duration = Duration::from_millis(150);
 /// How often a running countdown is looked at.
 const TICK: Duration = Duration::from_millis(50);
-/// The window's fixed width and full height (CSS px).
+/// The window's fixed width (CSS px).
 const WIDTH: f64 = 400.0;
-const FULL_HEIGHT: f64 = 560.0;
+/// Older renderers may report a multi-line transient strip.
+const MAX_COMPACT_HEIGHT: f64 = 320.0;
 /// The bar's gap below the top of the work area (CSS px).
 const TOP_GAP: f64 = 12.0;
 /// The compact height until the webview has measured one.
-const FIRST_HEIGHT: f64 = 300.0;
-const MIN_HEIGHT: f64 = 80.0;
+const STRIP_HEIGHT: f64 = 56.0;
 
 /// What the bar shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Content {
+    Home,
     Take,
     Agent,
 }
 
-/// `press`: the head row and the Dictation card. `done`: also the newest take.
+/// `press` shows the ongoing activity. `done` holds the final caption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BarStage {
@@ -79,6 +75,7 @@ pub struct Countdown {
 pub struct AgentNotice {
     text: String,
     duration_ms: u64,
+    kind: NoticeKind,
     #[serde(skip)]
     generation: u64,
 }
@@ -107,8 +104,14 @@ pub enum Activity {
     Hover,
     /// A click, wheel or touch: the countdown stops.
     Pointer,
-    /// A click on a tab or "All history", or a key press: the normal window.
+    /// Open an expanded section or the search palette.
     Open,
+    /// The user opened the strip menu. Keep the window here while they navigate.
+    Menu,
+    /// Show the persistent strip at the window's current position.
+    Compact,
+    /// The pointer left an unused drawer. Fold it without taking focus.
+    Leave,
 }
 
 /// What the driver asks of the window.
@@ -123,11 +126,14 @@ pub trait BarWindow: Send + 'static {
     /// Shows the placed window without taking the focus.
     fn show_inactive(&self);
     fn set_height(&self, height: f64);
+    fn set_drawer_height(&mut self, height: f64);
     /// The normal window where it is: full size, not on top, focusable, focused.
-    fn expand(&self);
-    /// Hidden to the tray at full size, at `position` when given. `compact`:
+    fn expand(&mut self);
+    /// Keep the strip here until the user hides it, with accessible controls.
+    fn show_home(&mut self, activate: bool);
+    /// Hidden to the tray, ready to reopen as a strip, at `position` when given. `compact`:
     /// placed by [`BarWindow::place_compact`] and not expanded since.
-    fn hide(&self, compact: bool, position: Option<PhysicalPosition<i32>>);
+    fn hide(&mut self, compact: bool, position: Option<PhysicalPosition<i32>>);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +150,8 @@ pub struct Driver<W: BarWindow> {
     cell: BarCell,
     /// On screen as the bar, and what it shows.
     showing: Option<(Content, Stage)>,
+    /// A deliberately opened strip returns to its menu when a notice expires.
+    resident: bool,
     agent: Option<AgentNotice>,
     /// The window's position from before the bar moved it, put back the next
     /// time it hides (also after the bar made it the normal window).
@@ -153,12 +161,21 @@ pub struct Driver<W: BarWindow> {
     /// Placed but not shown yet: shown at the webview's first size, or then.
     unshown: Option<Instant>,
     /// What was last published, to the whole second.
-    shown: Option<(BarStage, bool, Option<u64>)>,
+    shown: Option<(Content, BarStage, bool, Option<u64>)>,
 }
 
 impl<W: BarWindow> Driver<W> {
     pub fn new(window: W, cell: BarCell) -> Self {
-        Self { window, cell, showing: None, agent: None, saved: None, height: FIRST_HEIGHT, unshown: None, shown: None }
+        Self { window, cell, showing: None, resident: false, agent: None, saved: None, height: STRIP_HEIGHT, unshown: None, shown: None }
+    }
+
+    fn home(&mut self, phase: DictationPhase) {
+        self.resident = true;
+        self.saved = None;
+        self.unshown = None;
+        self.agent = None;
+        let active = matches!(phase, DictationPhase::Listening | DictationPhase::Transcribing);
+        self.showing = Some((if active { Content::Take } else { Content::Home }, Stage::Press));
     }
 
     /// A hotkey take went from `was` to `phase`; `front` is the window that
@@ -174,7 +191,8 @@ impl<W: BarWindow> Driver<W> {
             }
             Result | Error => self.ended(now),
             // Cancelled, or nothing was heard: nothing to show.
-            Idle => self.fade(now),
+            Idle if matches!(self.showing, Some((Content::Take, _))) => self.fade(now),
+            Idle => {}
             Transcribing => {}
         }
         self.publish(now);
@@ -200,7 +218,20 @@ impl<W: BarWindow> Driver<W> {
         }
     }
 
-    fn show_agent(&mut self, line: &AgentLine, generation: u64, front: Option<Target>, now: Instant) {
+    fn caption(&mut self, caption: Caption<'_>, generation: u64, front: Option<Target>, now: Instant) {
+        let Caption::Playing { text, duration_ms, kind } = caption else {
+            if matches!(self.showing, Some((Content::Agent, Stage::Press)))
+                && self.agent.as_ref().is_some_and(|agent| agent.generation == generation)
+            {
+                if matches!(caption, Caption::Finished { played: true }) {
+                    self.showing = Some((Content::Agent, Stage::Done { ends: Some(now + COUNTDOWN) }));
+                    self.publish(now);
+                } else {
+                    self.dismiss(now);
+                }
+            }
+            return;
+        };
         match self.showing {
             Some((Content::Take, _)) => return,
             None if self.window.is_visible() => return,
@@ -208,36 +239,40 @@ impl<W: BarWindow> Driver<W> {
                 if self.saved.is_none() {
                     self.saved = self.window.position();
                 }
-                self.window.place_compact(front, MIN_HEIGHT);
+                self.window.place_compact(front, STRIP_HEIGHT);
                 self.unshown = Some(now + SHOW_WAIT);
             }
-            Some((Content::Agent, _)) => {}
+            Some((Content::Home | Content::Agent, _)) => {}
         }
 
-        let collapsed = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut chars = collapsed.chars();
         let mut text: String = chars.by_ref().take(160).collect();
         if chars.next().is_some() {
             text.push('…');
         }
-        self.agent = Some(AgentNotice { text, duration_ms: line.duration_ms, generation });
-        self.showing = Some((Content::Agent, Stage::Done { ends: Some(now + COUNTDOWN) }));
+        self.agent = Some(AgentNotice { text, duration_ms, kind, generation });
+        self.showing = Some((Content::Agent, Stage::Press));
         self.publish(now);
     }
 
     fn clear_agent(&mut self, generation: u64, now: Instant) {
         if self.agent.as_ref().is_some_and(|agent| agent.generation != generation) {
-            self.hide(now);
+            self.dismiss(now);
         }
     }
 
     fn ended(&mut self, now: Instant) {
-        if let Some((_, stage)) = &mut self.showing {
+        if let Some((Content::Take, stage)) = &mut self.showing {
             *stage = Stage::Done { ends: Some(now + COUNTDOWN) };
         }
     }
 
     fn fade(&mut self, now: Instant) {
+        if self.resident {
+            self.home(DictationPhase::Idle);
+            return;
+        }
         if let Some((_, stage)) = &mut self.showing {
             let from = match stage {
                 Stage::Press => BarStage::Press,
@@ -253,7 +288,7 @@ impl<W: BarWindow> Driver<W> {
         let Some((content, stage)) = &mut self.showing else { return };
         match activity {
             Activity::Hover | Activity::Pointer => {
-                if *content != Content::Take || !matches!(stage, Stage::Done { ends: Some(_) }) {
+                if self.resident || *content != Content::Take || !matches!(stage, Stage::Done { ends: Some(_) }) {
                     return;
                 }
                 if activity == Activity::Hover && !self.window.pointer_over() {
@@ -263,12 +298,41 @@ impl<W: BarWindow> Driver<W> {
             }
             Activity::Open => {
                 self.window.expand();
+                self.resident = false;
                 self.showing = None;
                 self.agent = None;
                 self.unshown = None;
             }
+            Activity::Menu if !self.resident => {
+                self.resident = true;
+                self.saved = None;
+                self.unshown = None;
+                if matches!(stage, Stage::Fading { .. }) {
+                    self.home(DictationPhase::Idle);
+                } else if matches!(stage, Stage::Done { ends: None }) {
+                    *stage = Stage::Done { ends: Some(now + COUNTDOWN) };
+                }
+                self.window.show_home(true);
+            }
+            Activity::Menu => {}
+            Activity::Compact | Activity::Leave => return, // compact() also needs the current take phase.
         }
         self.publish(now);
+    }
+
+    fn compact(&mut self, phase: DictationPhase, now: Instant) {
+        self.home(phase);
+        self.window.show_home(true);
+        self.publish(now);
+    }
+
+    fn leave(&mut self, phase: DictationPhase, now: Instant) {
+        // A delayed pointer exit must never reopen a hidden window or replace a newer notice.
+        if self.showing.is_none() && self.window.is_visible() {
+            self.home(phase);
+            self.window.show_home(false);
+            self.publish(now);
+        }
     }
 
     /// The tray (or a second launch) asks for the window: a bar becomes the
@@ -287,9 +351,15 @@ impl<W: BarWindow> Driver<W> {
         if self.showing.is_none() || !height.is_finite() {
             return;
         }
-        self.height = height.clamp(MIN_HEIGHT, FULL_HEIGHT);
+        self.height = height.clamp(STRIP_HEIGHT, MAX_COMPACT_HEIGHT);
         self.window.set_height(self.height);
         self.reveal();
+    }
+
+    fn resize_drawer(&mut self, height: f64) {
+        if height.is_finite() && self.showing.is_none() && self.window.is_visible() {
+            self.window.set_drawer_height(height.max(STRIP_HEIGHT));
+        }
     }
 
     fn reveal(&mut self) {
@@ -302,10 +372,20 @@ impl<W: BarWindow> Driver<W> {
     /// size and place the bar took from it put back.
     pub fn hide(&mut self, now: Instant) {
         let compact = self.showing.take().is_some();
+        self.resident = false;
         self.agent = None;
         self.unshown = None;
         self.window.hide(compact, self.saved.take());
         self.publish(now);
+    }
+
+    fn dismiss(&mut self, now: Instant) {
+        if self.resident {
+            self.home(DictationPhase::Idle);
+            self.publish(now);
+        } else {
+            self.hide(now);
+        }
     }
 
     /// Shows a bar the webview never measured, runs the countdown and the
@@ -345,7 +425,7 @@ impl<W: BarWindow> Driver<W> {
     /// Writes `MiniState.bar`; true when it changed to the whole second.
     fn publish(&mut self, now: Instant) -> bool {
         let state = self.state(now);
-        let shown = state.as_ref().map(|bar| (bar.stage, bar.fading, bar.countdown.map(|left| left.left_ms.div_ceil(1000))));
+        let shown = state.as_ref().map(|bar| (bar.content, bar.stage, bar.fading, bar.countdown.map(|left| left.left_ms.div_ceil(1000))));
         *lock(&self.cell) = state;
         let changed = shown != self.shown;
         self.shown = shown;
@@ -385,9 +465,21 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(window: WebviewWindow, cell: BarCell) -> Self {
-        let window = TauriBar { window, off_taskbar: AtomicBool::new(false) };
-        Self { driver: Mutex::new(Driver::new(window, cell)), ticking: AtomicBool::new(false) }
+    pub fn new(window: WebviewWindow, cell: BarCell, start_hidden: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            // GTK gives a non-resizable WebKit window a 200 px natural height.
+            // Equal size limits keep the smaller strip fixed at its real height.
+            let _ = window.set_resizable(true);
+            size_window(&window, STRIP_HEIGHT);
+        }
+        let window = TauriBar { window, off_taskbar: AtomicBool::new(false), expansion: None };
+        let mut driver = Driver::new(window, cell);
+        if !start_hidden {
+            driver.home(DictationPhase::Idle);
+            driver.publish(Instant::now());
+        }
+        Self { driver: Mutex::new(driver), ticking: AtomicBool::new(false) }
     }
 
     /// Runs `step`, then keeps a ticker going while something is under way.
@@ -433,9 +525,14 @@ fn emit(app: &AppHandle) {
 /// A hotkey take's `notify`: the bar follows the take when it is what shows
 /// it; otherwise the pill's (`pill::follow` decides as before).
 pub fn follow(app: &AppHandle, front: Option<Target>, notify: Notify) -> Notify {
-    if app.try_state::<Bar>().is_none() || !shows_bar(&app.state::<MiniHost>().current_settings()) {
-        return crate::pill::follow(app, notify);
-    }
+    let wake_hidden = shows_bar(&app.state::<MiniHost>().current_settings());
+    let resident = app.try_state::<Bar>().is_some_and(|bar| lock(&bar.driver).resident);
+    let notify = if wake_hidden || resident { notify } else { crate::pill::follow(app, notify) };
+    track_take(app, front, notify, wake_hidden)
+}
+
+/// A window-initiated take updates an open strip without waking a hidden Mini.
+pub fn track_take(app: &AppHandle, front: Option<Target>, notify: Notify, wake_hidden: bool) -> Notify {
     let app = app.clone();
     let was = Mutex::new(DictationPhase::Idle);
     Arc::new(move || {
@@ -444,7 +541,13 @@ pub fn follow(app: &AppHandle, front: Option<Target>, notify: Notify) -> Notify 
             let mut was = lock(&was);
             if *was != phase {
                 let from = *was;
-                app.state::<Bar>().with(&app, |driver, now| driver.changed(from, phase, front, now));
+                if let Some(bar) = app.try_state::<Bar>() {
+                    bar.with(&app, |driver, now| {
+                        if wake_hidden || driver.resident {
+                            driver.changed(from, phase, front, now);
+                        }
+                    });
+                }
                 *was = phase;
             }
         }
@@ -452,18 +555,19 @@ pub fn follow(app: &AppHandle, front: Option<Target>, notify: Notify) -> Notify 
     })
 }
 
-/// A line finished on the speech thread; active takes and their bars get priority.
-pub fn agent_notice(app: &AppHandle, line: &AgentLine, generation: u64) {
+/// Captions follow actual playback. Active takes and their results get priority.
+pub fn agent_caption(app: &AppHandle, caption: Caption<'_>, generation: u64) {
     if let Some(bar) = app.try_state::<Bar>() {
         let host = app.state::<MiniHost>();
         bar.with(app, |driver, now| {
             if generation == host.activity.agent_generation()
-                && shows_bar(&host.current_settings())
-                && !host.dictation.is_busy()
+                && (matches!(caption, Caption::Finished { .. })
+                    || ((driver.resident || shows_bar(&host.current_settings())) && !host.dictation.is_busy()))
             {
-                driver.show_agent(line, generation, crate::paste::foreground(), now);
+                driver.caption(caption, generation, crate::paste::foreground(), now);
             }
         });
+        emit(app);
     }
 }
 
@@ -476,21 +580,38 @@ pub fn clear_agent(app: &AppHandle) {
 /// `mini_bar_activity`.
 pub fn activity(app: &AppHandle, activity: Activity) {
     if let Some(bar) = app.try_state::<Bar>() {
-        bar.with(app, |driver, now| driver.activity(activity, now));
+        bar.with(app, |driver, now| {
+            match activity {
+                Activity::Compact => driver.compact(app.state::<MiniHost>().dictation.view().phase, now),
+                Activity::Leave => driver.leave(app.state::<MiniHost>().dictation.view().phase, now),
+                _ => driver.activity(activity, now),
+            }
+        });
         emit(app);
     }
 }
 
 /// `mini_bar_size`.
-pub fn resize(app: &AppHandle, height: f64) {
+pub fn resize(app: &AppHandle, height: f64, drawer: bool) {
     if let Some(bar) = app.try_state::<Bar>() {
-        bar.with(app, |driver, _| driver.resize(height));
+        bar.with(app, |driver, _| {
+            if drawer { driver.resize_drawer(height) } else { driver.resize(height) }
+        });
     }
 }
 
-/// The tray's Show: true when the bar became the normal window.
+/// Tray Show reopens a hidden Mini as a strip, or expands a visible strip.
 pub fn open(app: &AppHandle) -> bool {
-    let opened = app.try_state::<Bar>().is_some_and(|bar| bar.with(app, |driver, now| driver.open(now)));
+    let opened = app.try_state::<Bar>().is_some_and(|bar| bar.with(app, |driver, now| {
+        if driver.open(now) {
+            return true;
+        }
+        if driver.window.is_visible() {
+            return false;
+        }
+        driver.compact(app.state::<MiniHost>().dictation.view().phase, now);
+        true
+    }));
     if opened {
         emit(app);
     }
@@ -515,9 +636,25 @@ pub struct TauriBar {
     window: WebviewWindow,
     /// The bar took the window's taskbar button away.
     off_taskbar: AtomicBool,
+    expansion: Option<ExpansionPosition>,
+}
+
+/// Saved only when an expanded panel had to move to fit the work area.
+struct ExpansionPosition {
+    strip: PhysicalPosition<i32>,
+    panel: PhysicalPosition<i32>,
 }
 
 impl TauriBar {
+    fn take_strip_position(&mut self) -> Option<PhysicalPosition<i32>> {
+        let expansion = self.expansion.take()?;
+        let current = self.position()?;
+        // A deliberate move of the expanded panel also moves the strip.
+        let stayed = current.x.abs_diff(expansion.panel.x) <= 1
+            && current.y.abs_diff(expansion.panel.y) <= 1;
+        stayed.then_some(expansion.strip)
+    }
+
     /// Only gives back a button it took: on Windows a hidden window given
     /// one would show it.
     fn skip_taskbar(&self, skip: bool) {
@@ -525,6 +662,18 @@ impl TauriBar {
             let _ = self.window.set_skip_taskbar(skip);
         }
     }
+}
+
+fn size_window(window: &WebviewWindow, height: f64) {
+    #[cfg(target_os = "linux")]
+    {
+        let width = Some(tauri::LogicalUnit(WIDTH).into());
+        let height = Some(tauri::LogicalUnit(height).into());
+        let _ = window.set_size_constraints(tauri::WindowSizeConstraints {
+            min_width: width, max_width: width, min_height: height, max_height: height,
+        });
+    }
+    let _ = window.set_size(LogicalSize::new(WIDTH, height));
 }
 
 impl BarWindow for TauriBar {
@@ -570,15 +719,14 @@ impl BarWindow for TauriBar {
         if !cfg!(windows) {
             self.skip_taskbar(true);
         }
-        let size = LogicalSize::new(WIDTH, height);
-        let _ = window.set_size(size);
+        size_window(window, height);
         if let Some(monitor) = monitor {
             let area = monitor.work_area();
             let at = top_centre(area.position, area.size.width, monitor.scale_factor());
             // Twice: a move onto a monitor with another scale resizes the
             // window and can nudge it.
             let _ = window.set_position(at);
-            let _ = window.set_size(size);
+            size_window(window, height);
             let _ = window.set_position(at);
         }
     }
@@ -592,23 +740,63 @@ impl BarWindow for TauriBar {
     }
 
     fn set_height(&self, height: f64) {
-        let _ = self.window.set_size(LogicalSize::new(WIDTH, height));
+        size_window(&self.window, height);
     }
 
-    fn expand(&self) {
-        let window = &self.window;
-        // Through Tauri, so it knows the window is shown (Windows showed it
-        // without Tauri).
-        let _ = window.show();
-        let _ = window.set_focusable(true);
-        let _ = window.set_always_on_top(false);
+    fn expand(&mut self) {
+        // The webview measures the new section before we grow the native window.
+        let _ = self.window.show();
+        let _ = self.window.set_focusable(true);
+        let _ = self.window.set_always_on_top(false);
         self.skip_taskbar(false);
-        let _ = window.set_size(LogicalSize::new(WIDTH, FULL_HEIGHT));
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        let _ = self.window.unminimize();
+        let _ = self.window.set_focus();
     }
 
-    fn hide(&self, compact: bool, position: Option<PhysicalPosition<i32>>) {
+    fn set_drawer_height(&mut self, height: f64) {
+        let current = self.position();
+        let anchor = self.take_strip_position().or(current);
+        let window = &self.window;
+        let monitor = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten());
+        let height = monitor.as_ref().map_or(height, |display| {
+            height.min((f64::from(display.work_area().size.height) / display.scale_factor()).floor())
+        });
+        size_window(window, height);
+        if let (Some(at), Some(strip), Some(monitor)) = (current, anchor, monitor) {
+            // Keep the open menu under the pointer when a shorter page fits here.
+            // The original strip position still belongs to the eventual collapse.
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let x = area.position.x + (area.size.width as i32 - (WIDTH * scale).round() as i32).max(0);
+            let y = area.position.y + (area.size.height as i32 - (height * scale).round() as i32).max(0);
+            let panel = PhysicalPosition::new(at.x.clamp(area.position.x, x), at.y.clamp(area.position.y, y));
+            if current != Some(panel) && window.set_position(panel).is_err() {
+                return;
+            }
+            if panel != strip {
+                self.expansion = Some(ExpansionPosition { strip, panel });
+            }
+        }
+    }
+
+    fn show_home(&mut self, activate: bool) {
+        let position = self.take_strip_position();
+        size_window(&self.window, STRIP_HEIGHT);
+        if let Some(position) = position {
+            let _ = self.window.set_position(position);
+        }
+        let _ = self.window.set_focusable(true);
+        let _ = self.window.set_always_on_top(true);
+        self.skip_taskbar(false);
+        if activate {
+            let _ = self.window.unminimize();
+            let _ = self.window.show();
+            let _ = self.window.set_focus();
+        }
+    }
+
+    fn hide(&mut self, compact: bool, position: Option<PhysicalPosition<i32>>) {
+        let position = position.or(self.take_strip_position());
         let window = &self.window;
         if compact {
             // The button back while still shown, then gone with the window.
@@ -619,11 +807,10 @@ impl BarWindow for TauriBar {
         } else {
             let _ = window.hide();
         }
-        let full = LogicalSize::new(WIDTH, FULL_HEIGHT);
-        let _ = window.set_size(full);
+        size_window(window, STRIP_HEIGHT);
         if let Some(position) = position {
             let _ = window.set_position(position);
-            let _ = window.set_size(full);
+            size_window(window, STRIP_HEIGHT);
             let _ = window.set_position(position);
         }
     }
@@ -691,7 +878,7 @@ mod tests {
 
     const NOTEPAD: Option<Target> = Some(Target { window: 0x1234, process_id: 4_242 });
     /// Placed over the app in front, then shown without the focus.
-    const UP: &str = "compact 300 over Some(4660) | show";
+    const UP: &str = "compact 56 over Some(4660) | show";
     /// Hidden with its size and place put back.
     const BACK: &str = "hide compact true at Some((300, 200))";
 
@@ -738,11 +925,20 @@ mod tests {
             self.record(format!("height {height}"));
         }
 
-        fn expand(&self) {
+        fn set_drawer_height(&mut self, height: f64) {
+            self.record(format!("drawer {height}"));
+        }
+
+        fn expand(&mut self) {
             self.record("expand".into());
         }
 
-        fn hide(&self, compact: bool, position: Option<PhysicalPosition<i32>>) {
+        fn show_home(&mut self, activate: bool) {
+            self.visible.store(true, Ordering::SeqCst);
+            self.record(if activate { "home" } else { "fold" }.into());
+        }
+
+        fn hide(&mut self, compact: bool, position: Option<PhysicalPosition<i32>>) {
             self.visible.store(false, Ordering::SeqCst);
             self.record(format!("hide compact {compact} at {:?}", position.map(|at| (at.x, at.y))));
         }
@@ -783,34 +979,109 @@ mod tests {
     }
 
     #[test]
+    fn resident_strip_reuses_its_position_and_returns_to_the_menu_after_five_seconds() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+        driver.compact(Idle, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        take(&mut driver, &[Listening, Transcribing, Result], now);
+        driver.activity(Activity::Pointer, now);
+        driver.tick(now + COUNTDOWN / 2);
+        assert_eq!(shown(&cell).unwrap().content, Content::Take);
+        assert!(driver.tick(now + COUNTDOWN));
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert_eq!(window.log(), "home");
+        assert!(!driver.running());
+        take(&mut driver, &[Listening, Idle], now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert!(driver.open(now));
+        assert!(shown(&cell).is_none());
+        driver.compact(Transcribing, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Take);
+    }
+
+    #[test]
+    fn measured_drawers_fit_short_content_and_ignore_late_measurements_after_return() {
+        let window = FakeWindow::default();
+        let (mut driver, _) = driver(&window);
+        let now = Instant::now();
+        driver.compact(Idle, now);
+        driver.resize_drawer(295.0);
+        driver.open(now);
+        driver.resize_drawer(185.0);
+        driver.resize_drawer(700.0);
+        driver.leave(Idle, now);
+        driver.resize_drawer(320.0);
+        assert_eq!(window.log(), "home | expand | drawer 185 | drawer 700 | fold");
+    }
+
+    #[test]
+    fn pointer_exit_folds_only_a_visible_drawer_without_activating_it() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+        driver.leave(Idle, now);
+        assert!(window.log().is_empty());
+        driver.compact(Idle, now);
+        driver.open(now);
+        driver.leave(Listening, now);
+        assert_eq!(window.log(), "home | expand | fold");
+        assert_eq!(shown(&cell).unwrap().content, Content::Take);
+        driver.leave(Idle, now);
+        assert_eq!(window.log(), "home | expand | fold");
+        assert_eq!(shown(&cell).unwrap().content, Content::Take);
+    }
+
+    #[test]
+    fn a_late_playback_completion_never_displaces_a_take_or_revives_cleared_text() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+        let prompt = || Caption::Playing { text: "Allow this operation?", duration_ms: 2500, kind: NoticeKind::NeedsYou };
+        driver.compact(Idle, now);
+        driver.caption(prompt(), 1, None, now);
+        assert_eq!(shown(&cell).unwrap().agent.unwrap().kind, NoticeKind::NeedsYou);
+        assert!(!driver.tick(now + COUNTDOWN));
+        driver.clear_agent(2, now);
+        driver.caption(Caption::Finished { played: true }, 1, None, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        driver.caption(prompt(), 2, None, now);
+        take(&mut driver, &[Listening], now);
+        driver.caption(Caption::Finished { played: true }, 2, None, now);
+        assert_eq!(stage(&cell), Some((BarStage::Press, None, false)));
+        assert_eq!(shown(&cell).unwrap().content, Content::Take);
+    }
+
+    #[test]
     fn agent_notice_yields_to_takes_and_leaves_an_open_window_alone() {
-        let line = AgentLine {
-            id: "agent-1".into(), text: format!("fixture\n{}", "x".repeat(180)), at: String::new(),
-            voice: "af_heart".into(), duration_ms: 2100, volume: 1.0,
-        };
+        let text = format!("fixture\n{}", "x".repeat(180));
+        let playing = || Caption::Playing { text: &text, duration_ms: 2100, kind: NoticeKind::Agent };
         let window = FakeWindow::default();
         let (mut driver, cell) = driver(&window);
         let now = Instant::now();
         window.visible.store(true, Ordering::SeqCst);
-        driver.show_agent(&line, 0, NOTEPAD, now);
+        driver.caption(playing(), 0, NOTEPAD, now);
         assert!(shown(&cell).is_none());
         assert!(window.log().is_empty());
 
         window.visible.store(false, Ordering::SeqCst);
-        driver.show_agent(&line, 0, NOTEPAD, now);
+        driver.caption(playing(), 0, NOTEPAD, now);
         driver.tick(now + SHOW_WAIT);
-        assert_eq!(window.log(), "compact 80 over Some(4660) | show");
+        assert_eq!(window.log(), "compact 56 over Some(4660) | show");
         let bar = shown(&cell).expect("bar");
         assert_eq!(bar.content, Content::Agent);
         let notice = bar.agent.expect("agent line");
         assert!(notice.text.starts_with("fixture "));
         assert!(notice.text.ends_with('…'));
         assert_eq!(notice.duration_ms, 2100);
+        assert_eq!(bar.stage, BarStage::Press);
+        driver.caption(Caption::Finished { played: true }, 0, NOTEPAD, now);
         driver.activity(Activity::Pointer, now);
         assert!(shown(&cell).expect("bar").countdown.is_some());
 
         take(&mut driver, &[Listening, Transcribing, Result], now);
-        driver.show_agent(&line, 0, NOTEPAD, now);
+        driver.caption(playing(), 0, NOTEPAD, now);
         let bar = shown(&cell).expect("take bar");
         assert_eq!((bar.content, bar.stage, bar.agent), (Content::Take, BarStage::Done, None));
         driver.tick(now + COUNTDOWN);
@@ -825,11 +1096,11 @@ mod tests {
         let (mut driver, cell) = driver(&window);
         let start = Instant::now();
         take(&mut driver, &[Listening, Transcribing], start);
-        assert_eq!(window.log(), "compact 300 over Some(4660)", "placed over the app in front, hidden");
+        assert_eq!(window.log(), "compact 56 over Some(4660)", "placed over the app in front, hidden");
         assert_eq!(shown(&cell), Some(BarState { content: Content::Take, stage: BarStage::Press, countdown: None, fading: false, agent: None }));
         // It shows once the webview has measured it, without the focus.
         driver.resize(236.0);
-        assert_eq!(window.log(), "compact 300 over Some(4660) | height 236 | show");
+        assert_eq!(window.log(), "compact 56 over Some(4660) | height 236 | show");
         driver.resize(250.0);
         assert!(!driver.running(), "nothing counts down while the take runs");
         // The next bar starts at the last height; a size while hidden is ignored.
@@ -926,7 +1197,7 @@ mod tests {
         // The tray's Show does the same while the bar is up, and nothing otherwise.
         take(&mut driver, &[Listening], start);
         assert!(driver.open(start));
-        assert!(window.log().ends_with("compact 300 over Some(4660) | expand"));
+        assert!(window.log().ends_with("compact 56 over Some(4660) | expand"));
         assert!(!driver.open(start));
     }
 

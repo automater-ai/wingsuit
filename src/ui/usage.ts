@@ -12,7 +12,8 @@ const PROVIDERS: { id: UsageProviderId; name: string; app: string }[] = [
 ];
 
 const TONE_COLOR = {
-  blue: '#69b4ff',
+  // The low tone follows the accent (`.usage-ring-svg` in styles.css).
+  blue: 'currentColor',
   amber: '#f4c86a',
   orange: '#ff9b6a',
 } as const;
@@ -47,7 +48,7 @@ function ringSvg(percent: number, tone: UsageTone, dashed = false): string {
   if (dashed) {
     return `<svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="${r}" fill="none" stroke="#3a4a60" stroke-width="3" stroke-dasharray="3 3"/></svg>`;
   }
-  return `<svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="${r}" fill="none" stroke="#2a3a50" stroke-width="3"/><circle cx="11" cy="11" r="${r}" fill="none" stroke="${TONE_COLOR[tone]}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${filled.toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 11 11)"/></svg>`;
+  return `<svg class="usage-ring-svg" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="${r}" fill="none" stroke="#2a3a50" stroke-width="3"/><circle cx="11" cy="11" r="${r}" fill="none" stroke="${TONE_COLOR[tone]}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${filled.toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 11 11)"/></svg>`;
 }
 
 function displayPercent(value: number): number {
@@ -103,6 +104,7 @@ export function usagePopover(reading: UsageReading, now: number): string {
   return `<div class="usage-pop" role="dialog" aria-label="${escapeHtml(name)} usage">
       <div class="usage-pop-head"><b>${escapeHtml(name)}</b><span class="muted">${escapeHtml(sourceLine(reading, now))}</span></div>
       ${signin}${needs}${unavailable}${stale}${numbers}
+      <button type="button" class="usage-pop-link" data-action="show-usage">Usage on the strip</button>
       <button type="button" class="usage-pop-link" data-action="destination" data-value="lite">See every provider in Automater Lite <span aria-hidden="true">↗</span></button>
     </div>`;
 }
@@ -141,6 +143,11 @@ function ringsFor(usage: MiniUsage, picks: UsageProviderId[]): UsageReading[] {
     windows: [],
     checkedAt: null,
   });
+}
+
+/** The strip and footer show the same readings and availability states. */
+export function stripUsage(state: MiniState): string {
+  return ringsFor(state.usage, state.settings.usageProviders).map(ringButton).join('');
 }
 
 /** Right side of the footer: the word count, then up to two rings or Show usage. */
@@ -227,7 +234,7 @@ export function usageSettings(state: MiniState): string {
     : kind === 'mixed'
       ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Lite and Mini</span><span class="setting-note">Lite had a fresh reading for some picks; Mini checked the rest.</span></div></div>'
       : '<div class="setting-row"><div class="model-names"><span class="setting-label">Checked by Mini</span><span class="setting-note">Every 10 minutes, using the sign-in already on this computer. Mini asks only the provider. Nothing goes to Automater.</span></div></div>';
-  return settingsGroup('Show in the footer (2 max)', rows)
+  return settingsGroup('Show in the strip and footer (2 max)', rows)
     + settingsGroup('Where the numbers come from', source)
     + settingsGroup('Every provider', '<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Shows usage for every AI tool you use, with alerts before a limit.</span></div><button type="button" class="chip-button" data-action="destination" data-value="lite">Get Lite ↗</button></div>');
 }

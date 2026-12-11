@@ -116,6 +116,11 @@ fn payload(hook: &Value, line: &str, env: Env) -> Value {
     };
     let mut meta = Map::new();
     meta.insert("eventType".into(), event_type.into());
+    if event_type == "notification" {
+        if let Some(kind @ ("permission_prompt" | "idle_prompt")) = hook["notification_type"].as_str() {
+            meta.insert("notificationType".into(), kind.into());
+        }
+    }
     meta.insert("role".into(), role.into());
     let grant = match text("AUTOMATER_VOICE_SPEAK").map(|grant| grant.to_lowercase()).as_deref() {
         Some("allow" | "on" | "1" | "true" | "yes" | "speak") => Some("allow"),
@@ -378,7 +383,7 @@ mod tests {
         let env = env_of(&[("CLAUDECODE", "1")]);
         let stop = hook(json!({ "hook_event_name": "Stop", "session_id": "s-1", "cwd": "/work/shop" }));
         assert_eq!(announce(&stop, &root, &env, 1), Some(format!("http://{}", mini.address())));
-        assert_eq!(heard.lock().expect("heard").as_slice(), [SpeakRequest { text: "All done!".into(), voice: None, volume: None }]);
+        assert_eq!(heard.lock().expect("heard").as_slice(), [SpeakRequest { text: "All done!".into(), kind: crate::speak::NoticeKind::Status, voice: None, volume: None }]);
         assert!(legacy.lock().expect("legacy").is_empty(), "the walk stops at the first that accepts");
         let declined = desktop.lock().expect("desktop").clone();
         assert_eq!(declined.len(), 1);

@@ -81,12 +81,16 @@ pub fn run() {
             let bar_state = std::sync::Arc::clone(&host.bar);
             app.manage(host);
             app.manage(commands::HotkeyCapture::default());
+            let start_hidden = std::env::args().any(|arg| arg == autostart::START_HIDDEN);
             if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
-                app.manage(bar::Bar::new(window, bar_state));
+                app.manage(bar::Bar::new(window, bar_state, start_hidden));
             }
             let handle = app.handle().clone();
-            app.state::<state::MiniHost>().observe_agent_playback(move |line, generation| {
-                bar::agent_notice(&handle, line, generation);
+            app.state::<state::MiniHost>().speech.on_caption(std::sync::Arc::new(move |caption, generation| {
+                bar::agent_caption(&handle, caption, generation);
+            }));
+            let handle = app.handle().clone();
+            app.state::<state::MiniHost>().observe_agent_playback(move |_, _| {
                 commands::emit_state(&handle, &handle.state::<state::MiniHost>());
             });
             tray::install(app.handle())?;
@@ -151,9 +155,8 @@ pub fn run() {
             });
             if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
                 window.set_title(&app.package_info().name)?;
-                // A login start waits in the tray.
-                if std::env::args().any(|arg| arg == autostart::START_HIDDEN) {
-                    window.hide()?;
+                if !start_hidden {
+                    window.show()?;
                 }
             }
             let start_at_login = app.state::<state::MiniHost>().current_settings().autostart;

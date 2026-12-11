@@ -1,9 +1,5 @@
 # Automater™ Mini
 
-<p align="center">
-  <img src="docs/media/compact-bar.webp" alt="Mini's compact bar after a take: pasted where your cursor was, with Copy and a 5 second countdown" width="400">
-</p>
-
 Free, local dictation, talk-back voice, Core 5 local AI session viewer, and `Ctrl+K` Search Everything for your apps. Your voice and transcripts never leave your computer.
 
 MPL-2.0 · Windows · macOS · Linux · No account · Runs locally on your hardware
@@ -17,8 +13,16 @@ MPL-2.0 · Windows · macOS · Linux · No account · Runs locally on your hardw
 **Hotkey dictation.** Hold or toggle. Key chords or modifiers only, like
 Ctrl+Win. Works next to apps that use the same keys.
 
-**A bar, not a window.** Takes show in a small bar at the top centre, then
-fade. Your app keeps focus.
+**Floating strip.** Drag the circular mark, grip or text to move Mini.
+Click Menu for Voice, Chats, Activity, Agents or Settings. The menu stays
+above each section as the window adjusts to its contents. Previous and Next
+page through sections taller than your screen. Long conversations scroll in Chats.
+Move the pointer away to fold the window, or choose Back.
+Typing, keyboard navigation and folder pickers keep it open. The strip shows
+live dictation, the last pasted or copyable words, and captions while agents
+speak. Local agent messages can flag a status change or request your attention.
+After five seconds a finished caption returns to the idle strip. When Mini is
+in the tray, a temporary strip leaves keyboard focus in your editor.
 
 **Local Chats (Core 5).** Browse, filter, and read your local AI coding
 conversations across **Claude Code**, **OpenAI Codex**, **Gemini CLI**,
@@ -45,8 +49,8 @@ read aloud.
 **Learns your spelling.** A dictionary, plus corrections you make after a paste
 (Windows).
 
-**AI usage at a glance.** Rings for two AI providers you pick, like Claude and
-Codex.
+**AI usage at a glance.** The idle strip and expanded footer show rings for
+up to two providers you select. Click a strip ring for its usage settings.
 
 ## Screenshots
 
@@ -54,7 +58,7 @@ Codex.
 | --- | --- | --- |
 | ![Voice activity: each take with its length, Pasted, and Copy](docs/media/voice-activity.webp) | ![Voice tab with the last takes and Claude and Codex usage rings in the footer](docs/media/voice-usage-rings.webp) | ![Settings, Usage: pick up to two providers for the footer](docs/media/settings-usage.webp) |
 
-Mini on Windows 11. The usage numbers are sample values.
+Expanded views from an earlier Windows 11 build. The usage numbers are sample values.
 
 ## What touches the network
 

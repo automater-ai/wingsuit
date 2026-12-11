@@ -90,7 +90,7 @@ describe('usageFooter', () => {
     expect(usageTone(85)).toBe('orange');
     const html = usageFooter(TWO, ['claude', 'codex'], wordsHtml(27), undefined, FIXTURE_NOW);
     expect(html).toContain('data-tone="blue"');
-    expect(html).toContain('stroke="#69b4ff"');
+    expect(html).toContain('stroke="currentColor"');
     expect(html).toContain('data-tone="amber"');
     expect(html).toContain('stroke="#f4c86a"');
     const orange = usageFooter(
@@ -243,7 +243,7 @@ describe('usageSettings', () => {
 });
 
 describe('the compact bar', () => {
-  it('renders no rings', () => {
+  it('reserves the whole strip for live words even with two providers selected', () => {
     const html = render('BarPress', {
       state: {
         ...BOARDS.BarPress.state,
@@ -254,6 +254,13 @@ describe('the compact bar', () => {
     expect(html).toContain('class="mini is-bar"');
     expect(html).not.toContain('class="usage-ring');
     expect(html).not.toContain('Show usage');
+  });
+  it('shows only selected readings when the strip is idle', () => {
+    expect(render('StripHome')).not.toContain('data-action="usage-ring"');
+    const html = render('StripUsage');
+    expect(html.match(/data-action="usage-ring"/g)).toHaveLength(2);
+    expect(html).toContain('aria-label="Claude 42% of 5-hour limit used"');
+    expect(html).toContain('aria-label="Codex 78% of Weekly limit used"');
   });
 });
 

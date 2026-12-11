@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import type { HotkeyState } from './contracts/ipc';
 import { BOARDS, FIXTURE_NOW, KOKORO_BYTES, type Board, type BoardName } from './fixtures';
-import { renderApp, TABS, type View } from './ui/app';
+import { drawerPages, renderApp, TABS, type View } from './ui/app';
 import { bytesProgress, countdownRing, errorSentence, escapeHtml, formatElapsed, relativeTime } from './ui/parts';
 import { shortPath } from './ui/settings';
 import { liveWords } from './ui/voice';
@@ -31,6 +31,10 @@ function text(html: string): string {
 }
 
 const KEY_COPY: Record<BoardName, string[]> = {
+  StripHome: ['Dictation', 'Menu'],
+  StripUsage: ['Claude', '42%', 'Codex', '78%', 'Menu'],
+  StripAgent: ['Agent speaking', 'The payment tests passed.'],
+  StripNeedsYou: ['Needs you', 'Allow the requested operation?'],
   Main: [
     'Dictation',
     'Ready',
@@ -49,20 +53,15 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Stop pastes the take where your cursor is. Cancel throws it away.',
   ],
   BarPress: [
-    'Dictation',
     'Listening',
     '0:03',
     'open the settings file and change the default',
-    'Stop pastes the take where your cursor is. Cancel throws it away.',
+    'Stop',
   ],
   BarDone: [
-    'Dictation',
     'Pasted',
-    'Pasted where your cursor was.',
-    'Hold to talk, release to finish.',
-    'Last takes',
-    'All history',
-    'Just now',
+    'Copy',
+    'open the settings file and change the default model to the small one',
     '5',
   ],
   VoiceResult: [
@@ -116,15 +115,17 @@ const KEY_COPY: Record<BoardName, string[]> = {
     '127.0.0.1:45733',
     'This computer only',
   ],
-  Settings: [
+  Settings: ['V3', 'Dictation', 'Microphone', 'Appearance', 'Start at login', 'About'],
+  SettingsV3: ['V3', 'Shortcut ready', 'Default microphone', 'Dark · Mint', 'Start at login', 'About'],
+  SettingsV2: [
     'Settings layout',
-    'V1 is the list of settings. V2 opens on an overview.',
+    'V1 list · V2 overview · V3 compact',
     'Account',
     'On this computer',
     'Mini works without an account.',
     'Appearance',
     'Mini default',
-    'Dark · Built-in appearance',
+    'Dark · Mint accent',
     'Dictation',
     'Shortcut ready',
     'Speech models',
@@ -144,7 +145,7 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'DirectML',
     'CUDA',
     'Windows pill',
-    'Use the pill during dictation. The top bar shows while this is off.',
+    'Show the pill for hotkey takes when the floating strip is closed.',
     'Start with Windows',
 
   ],
@@ -168,7 +169,7 @@ const KEY_COPY: Record<BoardName, string[]> = {
   ],
   SettingsUsage: [
     'Usage',
-    'Show in the footer (2 max)',
+    'Show in the strip and footer (2 max)',
     'Claude Code',
     'Codex',
     'Kimi Code',
@@ -218,7 +219,7 @@ describe('comp boards', () => {
     it(`${name} renders its key copy`, () => {
       const html = render(name);
       const bar = BOARDS[name].state.bar !== null;
-      expect(html.startsWith(bar ? '<div class="mini is-bar">' : '<div class="mini">')).toBe(true);
+      expect(html.startsWith(bar ? '<div class="mini is-bar">' : '<div class="mini is-drawer">')).toBe(true);
       const shown = text(html);
       expect(html.includes('class="status quick-footer"')).toBe(!bar);
       for (const copy of KEY_COPY[name]) expect(shown).toContain(copy);
@@ -230,52 +231,93 @@ describe('comp boards', () => {
   });
 
   it('opens the tab each board is drawn on', () => {
-    expect(render('History')).toContain('id="tab-history" role="tab" class="tab" aria-selected="true"');
-    expect(render('Settings')).toContain('id="tab-settings" role="tab" class="tab" aria-selected="true"');
+    expect(render('History')).toMatch(/id="tab-history"[^>]+aria-selected="true"/);
+    expect(render('Settings')).toMatch(/id="tab-settings"[^>]+aria-selected="true"/);
+  });
+});
+
+describe('sections taller than a display', () => {
+  it('uses a single full-height page whenever the contents fit', () => {
+    expect(drawerPages(713, 900, [120, 410])).toEqual([{ top: 0, height: 713 }]);
+  });
+
+  it('starts a new page at an activity row and keeps the full last row', () => {
+    expect(drawerPages(890, 500, [20, 240, 445, 650])).toEqual([
+      { top: 0, height: 445 }, { top: 445, height: 445 },
+    ]);
+  });
+
+  it('keeps every line of an unusually long transcript reachable', () => {
+    expect(drawerPages(1080, 400, [])).toEqual([
+      { top: 0, height: 400 }, { top: 372, height: 400 }, { top: 744, height: 336 },
+    ]);
+  });
+
+  it('uses the scrollable surface only for Chats and its conversation detail', () => {
+    for (const board of ['Chats', 'ChatDetail'] as const) {
+      expect(render(board)).toContain('class="main-panel is-chat"');
+    }
+    for (const board of ['Main', 'Agents', 'History', 'Settings'] as const) {
+      expect(render(board)).toContain('class="main-panel"');
+    }
   });
 });
 
 describe('the navigation style', () => {
-  it('switches every full-window tab from its label to an accessible icon', () => {
-    const state = BOARDS.Main.state;
-    const labels = render('Main');
-    const iconTabs = render('Main', { state: { ...state, settings: { ...state.settings, navigationStyle: 'icons' } } });
-    for (const { tab, label, icon } of TABS) {
-      expect(labels).toContain(`data-tab="${tab}">${label}</button>`);
-      expect(iconTabs).toContain(`aria-label="${label}" title="${label}" data-action="tab" data-tab="${tab}">${icon}</button>`);
+  it('keeps the same menu, grip and section controls above an open section', () => {
+    const menu = render('StripHome', { stripMenu: true });
+    const drawer = render('Main');
+    for (const html of [menu, drawer]) {
+      expect(html.match(/<header class="strip"/g)).toHaveLength(1);
+      expect(html).toContain('class="window-grip" data-tauri-drag-region');
+      expect(html).not.toContain('window-title');
+      expect(text(html)).not.toContain('Automater Mini');
+      for (const { tab, label, icon } of TABS) {
+        expect(html).toContain(`id="tab-${tab}"`);
+        expect(html).toContain(icon);
+        expect(html).toContain(`<span class="nav-label">${label}</span>`);
+      }
     }
+    expect(menu).not.toContain('class="drawer"');
+    expect(drawer).toContain('class="drawer"');
   });
 
-  it('keeps the compact bar on icons with the Labels preference', () => {
-    const html = render('BarPress');
-    for (const { tab, icon } of TABS) {
-      expect(html).toContain(`data-tab="${tab}">${icon}</button>`);
+  it('honors the icons preference in both sizes with accessible section names', () => {
+    for (const board of ['StripHome', 'Main'] as const) {
+      const state = BOARDS[board].state;
+      const html = render(board, { stripMenu: true, state: { ...state, settings: { ...state.settings, navigationStyle: 'icons' } } });
+      expect(html).not.toContain('class="nav-label"');
+      for (const { tab, label } of TABS) {
+        expect(html).toContain(`aria-label="${label}" data-action="tab" data-tab="${tab}"`);
+      }
     }
   });
 });
 
 describe('the bar', () => {
-  it('shows only the head row and the Dictation card while the take runs', () => {
+  it('leaves a native drag surface next to the live words and independent controls', () => {
     const html = render('BarPress');
-    for (const tab of ['Voice', 'Activity', 'Agents', 'Settings', 'Close']) expect(html).toContain(`aria-label="${tab}"`);
-    expect(html).toContain('id="tab-voice" role="tab" class="tab" aria-selected="true"');
+    expect(html).toContain('class="window-grip" data-tauri-drag-region');
+    expect(html).toContain('class="strip-copy" data-tauri-drag-region');
+    expect(html).toContain('data-action="dictation-stop"');
+    expect(html).toContain('data-action="dictation-cancel"');
+    expect(html).not.toMatch(/<button[^>]+data-tauri-drag-region/);
     expect(text(html)).not.toContain('Last takes');
     expect(html).not.toContain('class="countdown"');
     expect(html).not.toContain('class="status');
   });
 
-  it('draws the Voice card whatever tab the window was left on', () => {
+  it('keeps the latest words visible whatever tab the window was left on', () => {
     const html = render('BarPress', { tab: 'settings' });
-    expect(html).toContain('id="tab-voice" role="tab" class="tab" aria-selected="true"');
+    expect(html).toContain('<span class="live-tentative">the default</span>');
     expect(text(html)).not.toContain('Windows pill');
   });
 
   it('adds only the newest take, with the countdown at the right of its row', () => {
     const html = render('BarDone');
     expect(text(html)).not.toContain(BOARDS.BarDone.history[1].text);
-    expect(html).toContain('aria-pressed="true" data-action="set" data-key="hotkeyMode" data-value="hold"');
-    const row = html.slice(html.indexOf('class="take is-fresh"'));
-    expect(row.indexOf('data-action="copy"')).toBeLessThan(row.indexOf('class="countdown"'));
+    expect(html).toContain(`data-action="copy" data-take="${BOARDS.BarDone.state.lastResult!.id}"`);
+    expect(html).not.toContain('class="takes-head"');
     expect(html).toContain('<span class="countdown-digit">5</span>');
   });
 
@@ -292,7 +334,7 @@ describe('the bar', () => {
     const bar = BOARDS.BarDone.state.bar!;
     const stopped = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null } } });
     expect(stopped).not.toContain('class="countdown"');
-    expect(text(stopped)).toContain('Last takes');
+    expect(text(stopped)).toContain('Copy');
     const fading = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null, fading: true } } });
     expect(fading.startsWith('<div class="mini is-bar is-fading">')).toBe(true);
   });
@@ -300,14 +342,14 @@ describe('the bar', () => {
   it('says why a failed take or a refused press stopped, on the card', () => {
     const state = { ...BOARDS.BarDone.state, phase: 'error' as const, lastResult: null, errorMessage: 'mic_unavailable' };
     const shown = text(render('BarDone', { state }));
-    expect(shown).toContain('Error');
+    expect(shown).toContain('Needs you');
     expect(shown).toContain('No microphone found.');
-    expect(shown).toContain('Last takes');
+    expect(shown).not.toContain('Pasted');
   });
 
-  it('is the normal window again once the host clears it', () => {
+  it('shows the drawer below the menu once the host opens a section', () => {
     const html = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: null } });
-    expect(html.startsWith('<div class="mini">')).toBe(true);
+    expect(html).toContain('<div id="mini-drawer" class="drawer">');
     expect(text(html)).toContain('words dictated');
   });
 });
@@ -659,6 +701,12 @@ describe('platform rows', () => {
 });
 
 describe('voice activity', () => {
+  it('keeps empty Activity short and shows Clear once there is something to clear', () => {
+    const html = render('History', { history: [], agents: [] });
+    expect(text(html)).toContain('No voice activity yet.');
+    expect(html).not.toContain('data-action="activity-clear"');
+  });
+
   it('merges newest first and escapes text and replay ids', () => {
     const agent = { ...BOARDS.History.agents[0], text: '<img onerror=x>', id: '" onclick="x' };
     const html = render('History', { agents: [agent] });
@@ -675,9 +723,11 @@ describe('voice activity', () => {
       agent: { text: '<script>agent</script>', durationMs: 2100 },
     } };
     const html = render('History', { state });
-    expect(html).toContain('is-agent-bar');
+    expect(html).toContain('class="strip-speaker"');
+    expect(html).toContain('class="strip-caption"');
+    expect(html).toContain('animation-duration:2100ms');
     expect(html).toContain('&lt;script&gt;agent&lt;/script&gt;');
-    expect(html).toContain('Agent · 2.1 s');
+    expect(text(html)).toContain('Agent');
     expect(html).not.toContain('role="tab"');
     expect(html).not.toContain('Clear activity');
   });

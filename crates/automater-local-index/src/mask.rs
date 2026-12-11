@@ -253,7 +253,7 @@ mod tests {
         let header = format!("-----{} {} {}-----", "BEGIN", "PRIVATE", "KEY");
         let footer = format!("-----{} {} {}-----", "END", "PRIVATE", "KEY");
         let pem = format!("{header}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\n{footer}");
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt = format!("{}.{}.{}", "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c");
         let masked = mask_secrets(&format!("pem:\n{pem}\njwt: {jwt}"));
         assert!(masked.contains("[REDACTED:private-key-block]"));
         assert!(masked.contains("[REDACTED:jwt]"));

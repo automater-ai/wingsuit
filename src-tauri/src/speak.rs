@@ -47,10 +47,34 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 8;
 const TOKEN_BYTES: usize = 32;
 
+/// Optional local event classification for the caption.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoticeKind {
+    Agent,
+    Message,
+    NeedsYou,
+    Status,
+    News,
+}
+
+impl NoticeKind {
+    fn from_meta(meta: &Value) -> Self {
+        match meta["eventType"].as_str() {
+            Some("notification") if matches!(meta["notificationType"].as_str(), Some("permission_prompt" | "idle_prompt")) => Self::NeedsYou,
+            Some("notification" | "message") => Self::Message,
+            Some("stop" | "subagent-stop" | "status") => Self::Status,
+            Some("news") => Self::News,
+            _ => Self::Agent,
+        }
+    }
+}
+
 /// One line of speech as the hook sent it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakRequest {
     pub text: String,
+    pub kind: NoticeKind,
     pub voice: Option<String>,
     /// 0 to 1, when the caller gave one.
     pub volume: Option<f32>,
@@ -219,6 +243,7 @@ fn speak(request: &Request, token: &str, on_speak: &OnSpeak) -> (u16, Value) {
     }
     let line = SpeakRequest {
         text: text.to_string(),
+        kind: NoticeKind::from_meta(&body["meta"]),
         voice: body["voice"].as_str().map(str::to_string),
         volume: body["volume"].as_f64().filter(|volume| volume.is_finite()).map(|volume| volume.clamp(0.0, 1.0) as f32),
     };
@@ -382,6 +407,15 @@ pub(crate) mod tests {
     use crate::paths::tests::Scratch;
     use std::sync::Mutex;
 
+    #[test]
+    fn caption_labels_require_explicit_local_metadata() {
+        assert_eq!(NoticeKind::from_meta(&Value::Null), NoticeKind::Agent);
+        assert_eq!(NoticeKind::from_meta(&json!({"eventType": "notification"})), NoticeKind::Message);
+        assert_eq!(NoticeKind::from_meta(&json!({"eventType": "notification", "notificationType": "permission_prompt"})), NoticeKind::NeedsYou);
+        assert_eq!(NoticeKind::from_meta(&json!({"eventType": "subagent-stop"})), NoticeKind::Status);
+        assert_eq!(NoticeKind::from_meta(&json!({"eventType": "news"})), NoticeKind::News);
+    }
+
     /// One raw request to `addr`; the answer's status and JSON body.
     pub(crate) fn exchange(addr: &str, raw: &[u8]) -> (u16, Value) {
         let mut stream = TcpStream::connect(addr).expect("connect");
@@ -503,7 +537,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             rig.heard(),
-            [SpeakRequest { text: "Work complete!".into(), voice: Some("bf_emma".into()), volume: Some(1.0) }]
+            [SpeakRequest { text: "Work complete!".into(), kind: NoticeKind::Agent, voice: Some("bf_emma".into()), volume: Some(1.0) }]
         );
         // No requestId: one is made up.
         let (status, answer) = post(&addr, "/speak", Some(&token), r#"{"text":"hi"}"#);

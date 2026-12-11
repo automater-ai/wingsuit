@@ -923,7 +923,7 @@ impl MiniHost {
                 voice: line.voice.filter(|voice| settings::voice_is_valid(voice)).unwrap_or(current.talk_back_voice),
                 volume: line.volume.unwrap_or(1.0),
                 model_dir: models_dir.join(KOKORO_TTS_MODEL_ID),
-            }, activity.agent_generation());
+            }, activity.agent_generation(), line.kind);
             Ok(())
         })
     }

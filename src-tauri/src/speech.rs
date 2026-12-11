@@ -11,6 +11,7 @@
 //! spoken text is never logged.
 
 use crate::engine::Engine;
+use crate::speak::NoticeKind;
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -45,23 +46,30 @@ pub struct Line {
 /// Plays mono samples and returns when they are done. The real one is
 /// [`CpalSink`]; tests bring a fake, so no test opens an audio device.
 pub trait AudioSink: Send + Sync {
-    fn play(&self, samples: &[f32], sample_rate: u32, volume: f32) -> Result<(), String>;
+    fn play(&self, samples: &[f32], sample_rate: u32, volume: f32, started: &dyn Fn()) -> Result<(), String>;
 }
 
 /// No output (a host built for tests).
 pub struct NoSink;
 
 impl AudioSink for NoSink {
-    fn play(&self, _: &[f32], _: u32, _: f32) -> Result<(), String> {
+    fn play(&self, _: &[f32], _: u32, _: f32, _: &dyn Fn()) -> Result<(), String> {
         Err("no audio output".into())
     }
 }
 
 type OnPlayed = Arc<dyn Fn(Line, u64, u64) + Send + Sync>;
 
+pub enum Caption<'a> {
+    Playing { text: &'a str, duration_ms: u64, kind: NoticeKind },
+    Finished { played: bool },
+}
+
+type OnCaption = Arc<dyn Fn(Caption<'_>, u64) + Send + Sync>;
+
 struct QueuedLine {
     line: Line,
-    agent_generation: Option<u64>,
+    agent: Option<(u64, NoticeKind)>,
 }
 
 struct Queue {
@@ -73,6 +81,7 @@ struct Inner {
     queue: Mutex<Queue>,
     wake: Condvar,
     on_played: Mutex<Option<OnPlayed>>,
+    on_caption: Mutex<Option<OnCaption>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,7 +97,12 @@ impl Speech {
     /// `busy` is the dictation flag: set while a take is listening or
     /// transcribing.
     pub fn start(engine: Arc<Engine>, sink: Arc<dyn AudioSink>, busy: Arc<AtomicBool>) -> Self {
-        let inner = Arc::new(Inner { queue: Mutex::new(Queue { lines: VecDeque::new(), stop: false }), wake: Condvar::new(), on_played: Mutex::default() });
+        let inner = Arc::new(Inner {
+            queue: Mutex::new(Queue { lines: VecDeque::new(), stop: false }),
+            wake: Condvar::new(),
+            on_played: Mutex::default(),
+            on_caption: Mutex::default(),
+        });
         let thread_inner = Arc::clone(&inner);
         let spawned = thread::Builder::new()
             .name("mini-speech".into())
@@ -104,17 +118,21 @@ impl Speech {
         self.enqueue(line, None);
     }
 
-    pub fn say_agent(&self, line: Line, generation: u64) {
-        self.enqueue(line, Some(generation));
+    pub fn say_agent(&self, line: Line, generation: u64, kind: NoticeKind) {
+        self.enqueue(line, Some((generation, kind)));
+    }
+
+    pub fn on_caption(&self, callback: OnCaption) {
+        *lock(&self.inner.on_caption) = Some(callback);
     }
 
     pub fn on_played(&self, callback: OnPlayed) {
         *lock(&self.inner.on_played) = Some(callback);
     }
 
-    fn enqueue(&self, line: Line, agent_generation: Option<u64>) {
+    fn enqueue(&self, line: Line, agent: Option<(u64, NoticeKind)>) {
         let mut queue = lock(&self.inner.queue);
-        queue.lines.push_back(QueuedLine { line, agent_generation });
+        queue.lines.push_back(QueuedLine { line, agent });
         while queue.lines.len() > MAX_QUEUED {
             queue.lines.pop_front();
         }
@@ -140,12 +158,12 @@ impl Drop for Speech {
 }
 
 fn run(inner: &Inner, engine: &Engine, sink: &dyn AudioSink, busy: &AtomicBool) {
-    while let Some(QueuedLine { line, agent_generation }) = next(inner, busy) {
-        match speak(inner, engine, sink, busy, &line) {
+    while let Some(queued) = next(inner, busy) {
+        match speak(inner, engine, sink, busy, &queued) {
             Ok(Some(duration_ms)) => {
                 let callback = lock(&inner.on_played).clone();
-                if let (Some(generation), Some(callback)) = (agent_generation, callback) {
-                    callback(line, duration_ms, generation);
+                if let (Some((generation, _)), Some(callback)) = (queued.agent, callback) {
+                    callback(queued.line, duration_ms, generation);
                 }
             }
             Ok(None) => {}
@@ -170,7 +188,8 @@ fn next(inner: &Inner, busy: &AtomicBool) -> Option<QueuedLine> {
     }
 }
 
-fn speak(inner: &Inner, engine: &Engine, sink: &dyn AudioSink, busy: &AtomicBool, line: &Line) -> Result<Option<u64>, String> {
+fn speak(inner: &Inner, engine: &Engine, sink: &dyn AudioSink, busy: &AtomicBool, queued: &QueuedLine) -> Result<Option<u64>, String> {
+    let line = &queued.line;
     let reply = engine
         .request(json!({
             "action": "tts",
@@ -195,8 +214,17 @@ fn speak(inner: &Inner, engine: &Engine, sink: &dyn AudioSink, busy: &AtomicBool
     if lock(&inner.queue).stop {
         return Ok(None);
     }
-    sink.play(&samples, rate, line.volume)?;
-    Ok(Some(samples.len() as u64 * 1_000 / u64::from(rate)))
+    let duration_ms = samples.len() as u64 * 1_000 / u64::from(rate);
+    let observer = queued.agent.zip(lock(&inner.on_caption).clone());
+    let played = sink.play(&samples, rate, line.volume, &|| {
+        if let Some(((generation, kind), callback)) = &observer {
+            callback(Caption::Playing { text: &line.text, duration_ms, kind: *kind }, *generation);
+        }
+    });
+    if let Some(((generation, _), callback)) = observer {
+        callback(Caption::Finished { played: played.is_ok() }, generation);
+    }
+    played.map(|()| Some(duration_ms))
 }
 
 /// A PCM16 WAV as mono samples (channels averaged) and its sample rate.
@@ -259,7 +287,7 @@ pub(crate) fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 pub struct CpalSink;
 
 impl AudioSink for CpalSink {
-    fn play(&self, samples: &[f32], sample_rate: u32, volume: f32) -> Result<(), String> {
+    fn play(&self, samples: &[f32], sample_rate: u32, volume: f32, started: &dyn Fn()) -> Result<(), String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let device = cpal::default_host().default_output_device().ok_or("no output device")?;
         let config = device.default_output_config().map_err(|error| format!("output config: {error}"))?;
@@ -288,6 +316,7 @@ impl AudioSink for CpalSink {
             other => Err(format!("unsupported output format {other:?}")),
         }?;
         stream.play().map_err(|error| format!("output start: {error}"))?;
+        started();
         let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.max(1)));
         let deadline = Instant::now() + length + Duration::from_secs(2);
         while !playback.failed.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -385,7 +414,8 @@ pub(crate) mod tests {
     }
 
     impl AudioSink for FakeSink {
-        fn play(&self, samples: &[f32], sample_rate: u32, volume: f32) -> Result<(), String> {
+        fn play(&self, samples: &[f32], sample_rate: u32, volume: f32, started: &dyn Fn()) -> Result<(), String> {
+            started();
             lock(&self.played).push((samples.len(), sample_rate, volume));
             Ok(())
         }
@@ -467,13 +497,23 @@ pub(crate) mod tests {
     fn a_line_the_worker_cannot_make_is_dropped_and_the_next_one_plays() {
         let rig = Rig::new("speech-fail", &[]);
         let (completion, played) = std::sync::mpsc::channel();
+        let (caption, captions) = std::sync::mpsc::channel();
+        rig.speech.on_caption(Arc::new(move |event, _| {
+            let text = match event {
+                Caption::Playing { text, kind: NoticeKind::Message, .. } => text.to_owned(),
+                Caption::Finished { played: true } => "finished".to_owned(),
+                _ => panic!("unexpected playback event"),
+            };
+            caption.send(text).expect("caption");
+        }));
         rig.speech.on_played(Arc::new(move |line, _, _| completion.send(line.text).expect("completion")));
-        rig.speech.say_agent(line("one", 1.0), 0);
-        rig.speech.say_agent(line("[fail] two", 1.0), 0);
-        rig.speech.say_agent(line("three", 1.0), 0);
+        rig.speech.say_agent(line("one", 1.0), 0, NoticeKind::Message);
+        rig.speech.say_agent(line("[fail] two", 1.0), 0, NoticeKind::Message);
+        rig.speech.say_agent(line("three", 1.0), 0, NoticeKind::Message);
         assert_eq!(rig.sink.wait_for(2), [(300, 24_000, 1.0), (500, 24_000, 1.0)]);
         assert_eq!(played.recv_timeout(Duration::from_secs(5)).expect("first line"), "one");
         assert_eq!(played.recv_timeout(Duration::from_secs(5)).expect("next line"), "three");
+        assert_eq!(captions.try_iter().collect::<Vec<_>>(), ["one", "finished", "three", "finished"]);
         assert_eq!(rig.sink.played().len(), 2);
         assert_eq!(rig.requests().len(), 3);
     }

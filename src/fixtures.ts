@@ -2,6 +2,7 @@
 // One state per approved comp board, for the dev preview (`?board=Main`) and
 // the tests. Values are the comp's; sizes are the model catalog's.
 
+import { DEFAULT_SETTINGS_VERSION, isSettingsVersion, type SettingsVersion } from './contracts/ipc';
 import type { AgentLine, ChatSearchHit, ChatSessionDetail, ChatsSummary, MiniState, MiniUsage, ModelFileState, Settings, Take, UsageProviderId, UsageReading } from './contracts/ipc';
 import type { Tab } from './ui/app';
 import type { ChatsViewState } from './ui/chats';
@@ -44,7 +45,7 @@ const MINUTES = [12, 34, 60, 120, 180];
 const TAKES = TEXTS.map((text, index) => take(`take-${index + 1}`, text, MINUTES[index]));
 
 const SETTINGS: Settings = {
-  settingsVersion: 'v2',
+  settingsVersion: DEFAULT_SETTINGS_VERSION,
   navigationStyle: 'labels',
   hotkey: 'Ctrl+Alt+Shift+Space',
   hotkeyMode: 'toggle',
@@ -57,6 +58,7 @@ const SETTINGS: Settings = {
   note: '',
   correctionLearning: true,
   followCoreLook: false,
+  accent: 'mint',
   talkBackEnabled: false,
   talkBackVoice: 'af_heart',
   talkBackProjects: [],
@@ -262,7 +264,37 @@ const RESULT = take('take-new', 'open the settings file and change the default m
 /** A fresh settings file: Hold, the pill off (so the bar shows hotkey takes). */
 const FRESH: Settings = { ...SETTINGS, hotkeyMode: 'hold', hudEnabled: false };
 
+function settingsBoard(settingsVersion: SettingsVersion): Board {
+  return {
+    state: state({
+      mics: [{ id: 'headset', label: 'Headset microphone' }],
+      settings: { ...SETTINGS, settingsVersion },
+    }),
+    history: [],
+    tab: 'settings',
+  };
+}
+
 export const BOARDS = {
+  StripHome: {
+    state: state({ settings: FRESH, bar: { content: 'home', stage: 'press', countdown: null, fading: false } }),
+    history: [], tab: 'voice',
+  },
+  StripUsage: {
+    state: state({ settings: { ...FRESH, usageProviders: ['claude', 'codex'] }, usage: USAGE_TWO,
+      bar: { content: 'home', stage: 'press', countdown: null, fading: false } }),
+    history: [], tab: 'voice',
+  },
+  StripAgent: {
+    state: state({ bar: { content: 'agent', stage: 'press', countdown: null, fading: false,
+      agent: { text: 'The payment tests passed.', durationMs: 2100, kind: 'agent' } } }),
+    history: [], tab: 'voice',
+  },
+  StripNeedsYou: {
+    state: state({ bar: { content: 'agent', stage: 'press', countdown: null, fading: false,
+      agent: { text: 'Allow the requested operation?', durationMs: 2100, kind: 'needs-you' } } }),
+    history: [], tab: 'voice',
+  },
   Main: { state: state(), history: TAKES.slice(0, 3), tab: 'voice' },
   VoiceListening: {
     state: state({
@@ -332,19 +364,10 @@ export const BOARDS = {
     history: [],
     tab: 'agents',
   },
-  Settings: {
-    state: state({ mics: [{ id: 'headset', label: 'Headset microphone' }] }),
-    history: [],
-    tab: 'settings',
-  },
-  SettingsV1: {
-    state: state({
-      mics: [{ id: 'headset', label: 'Headset microphone' }],
-      settings: { ...SETTINGS, settingsVersion: 'v1' },
-    }),
-    history: [],
-    tab: 'settings',
-  },
+  Settings: settingsBoard(DEFAULT_SETTINGS_VERSION),
+  SettingsV1: settingsBoard('v1'),
+  SettingsV2: settingsBoard('v2'),
+  SettingsV3: settingsBoard('v3'),
   UsageRings: {
     state: state({ settings: { ...SETTINGS, usageProviders: ['claude', 'codex'] }, usage: USAGE_TWO }),
     history: TAKES.slice(0, 3),
@@ -438,6 +461,13 @@ export const BOARDS = {
     },
   },
 } satisfies Record<string, Board>;
+
+/** A browser layout choice applies to the current sample, including after a reload. */
+export function previewSettingsLayout(state: MiniState, params: URLSearchParams): MiniState {
+  const version = params.get('layout');
+  if (!isSettingsVersion(version) || version === state.settings.settingsVersion) return state;
+  return { ...state, settings: { ...state.settings, settingsVersion: version } };
+}
 
 export type BoardName = keyof typeof BOARDS;
 

@@ -8,10 +8,15 @@ export type DictationPhase = 'idle' | 'listening' | 'transcribing' | 'result' | 
 export type HotkeyMode = 'toggle' | 'hold';
 export type EngineProvider = 'auto' | 'cpu' | 'directml' | 'cuda';
 export type UpdateChannel = 'stable' | 'beta';
-/** The layout the settings window shows. `v1` is the list of rows Mini has
- * always shipped; `v2` is the Overview that opens first. A file without the
- * key, or with one Mini does not know, reads as `v2`. */
-export type SettingsVersion = 'v1' | 'v2';
+/** The classic list, the overview, and the compact four-row menu. */
+export const SETTINGS_VERSIONS = ['v1', 'v2', 'v3'] as const;
+export type SettingsVersion = typeof SETTINGS_VERSIONS[number];
+export const DEFAULT_SETTINGS_VERSION: SettingsVersion = 'v3';
+
+export function isSettingsVersion(value: unknown): value is SettingsVersion {
+  return SETTINGS_VERSIONS.some(version => version === value);
+}
+
 export type NavigationStyle = 'labels' | 'icons';
 export type Platform = 'windows' | 'macos' | 'linux';
 /** `armed`: Mini hears the hotkey. `shared`: it does, and another app has
@@ -78,6 +83,9 @@ export interface DictionaryEntry {
 
 export type Destination = 'desktop' | 'lite' | 'mobile' | 'account' | 'website' | 'downloads';
 
+/** Mini's own accent colour; Mint is the default. */
+export type MiniAccent = 'mint' | 'blue' | 'purple' | 'orange' | 'pink' | 'steel';
+
 export interface Settings {
   /** Which layout the settings window shows; saved by the host. */
   settingsVersion: SettingsVersion;
@@ -96,6 +104,8 @@ export interface Settings {
    * overrides what Mini displays, never what it saved. The host saves this,
    * so it survives a restart and a layout switch. */
   followCoreLook: boolean;
+  /** Stamped on <html> as `data-mini-accent`; following the computer's look overrides it. */
+  accent: MiniAccent;
   /** Changed by `mini_talkback_set_enabled` only. */
   talkBackEnabled: boolean;
   /** One of `talkBack.voices`; changed by `mini_talkback_set_voice` only. */
@@ -119,13 +129,10 @@ export interface TalkBackState {
   voiceModel: { state: ModelFileState['state']; totalBytes: number; doneBytes: number };
 }
 
-/** The bar: Mini's window shown compact at the top centre for a hotkey take
- * the pill does not show. `press`: the head row and the Dictation card, from
- * the press; `done`: also the newest take, once the take ends. */
+/** One native window. Home, the current take and local speech share its strip. */
 export interface BarState {
-  /** A hotkey take or a completed agent line. */
-  content: 'take' | 'agent';
-  agent?: Pick<AgentLine, 'text' | 'durationMs'>;
+  content: 'home' | 'take' | 'agent';
+  agent?: Pick<AgentLine, 'text' | 'durationMs'> & { kind?: 'agent' | 'message' | 'needs-you' | 'status' | 'news' };
   stage: 'press' | 'done';
   /** The countdown before it fades, while it runs; null once the pointer stopped it. */
   countdown: { leftMs: number; totalMs: number } | null;
@@ -133,10 +140,9 @@ export interface BarState {
   fading: boolean;
 }
 
-/** `hover`: the pointer appears over the bar. `pointer`: a click, wheel or touch.
- * Both can stop the countdown. `open`: a click on a tab or All history, or a key press (the normal
- * window). */
-export type BarActivity = 'hover' | 'pointer' | 'open';
+/** Hover and pointer activity can hold a temporary result. Leave folds a visible
+ * drawer without activating the window. Compact is an explicit request. */
+export type BarActivity = 'hover' | 'pointer' | 'open' | 'compact' | 'menu' | 'leave';
 
 export interface MiniState {
   version: string;
@@ -322,8 +328,8 @@ export interface Commands {
   mini_models_dir_pick: [undefined, MiniState];
   /** Pointer and key activity while the window is the bar. */
   mini_bar_activity: [{ kind: BarActivity }, void];
-  /** The compact content's height in CSS px, measured after each render as the bar. */
-  mini_bar_size: [{ height: number }, void];
+  /** Measured CSS height. The mode prevents a late resize from changing the other surface. */
+  mini_bar_size: [{ height: number; drawer?: boolean }, void];
   /** Re-read Lite's snapshot or check the picked providers. */
   mini_usage_refresh: [undefined, MiniState];
   /** Query or list local Core-5 chat sessions from the shared SQLite FTS5 index. */

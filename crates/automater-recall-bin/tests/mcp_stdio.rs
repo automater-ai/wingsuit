@@ -19,6 +19,18 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn recall_command(bin: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = Command::new(bin);
+    // CREATE_NO_WINDOW: a test run never flashes a console (repo spawn guard).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent");
@@ -172,7 +184,7 @@ fn mcp_stdio_roundtrip_all_five_providers_and_full_get() {
     let secret = seed_all_five_providers(&home);
 
     let bin = env!("CARGO_BIN_EXE_automater-recall");
-    let mut child = Command::new(bin)
+    let mut child = recall_command(bin)
         .env("AUTOMATER_RECALL_HOME", &home)
         .env("AUTOMATER_RECALL_DIR", &data)
         .stdin(Stdio::piped())
@@ -377,7 +389,7 @@ fn cli_subcommands_index_status_search_get() {
 
     let bin = env!("CARGO_BIN_EXE_automater-recall");
 
-    let out_idx = Command::new(bin)
+    let out_idx = recall_command(bin)
         .args(["index", "--json"])
         .env("AUTOMATER_RECALL_HOME", &home)
         .env("AUTOMATER_RECALL_DIR", &data)
@@ -387,7 +399,7 @@ fn cli_subcommands_index_status_search_get() {
     let idx_json: Value = serde_json::from_slice(&out_idx.stdout).unwrap();
     assert_eq!(idx_json["indexed"], 5);
 
-    let out_search = Command::new(bin)
+    let out_search = recall_command(bin)
         .args(["search", "grokbot-sentinel", "--provider", "grok-bot", "--json"])
         .env("AUTOMATER_RECALL_HOME", &home)
         .env("AUTOMATER_RECALL_DIR", &data)
@@ -398,7 +410,7 @@ fn cli_subcommands_index_status_search_get() {
     assert_eq!(search_json["returnedHits"], 1);
     let sid = search_json["hits"][0]["sessionId"].as_str().unwrap().to_string();
 
-    let out_get = Command::new(bin)
+    let out_get = recall_command(bin)
         .args(["get", &sid, "--full", "--json"])
         .env("AUTOMATER_RECALL_HOME", &home)
         .env("AUTOMATER_RECALL_DIR", &data)

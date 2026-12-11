@@ -47,19 +47,19 @@ export function renderHistory(view: View, presentation: 'tab' | 'settings' = 'ta
   ];
   entries.sort((a, b) => b.at - a.at);
   const rows = entries.length ? entries.map((entry) => entry.html).join('') : '<span class="hint">No voice activity yet.</span>';
-  if (presentation === 'settings') {
-    const clear = view.confirmSettingsAction === 'clear-activity'
+  const clear = view.confirmSettingsAction === 'clear-activity'
       ? `<div class="mini-clear-confirm"><p>Remove saved dictations and spoken replies from this computer?</p><div class="button-row">
         <button type="button" id="mini-clear-cancel" class="chip-button" data-action="settings-keep-activity">Keep activity</button>
         <button type="button" class="chip-button danger" data-action="activity-clear">Clear activity</button></div></div>`
-      : '<button id="mini-clear-activity" type="button" class="chip-button" data-action="settings-ask-clear">Clear activity…</button>';
+      : `<button id="mini-clear-activity" type="button" class="${presentation === 'settings' ? 'chip-button' : 'secondary-button activity-clear'}" data-action="settings-ask-clear">Clear activity…</button>`;
+  if (presentation === 'settings') {
     return settingsGroup('Recent activity', `<div class="history-list">${rows}</div>`)
       + (entries.length ? settingsGroup('Stored on this computer', clear) : '');
   }
   return `<div class="card list fill">
     <div class="history-head">
       <b class="card-title">Voice activity</b>
-      <button type="button" class="secondary-button activity-clear" data-action="activity-clear">Clear activity</button>
+      ${entries.length ? clear : ''}
     </div>
     <div class="history-list">${rows}</div>
   </div>`;

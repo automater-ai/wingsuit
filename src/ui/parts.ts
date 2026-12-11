@@ -17,6 +17,15 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
 }
 
+/** Shown only when a section is taller than the active monitor's work area. */
+export function pageControls(regionId: string): string {
+  return `<nav class="drawer-pages" aria-label="Page navigation">
+    <button type="button" data-action="page-previous" aria-controls="${regionId}">Previous</button>
+    <span class="page-count" role="status"></span>
+    <button type="button" data-action="page-next" aria-controls="${regionId}">Next</button>
+  </nav>`;
+}
+
 /** What the window says for each error code the host answers. */
 const ERROR_COPY: Record<string, string> = {
   not_implemented: 'Not available in this build yet.',
@@ -131,6 +140,8 @@ const svg = (size: number, body: string, attrs = 'stroke="currentColor" stroke-w
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" ${attrs} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
 const MIC = '<rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"></path>';
+/** Icons drawn in the accent colour (`.accent-stroke` in styles.css). */
+const ACCENT_STROKE = 'class="accent-stroke" stroke="currentColor" stroke-width="2"';
 
 export const icons = {
   micTab: svg(16, '<rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"></path>'),
@@ -143,15 +154,15 @@ export const icons = {
   close: svg(16, '<path d="M6 6l12 12M18 6 6 18"></path>'),
   /** The single chevron of the compact Back control. */
   chevronLeft: svg(13, '<path d="M14.5 5.5 8 12l6.5 6.5"></path>', 'stroke="currentColor" stroke-width="2.2"'),
-  mic: svg(17, MIC, 'stroke="#8fc6ff" stroke-width="2"'),
+  mic: svg(17, MIC, ACCENT_STROKE),
   /** The mic as the control that starts a take. */
-  micButton: `<button type="button" class="mic-button" aria-label="Start dictation" data-action="dictation-start">${svg(17, MIC, 'stroke="#8fc6ff" stroke-width="2"')}</button>`,
+  micButton: `<button type="button" class="mic-button" aria-label="Start dictation" data-action="dictation-start">${svg(17, MIC, ACCENT_STROKE)}</button>`,
   micSmall: svg(14, MIC),
   check: svg(14, '<path d="m5 12 5 5L20 7"></path>', 'stroke="currentColor" stroke-width="2.4"'),
   done: svg(14, '<path d="M5 12.5l4.5 4.5L19 7.5"></path>', 'stroke="currentColor" stroke-width="2.4"'),
   lock: svg(20, '<rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path>'),
   folder: (size: number) =>
-    svg(size, '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"></path>', 'stroke="#8fc6ff" stroke-width="2"'),
+    svg(size, '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"></path>', ACCENT_STROKE),
   pause: svg(13, '<path d="M9 6v12M15 6v12"></path>', 'stroke="currentColor" stroke-width="2.4"'),
 };
 
