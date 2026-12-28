@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Render loop: raster the scene and ULW-commit it, ticking only while
 //! visible; parks when hidden. All window/GDI calls happen on this thread
 //! (the pump thread only runs the message loop).
@@ -51,7 +52,7 @@ fn clamp_to_work_area(
 pub(super) fn run(host: Arc<dyn HudHost>, shared: Arc<HudShared>, window: HudWindow) {
     let mut presenter = UlwPresenter::new(window);
     let mut text = TextRenderer::new();
-    let mut pixmap: Option<tiny_skia::Pixmap> = None;
+    let mut pixmap: Option<automater_image::canvas::Pixmap> = None;
     let mut bgra: Vec<u8> = Vec::new();
     let mut shown = false;
     let started = Instant::now();
@@ -129,7 +130,7 @@ pub(super) fn run(host: Arc<dyn HudHost>, shared: Arc<HudShared>, window: HudWin
         };
 
         if pixmap.as_ref().map(|p| (p.width(), p.height())) != Some((w_px, h_px)) {
-            pixmap = tiny_skia::Pixmap::new(w_px, h_px);
+            pixmap = automater_image::canvas::Pixmap::new(w_px, h_px);
         }
         let Some(pm) = pixmap.as_mut() else {
             eprintln!("[companion] native-hud: pixmap alloc failed ({w_px}x{h_px})");

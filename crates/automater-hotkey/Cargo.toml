@@ -1,0 +1,10 @@
+[package]
+name = "automater-hotkey"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cross-platform hotkey chord validator, 1x Esc ink-clear and 2x Esc universal panic kill-switch state machine, and native hook trait shared by Automater Mini and Automater Lite."
+publish = false
+
+[dependencies]
+automater-json = { workspace = true }

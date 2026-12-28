@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use serde_json::{json, Value};
+use automater_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -206,7 +206,7 @@ fn mcp_stdio_roundtrip_all_five_providers_and_full_get() {
         stdin.flush().unwrap();
         let mut resp = String::new();
         reader.read_line(&mut resp).unwrap();
-        serde_json::from_str(&resp).expect("valid JSON-RPC response")
+        automater_json::from_str(&resp).expect("valid JSON-RPC response")
     }
 
     // 1. initialize
@@ -252,6 +252,14 @@ fn mcp_stdio_roundtrip_all_five_providers_and_full_get() {
     let list_str = list.to_string();
     assert!(!list_str.contains("Automater Lite"));
     assert!(!list_str.contains("requires_core"));
+    let host_only = send(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": {"name":"automater_usage", "arguments":{}}}).to_string(),
+    );
+    assert_eq!(host_only["result"]["isError"], true);
+    assert!(host_only["result"]["content"][0]["text"].as_str().unwrap().contains("unknown_tool"));
 
     // 3. search across all 5 providers (empty query lists recent)
     let search_all = send(
@@ -396,7 +404,7 @@ fn cli_subcommands_index_status_search_get() {
         .output()
         .unwrap();
     assert!(out_idx.status.success(), "stderr: {}", String::from_utf8_lossy(&out_idx.stderr));
-    let idx_json: Value = serde_json::from_slice(&out_idx.stdout).unwrap();
+    let idx_json: Value = automater_json::from_slice(&out_idx.stdout).unwrap();
     assert_eq!(idx_json["indexed"], 5);
 
     let out_search = recall_command(bin)
@@ -406,7 +414,7 @@ fn cli_subcommands_index_status_search_get() {
         .output()
         .unwrap();
     assert!(out_search.status.success());
-    let search_json: Value = serde_json::from_slice(&out_search.stdout).unwrap();
+    let search_json: Value = automater_json::from_slice(&out_search.stdout).unwrap();
     assert_eq!(search_json["returnedHits"], 1);
     let sid = search_json["hits"][0]["sessionId"].as_str().unwrap().to_string();
 
@@ -417,7 +425,7 @@ fn cli_subcommands_index_status_search_get() {
         .output()
         .unwrap();
     assert!(out_get.status.success());
-    let get_json: Value = serde_json::from_slice(&out_get.stdout).unwrap();
+    let get_json: Value = automater_json::from_slice(&out_get.stdout).unwrap();
     assert_eq!(get_json["provider"], "grok-bot");
     assert_eq!(get_json["level"], "full");
     assert_eq!(get_json["messages"].as_array().unwrap().len(), 2);

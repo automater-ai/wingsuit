@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Plan-usage readings for the two providers the user picks.
+//! Plan-usage readings for the providers the user picks, up to `MAX_USAGE_PROVIDERS`.
 //!
 //! Lite's redacted snapshot in the shared state dir wins while it is at most
 //! 15 minutes old. Otherwise Mini makes one honestly identified GET per pick
@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use automater_std::time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -30,6 +30,19 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const KIMI_SESSION_WINDOW_MINUTES: f64 = 300.0;
 const FUTURE_SLACK: Duration = Duration::from_secs(60);
 
+pub const MAX_USAGE_PROVIDERS: usize = 6;
+const MAX_METADATA_CHARS: usize = 64;
+
+const CANONICAL_USAGE_ORDER: [UsageProviderId; 7] = [
+    UsageProviderId::Claude,
+    UsageProviderId::Codex,
+    UsageProviderId::Kimi,
+    UsageProviderId::Grok,
+    UsageProviderId::GrokBot,
+    UsageProviderId::Antigravity,
+    UsageProviderId::Zai,
+];
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsageProviderId {
@@ -37,6 +50,11 @@ pub enum UsageProviderId {
     Codex,
     Kimi,
     Zai,
+    Grok,
+    #[serde(rename = "grok-bot")]
+    GrokBot,
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 impl UsageProviderId {
@@ -46,18 +64,37 @@ impl UsageProviderId {
             Self::Codex => "Codex",
             Self::Kimi => "Kimi",
             Self::Zai => "Z.ai",
+            Self::Grok => "Grok",
+            Self::GrokBot => "Grok Bot",
+            Self::Antigravity => "AGY",
         }
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
+        match value.trim().to_ascii_lowercase().as_str() {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "kimi" => Some(Self::Kimi),
             "zai" => Some(Self::Zai),
+            "grok" => Some(Self::Grok),
+            "grok-bot" | "grok_bot" => Some(Self::GrokBot),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             _ => None,
         }
     }
+
+    fn is_lite_only(self) -> bool {
+        matches!(self, Self::Zai | Self::Grok | Self::GrokBot | Self::Antigravity)
+    }
+}
+
+fn sanitize_metadata(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_METADATA_CHARS).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +134,10 @@ pub struct UsageReading {
     pub state: UsageState,
     pub windows: Vec<UsageWindow>,
     pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_masked: Option<String>,
     /// The provider asked Mini to wait (Retry-After): no request to it before
     /// this. Host-side only; the page never sees it.
     #[serde(skip)]
@@ -120,14 +161,99 @@ pub struct MiniUsage {
     pub lite_running: bool,
 }
 
-/// Keep at most two unique picks, in the order given.
+const RING_CACHE: &str = "usage-rings.json";
+
+/// Only typed plan data crosses the process boundary. In particular, never
+/// forward arbitrary account labels or the list of detected sign-ins.
+fn public_ring(reading: &UsageReading) -> UsageReading {
+    let timestamp = |raw: &str| OffsetDateTime::parse(raw, &Rfc3339).ok()?.format(&Rfc3339).ok();
+    let windows = ["five_hour", "weekly"].into_iter().filter_map(|id| {
+        let w = reading.windows.iter().find(|w| w.id == id)?;
+        Some(UsageWindow {
+            id: id.into(),
+            label: if id == "weekly" { "Weekly" } else { "5-hour" }.into(),
+            used_percent: clamp_percent(w.used_percent),
+            resets_at: w.resets_at.as_deref().and_then(timestamp),
+        })
+    }).collect();
+    UsageReading {
+        provider: reading.provider,
+        label: reading.provider.label().into(),
+        source: reading.source,
+        state: reading.state,
+        windows,
+        checked_at: reading.checked_at.as_deref().and_then(timestamp),
+        plan: None,
+        email_masked: None,
+        retry_until: None,
+    }
+}
+
+/// Written only by the Mini app, under the poller lock. A cache failure must
+/// never interrupt a ring refresh or a settings change.
+pub fn cache_rings(dir: &Path, readings: &[UsageReading]) {
+    let path = dir.join(RING_CACHE);
+    if readings.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let rings: Vec<_> = readings.iter().take(MAX_USAGE_PROVIDERS).map(public_ring).collect();
+    if crate::settings::write_json(&path, &rings).is_err() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn mcp_snapshot() -> Value {
+    let Some(dir) = crate::paths::mini_data_dir(Os::current(), crate::paths::process_env) else {
+        return serde_json::json!({"readings": [], "hint": "Mini's settings directory is unavailable."});
+    };
+    ring_snapshot(&dir, SystemTime::now())
+}
+
+/// Recheck settings on every call, including when a long-running client has
+/// stayed connected across a provider change. Never initiate a usage probe.
+fn ring_snapshot(dir: &Path, now: SystemTime) -> Value {
+    let picks = crate::settings::load(&crate::settings::settings_path(dir)).usage_providers;
+    if picks.is_empty() {
+        return serde_json::json!({
+            "readings": [],
+            "hint": "Select up to six providers in Mini Settings under Appearance → Usage on the strip."
+        });
+    }
+    let cached: Vec<UsageReading> = fs::read(dir.join(RING_CACHE)).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let readings: Vec<Value> = picks.into_iter().map(|provider| {
+        let Some(row) = cached.iter().find(|r| r.provider == provider) else {
+            return serde_json::json!({"provider": provider, "state": "pending", "windows": []});
+        };
+        let mut ring = public_ring(row);
+        let current = ring.checked_at.as_deref()
+            .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+            .is_some_and(|checked| fresh(checked.into(), now, SNAPSHOT_MAX_AGE));
+        if !current || ring.state != UsageState::Ok {
+            ring.windows.clear();
+        }
+        let mut result = serde_json::json!(ring);
+        if !current {
+            result["state"] = Value::from("stale");
+        }
+        result
+    }).collect();
+    let mut result = serde_json::json!({"readings": readings});
+    if readings.iter().any(|r| r["state"] == "pending" || r["state"] == "stale") {
+        result["hint"] = Value::from("Open Mini to refresh the selected usage rings.");
+    }
+    result
+}
+
+/// Keep at most six unique picks, in the order given.
 pub fn sanitize_usage_providers(ids: impl IntoIterator<Item = UsageProviderId>) -> Vec<UsageProviderId> {
     let mut out = Vec::new();
     for id in ids {
         if !out.contains(&id) {
             out.push(id);
         }
-        if out.len() == 2 {
+        if out.len() == MAX_USAGE_PROVIDERS {
             break;
         }
     }
@@ -166,15 +292,15 @@ impl UsageHttp for NoHttp {
 }
 
 pub struct ReqwestHttp {
-    client: reqwest::blocking::Client,
+    client: automater_std::http::blocking::Client,
 }
 
 impl ReqwestHttp {
     pub fn new() -> Self {
-        let client = reqwest::blocking::Client::builder()
+        let client = automater_std::http::blocking::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| automater_std::http::blocking::Client::new());
         Self { client }
     }
 }
@@ -189,7 +315,7 @@ impl UsageHttp for ReqwestHttp {
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
-            .get(reqwest::header::RETRY_AFTER)
+            .get(automater_std::http::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_retry_after);
         let body = response.text().map_err(|_| "usage_request_failed".to_string())?;
@@ -242,6 +368,10 @@ pub(crate) struct SnapshotProvider {
     windows: Vec<UsageWindow>,
     #[serde(default)]
     captured_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "email_masked")]
+    pub email_masked: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -379,7 +509,10 @@ fn probe(
         UsageProviderId::Claude => probe_claude(&creds.token, http, &ua),
         UsageProviderId::Codex => probe_codex(&creds.token, creds.account_id.as_deref(), http, &ua),
         UsageProviderId::Kimi => probe_kimi(&creds.token, http, &ua),
-        UsageProviderId::Zai => ProbeOutcome::state(UsageState::NeedsLite),
+        UsageProviderId::Zai
+        | UsageProviderId::Grok
+        | UsageProviderId::GrokBot
+        | UsageProviderId::Antigravity => ProbeOutcome::state(UsageState::NeedsLite),
     };
     reading_from_outcome(provider, UsageSource::Mini, outcome, last_windows, now)
 }
@@ -664,6 +797,8 @@ fn reading_from_outcome(
         state: outcome.state,
         windows,
         checked_at: Some(now_rfc3339(SystemTime::now())),
+        plan: None,
+        email_masked: None,
         retry_until: outcome.retry_after.map(|wait| now + wait),
     }
 }
@@ -697,6 +832,8 @@ fn static_reading(provider: UsageProviderId, source: UsageSource, state: UsageSt
         state,
         windows: Vec::new(),
         checked_at: Some(now_rfc3339(now)),
+        plan: None,
+        email_masked: None,
         retry_until: None,
     }
 }
@@ -716,7 +853,7 @@ fn mini_reading(
             Some(creds) => probe(id, creds, http, version, last_windows, now),
             None => static_reading(id, UsageSource::Mini, UsageState::Signin, now),
         },
-        None if id == UsageProviderId::Zai => static_reading(id, UsageSource::Mini, UsageState::NeedsLite, now),
+        None if id.is_lite_only() => static_reading(id, UsageSource::Mini, UsageState::NeedsLite, now),
         None if os == Os::MacOs && id == UsageProviderId::Claude => {
             static_reading(id, UsageSource::Mini, UsageState::Unavailable, now)
         }
@@ -770,22 +907,31 @@ fn available_list(
             }
         }
     }
-    if !available.iter().any(|row| row.provider == UsageProviderId::Zai) {
-        available.push(UsageAvailable {
-            provider: UsageProviderId::Zai,
-            label: UsageProviderId::Zai.label().to_string(),
-            signed_in: false,
-            needs_lite: !snapshot_has(UsageProviderId::Zai),
-        });
-    } else if let Some(row) = available.iter_mut().find(|row| row.provider == UsageProviderId::Zai) {
-        if !snapshot_has(UsageProviderId::Zai) {
-            row.needs_lite = true;
+    for lite_provider in [
+        UsageProviderId::Grok,
+        UsageProviderId::GrokBot,
+        UsageProviderId::Antigravity,
+        UsageProviderId::Zai,
+    ] {
+        if !available.iter().any(|row| row.provider == lite_provider) {
+            available.push(UsageAvailable {
+                provider: lite_provider,
+                label: lite_provider.label().to_string(),
+                signed_in: false,
+                needs_lite: !snapshot_has(lite_provider),
+            });
+        } else if let Some(row) = available.iter_mut().find(|row| row.provider == lite_provider) {
+            if !snapshot_has(lite_provider) {
+                row.needs_lite = true;
+            }
         }
     }
     available
 }
 
-/// One refresh: Lite's fresh row per pick, otherwise Mini's own probe. A pick always has a reading.
+/// One refresh: collects up to 6 fresh readings — user `picks` in order first,
+/// then any additional fresh providers from Lite's `snapshot` in canonical V13
+/// display order, plus any locally signed-in detected providers when `picks` is empty.
 pub fn refresh(
     home: &Path,
     os: Os,
@@ -800,10 +946,39 @@ pub fn refresh(
     let detected = detect(home, os);
     let snapshot = read_lite_snapshot(snapshot_path, now);
     let available = available_list(&detected, last, snapshot.as_ref(), now);
+
+    let mut targets = sanitize_usage_providers(picks.iter().copied());
+    if let Some(file) = snapshot.as_ref() {
+        for id in CANONICAL_USAGE_ORDER {
+            if targets.len() >= MAX_USAGE_PROVIDERS {
+                break;
+            }
+            if targets.contains(&id) {
+                continue;
+            }
+            let has_fresh = file
+                .providers
+                .iter()
+                .any(|row| UsageProviderId::parse(&row.provider) == Some(id) && snapshot_row_fresh(row, now));
+            if has_fresh {
+                targets.push(id);
+            }
+        }
+    }
     if picks.is_empty() {
+        for row in &detected {
+            if targets.len() >= MAX_USAGE_PROVIDERS {
+                break;
+            }
+            if row.signed_in && row.creds.is_some() && !targets.contains(&row.provider) {
+                targets.push(row.provider);
+            }
+        }
+    }
+    if targets.is_empty() {
         return MiniUsage { available, readings: Vec::new(), lite_running };
     }
-    let readings = picks
+    let readings = targets
         .iter()
         .map(|id| {
             if let Some(row) = snapshot.as_ref().and_then(|file| {
@@ -821,6 +996,8 @@ pub fn refresh(
                         .captured_at
                         .clone()
                         .or_else(|| Some(now_rfc3339(snapshot.as_ref().map(|file| file.written_at).unwrap_or(now)))),
+                    plan: sanitize_metadata(row.plan.as_deref()),
+                    email_masked: sanitize_metadata(row.email_masked.as_deref()),
                     retry_until: None,
                 };
             }
@@ -1158,14 +1335,109 @@ mod tests {
     }
 
     #[test]
-    fn empty_picks_make_zero_http_calls() {
+    fn empty_picks_without_snapshot_or_local_signin_make_zero_http_calls() {
         let scratch = Scratch::new("usage-empty");
-        claude_creds(&scratch.0);
         let http = FakeHttp::new(vec![(200, claude_body())]);
         let usage = refresh(&scratch.0, Os::Other, &scratch.0.join("missing.json"), &[], &http, "0.1.0", now(), &[], false);
         assert!(http.calls().is_empty());
         assert!(usage.readings.is_empty());
-        assert!(usage.available.iter().any(|row| row.provider == UsageProviderId::Claude && row.signed_in));
+    }
+
+    #[test]
+    fn empty_picks_collect_local_signins_and_fresh_snapshot_up_to_six_in_canonical_order() {
+        let scratch = Scratch::new("usage-auto-six");
+        claude_creds(&scratch.0);
+        let http = FakeHttp::new(vec![(200, claude_body())]);
+        // Local sign-in with empty picks and no snapshot probes the signed-in local provider.
+        let local_only = refresh(&scratch.0, Os::Other, &scratch.0.join("missing.json"), &[], &http, "0.1.0", now(), &[], false);
+        assert_eq!(http.calls().len(), 1);
+        assert_eq!(local_only.readings.len(), 1);
+        assert_eq!(local_only.readings[0].provider, UsageProviderId::Claude);
+        assert!(local_only.available.iter().any(|row| row.provider == UsageProviderId::Claude && row.signed_in));
+
+        // Fresh Lite snapshot with 7 providers collects up to 6 in canonical V13 display order
+        // (user picks first, then claude, codex, kimi, grok, grok-bot, antigravity, zai),
+        // sanitizing plan/emailMasked and excluding them from public_ring.
+        let snapshot = scratch.0.join("shared").join(paths::USAGE_SNAPSHOT_FILE);
+        let written = now();
+        let make_row = |id: &str, pct: f64, plan: &str, email: &str| {
+            serde_json::json!({
+                "provider": id,
+                "label": "",
+                "isCliLogin": true,
+                "capturedAt": rfc(written),
+                "plan": plan,
+                "emailMasked": email,
+                "windows": [{ "id": "five_hour", "label": "5-hour", "usedPercent": pct, "resetsAt": null }]
+            })
+        };
+        write_snapshot(
+            &snapshot,
+            written,
+            "lite",
+            vec![
+                make_row("zai", 10.0, "Z.ai Pro", "z***@example.com"),
+                make_row("agy", 20.0, &format!("Pro {}", "x".repeat(80)), "a***@example.com\n\t\x1b"),
+                make_row("grok_bot", 30.0, "Bot", "b***@example.com"),
+                make_row("grok", 40.0, "SuperGrok", "g***@example.com"),
+                make_row("kimi", 50.0, "Kimi", "k***@example.com"),
+                make_row("codex", 60.0, "Plus", "c***@example.com"),
+                make_row("claude", 70.0, "Max 5x\r\n", "cl***@example.com"),
+            ],
+        );
+        let quiet_http = FakeHttp::new(vec![]);
+        let filled = refresh(
+            &scratch.0,
+            Os::Other,
+            &snapshot,
+            &[UsageProviderId::Zai],
+            &quiet_http,
+            "0.1.0",
+            written + Duration::from_secs(30),
+            &[],
+            true,
+        );
+        assert!(quiet_http.calls().is_empty());
+        assert_eq!(
+            filled.readings.iter().map(|r| r.provider).collect::<Vec<_>>(),
+            vec![
+                UsageProviderId::Zai,
+                UsageProviderId::Claude,
+                UsageProviderId::Codex,
+                UsageProviderId::Kimi,
+                UsageProviderId::Grok,
+                UsageProviderId::GrokBot,
+            ]
+        );
+        assert_eq!(filled.readings[1].plan.as_deref(), Some("Max 5x"));
+        assert_eq!(filled.readings[1].email_masked.as_deref(), Some("cl***@example.com"));
+        // public_ring NEVER exposes plan or email_masked.
+        let redacted = public_ring(&filled.readings[1]);
+        assert_eq!(redacted.plan, None);
+        assert_eq!(redacted.email_masked, None);
+        let redacted_json = serde_json::to_value(&redacted).expect("json");
+        assert!(redacted_json.get("plan").is_none());
+        assert!(redacted_json.get("emailMasked").is_none());
+
+        // Check Antigravity alias parsing, label, truncation to 64 chars, and control char stripping.
+        let agy_only = refresh(
+            &scratch.0,
+            Os::Other,
+            &snapshot,
+            &[UsageProviderId::Antigravity],
+            &quiet_http,
+            "0.1.0",
+            written + Duration::from_secs(30),
+            &[],
+            true,
+        );
+        assert_eq!(agy_only.readings[0].provider, UsageProviderId::Antigravity);
+        assert_eq!(agy_only.readings[0].label, "AGY");
+        assert_eq!(agy_only.readings[0].plan.as_deref().unwrap().chars().count(), MAX_METADATA_CHARS);
+        assert_eq!(agy_only.readings[0].email_masked.as_deref(), Some("a***@example.com"));
+        assert_eq!(UsageProviderId::Grok.label(), "Grok");
+        assert_eq!(UsageProviderId::GrokBot.label(), "Grok Bot");
+        assert_eq!(UsageProviderId::Antigravity.label(), "AGY");
     }
 
     #[test]
@@ -1217,15 +1489,26 @@ mod tests {
     }
 
     #[test]
-    fn usage_providers_of_three_are_cut_to_two() {
+    fn usage_providers_over_six_are_cut_to_six() {
         assert_eq!(
             sanitize_usage_providers([
                 UsageProviderId::Claude,
                 UsageProviderId::Codex,
                 UsageProviderId::Kimi,
                 UsageProviderId::Claude,
+                UsageProviderId::Grok,
+                UsageProviderId::GrokBot,
+                UsageProviderId::Antigravity,
+                UsageProviderId::Zai,
             ]),
-            vec![UsageProviderId::Claude, UsageProviderId::Codex]
+            vec![
+                UsageProviderId::Claude,
+                UsageProviderId::Codex,
+                UsageProviderId::Kimi,
+                UsageProviderId::Grok,
+                UsageProviderId::GrokBot,
+                UsageProviderId::Antigravity,
+            ]
         );
         assert!(sanitize_usage_providers(Vec::<UsageProviderId>::new()).is_empty());
     }

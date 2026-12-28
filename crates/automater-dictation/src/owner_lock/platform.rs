@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -10,8 +11,13 @@ use std::fs::File;
 
 static ATOMIC_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Durably replace a file without exposing a partial payload to readers.
-pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Stage and sync before taking the caller's publication guard. Returning
+/// `None` cancels the replacement and discards the staged file.
+pub(super) fn write_atomically<G>(
+    path: &Path,
+    bytes: &[u8],
+    begin_publish: impl FnOnce() -> Option<G>,
+) -> io::Result<bool> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -36,11 +42,16 @@ pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        let Some(guard) = begin_publish() else {
+            return Ok(false);
+        };
         replace_file_atomically(&temporary, path)?;
-        sync_parent_directory(parent)
+        drop(guard);
+        sync_parent_directory(parent)?;
+        Ok(true)
     })();
 
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&temporary);
     }
     result

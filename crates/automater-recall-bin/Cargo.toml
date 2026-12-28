@@ -20,6 +20,5 @@ name = "automater-recall"
 path = "src/main.rs"
 
 [dependencies]
+automater-json = { workspace = true }
 automater-local-index = { path = "../automater-local-index" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"

@@ -1,0 +1,12 @@
+[package]
+name = "automater-sqlite"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin, safe, synchronous SQLite wrapper directly over libsqlite3-sys with zero proc-macros and zero async overhead."
+publish = false
+
+[dependencies]
+# Exact workspace SQLite ABI pin (matches automater-local-index).
+# `bundled` compiles SQLite with FTS5, JSON1, and API armor enabled.
+libsqlite3-sys = { version = "=0.30.1", features = ["bundled"] }

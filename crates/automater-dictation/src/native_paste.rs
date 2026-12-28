@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! In-process Windows paste for the native dictation pipeline.
 //!
 //! Replaces the per-paste PowerShell spawn (~200-400ms felt lag) with direct

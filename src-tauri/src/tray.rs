@@ -4,26 +4,51 @@
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    AppHandle, Emitter,
 };
+#[cfg(feature = "official")]
+use tauri::Manager;
 
 pub const MAIN_WINDOW: &str = "main";
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(app, "show", "Show Mini", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "open-controls", "Settings…", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "open-wingsuit", "Wingsuit", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "open-pad", "Catch Pad", true, None::<&str>)?)?;
+    #[cfg(feature = "official")]
+    menu.append(&MenuItem::with_id(app, "open-lite", "Open Automater Lite", true, None::<&str>)?)?;
     #[cfg(all(windows, feature = "private-updater"))]
-    menu.insert(
-        &MenuItem::with_id(app, "private-update", "Check for updates...", true, None::<&str>)?,
-        1,
-    )?;
+    menu.append(&MenuItem::with_id(app, "private-update", "Check for updates...", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+
     let mut tray = TrayIconBuilder::with_id("mini")
         .tooltip(app.package_info().name.clone())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_window(app),
+            action @ ("open-controls" | "open-wingsuit" | "open-pad") => {
+                let h = app.clone();
+                let action = action.to_owned();
+                let _ = std::thread::Builder::new().name("mini-tray-action".into()).spawn(move || {
+                    crate::bar::summon_compact(&h, true);
+                    let _ = h.emit("mini://ui-action", action);
+                });
+            }
+            #[cfg(feature = "official")]
+            "open-lite" => {
+                let h = app.clone();
+                let _ = std::thread::Builder::new().name("mini-tray-lite".into()).spawn(move || {
+                    let presence = h.state::<crate::state::MiniHost>().snapshot().lite_presence;
+                    let launched = presence != crate::presence::LitePresence::Absent
+                        && crate::commands::open_lite_window(&h, Some("home"), None).is_ok();
+                    if !launched {
+                        let _ = crate::settings_window::open(&h, Some("lite"), false);
+                    }
+                });
+            }
             "quit" => app.exit(0),
             #[cfg(all(windows, feature = "private-updater"))]
             "private-update" => crate::private_update::check(app),
@@ -46,19 +71,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// The bar becomes the normal window where it is; otherwise the window
-/// comes back as it was. Off the calling thread, which may be the event
-/// loop's: a window query of the bar's waits for it.
+/// Summons Mini as its compact floating bar at the user's remembered desktop
+/// position. Off the calling thread, which may be the event loop's.
 pub fn show_window(app: &AppHandle) {
     let app = app.clone();
     let _ = std::thread::Builder::new().name("mini-show".into()).spawn(move || {
-        if crate::bar::open(&app) {
-            return;
-        }
-        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        crate::bar::summon_compact(&app, true);
     });
 }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import type { MiniState, MiniUsage, UsageReading } from './contracts/ipc';
+import type { MiniState, MiniUsage, UsageProviderId, UsageReading } from './contracts/ipc';
 import { BOARDS, FIXTURE_NOW } from './fixtures';
 import { renderApp, type View } from './ui/app';
-import { usageFooter, usageSettings, usageTone } from './ui/usage';
+import { MAX_USAGE_PICKS, toggleUsagePick, USAGE_PROVIDERS, usageFooter, usageSettings, usageTone } from './ui/usage';
 
 function viewOf(name: keyof typeof BOARDS, overrides: Partial<View> = {}): View {
   const board = BOARDS[name];
@@ -65,6 +66,53 @@ const TWO: MiniUsage = {
   ],
   liteRunning: false,
 };
+
+/** As many providers as a person can pick. */
+const FULL: UsageProviderId[] = USAGE_PROVIDERS.slice(0, MAX_USAGE_PICKS).map((row) => row.id);
+
+describe('picking usage providers', () => {
+  it('offers every provider Mini knows, under the same limit as the host', () => {
+    const host = readFileSync(new URL('../src-tauri/src/usage.rs', import.meta.url), 'utf8');
+    expect(host).toContain(`MAX_USAGE_PROVIDERS: usize = ${MAX_USAGE_PICKS};`);
+    expect(USAGE_PROVIDERS.map((row) => row.id)).toEqual([
+      'claude', 'codex', 'kimi', 'grok', 'grok-bot', 'antigravity', 'zai',
+    ]);
+  });
+
+  it('adds a third pick, takes one off again and ignores one too many', () => {
+    expect(toggleUsagePick(['claude', 'codex'], 'kimi')).toEqual(['claude', 'codex', 'kimi']);
+    expect(toggleUsagePick(FULL, 'codex')).toEqual(FULL.filter((id) => id !== 'codex'));
+    expect(toggleUsagePick(FULL, 'zai')).toEqual(FULL);
+  });
+
+  it('says the real limit and only locks the chips once it is reached', () => {
+    const chip = (html: string, id: UsageProviderId) =>
+      new RegExp(`<button[^>]*data-action="usage-toggle-chip" data-value="${id}"`, 'u').exec(html)?.[0] ?? '';
+    const surfaces: Partial<View>[] = [
+      { windowKind: 'settings', controlsTab: 'mini' },
+      { barMode: 'ticker', barPopover: 'usage' },
+    ];
+    for (const surface of surfaces) {
+      const withPicks = (usageProviders: UsageProviderId[]) => render('StripUsage', {
+        ...surface,
+        state: { ...BOARDS.StripUsage.state, settings: { ...BOARDS.StripUsage.state.settings, usageProviders } },
+      });
+      const two = withPicks(['claude', 'codex']);
+      expect(two).toContain('sage providers (up to 6)');
+      expect(two).not.toContain('2 max');
+      expect(chip(two, 'kimi')).not.toBe('');
+      expect(chip(two, 'kimi')).not.toContain('disabled');
+      expect(chip(withPicks(FULL), 'zai')).toContain('disabled');
+    }
+  });
+
+  it('keeps all seven chips inside the settings card', () => {
+    const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+    // Without a limit the control is as wide as all chips on one line and runs past the edge.
+    expect(css).toMatch(/\.sp-row\.is-wrap > \.sp-row-ctrl \{\s*max-width: 100%;\s*\}/u);
+    expect(css).toMatch(/\.sp-chip-row \{[^}]*flex-wrap: wrap;/u);
+  });
+});
 
 describe('usageFooter', () => {
   it('shows Show usage and no ring when nothing is picked', () => {
@@ -167,18 +215,18 @@ describe('usageFooter', () => {
 });
 
 describe('usageSettings', () => {
-  it('disables unticked rows once two are picked and says Lite shows them all', () => {
-    const state: MiniState = {
+  it('disables unticked rows only once six are picked and says Lite shows them all', () => {
+    const withPicks = (usageProviders: UsageProviderId[]): MiniState => ({
       ...BOARDS.SettingsUsage.state,
-      settings: { ...BOARDS.SettingsUsage.state.settings, usageProviders: ['claude', 'codex'] },
+      settings: { ...BOARDS.SettingsUsage.state.settings, usageProviders },
       usage: TWO,
-    };
-    const html = usageSettings(state);
-    expect(html).toContain('data-value="claude" checked');
-    expect(html).toContain('data-value="codex" checked');
-    expect(html).toMatch(/data-value="kimi"(?! checked) disabled/);
-    expect(html).toMatch(/data-value="zai"(?! checked) disabled/);
-    expect(html).toContain('Lite shows them all');
+    });
+    const two = usageSettings(withPicks(['claude', 'codex']));
+    expect(two).toContain('data-value="claude" checked');
+    expect(two).toContain('data-value="codex" checked');
+    expect(two).toMatch(/data-value="kimi">/);
+    expect(two).toContain('Signed in · pick up to 6. Lite shows them all.');
+    expect(usageSettings(withPicks(FULL))).toMatch(/data-value="zai"(?! checked) disabled/);
   });
 
   it('shows Needs Lite on a refused Claude row', () => {
@@ -255,12 +303,47 @@ describe('the compact bar', () => {
     expect(html).not.toContain('class="usage-ring');
     expect(html).not.toContain('Show usage');
   });
-  it('shows only selected readings when the strip is idle', () => {
-    expect(render('StripHome')).not.toContain('data-action="usage-ring"');
-    const html = render('StripUsage');
-    expect(html.match(/data-action="usage-ring"/g)).toHaveLength(2);
-    expect(html).toContain('aria-label="Claude 42% of 5-hour limit used"');
-    expect(html).toContain('aria-label="Codex 78% of Weekly limit used"');
+  it('shows only selected readings with full provider labels on the expanded deck (no CL/CX abbreviations)', () => {
+    expect(render('StripHome')).not.toContain('CL 42%');
+    expect(render('StripHome')).not.toContain('CX 78%');
+    // Option A v13 Alerts -> Usage & Speeds renders full provider names (no CL/CX abbreviations)
+    const v13Expanded = render('StripUsage', {
+      hdExpanded: true,
+      v13DrawerTab: 'alerts',
+      v13AlertsFilter: 'usage-speeds',
+    });
+    expect(v13Expanded).toContain('data-action="v13-open-usage-provider" data-value="claude"');
+    expect(v13Expanded).toContain('Claude');
+    expect(v13Expanded).toContain('58%');
+    expect(v13Expanded).toContain('Codex');
+    expect(v13Expanded).toContain('22%');
+    expect(v13Expanded).not.toContain('CL 42%');
+    expect(v13Expanded).not.toContain('CX 78%');
+
+    // Legacy Hybrid expanded idle split deck renders full-label remaining headroom (58% left, 22% left)
+    const expanded = render('StripUsage', {
+      hdExpanded: true,
+      state: { ...BOARDS.StripUsage.state, settings: { ...BOARDS.StripUsage.state.settings, barLayout: 'hybrid' } },
+    });
+    expect(expanded).toContain('data-action="bar-popover-usage"');
+    expect(expanded).toContain('Claude');
+    expect(expanded).toContain('58% left');
+    expect(expanded).toContain('Codex');
+    expect(expanded).toContain('22% left');
+    expect(expanded).not.toContain('CL 42%');
+    expect(expanded).not.toContain('CX 78%');
+  });
+
+  it('lists every pick on the expanded deck of the older layouts too', () => {
+    const html = render('StripUsage', {
+      hdExpanded: true,
+      state: {
+        ...BOARDS.StripUsage.state,
+        settings: { ...BOARDS.StripUsage.state.settings, barLayout: 'hybrid', usageProviders: ['claude', 'codex', 'kimi', 'antigravity'] },
+      },
+    });
+    const names = [...html.matchAll(/class="hd-usage-name">([^<]+)</gu)].map((match) => match[1]);
+    expect(names).toEqual(['Claude', 'Codex', 'Kimi', 'Antigravity']);
   });
 });
 
@@ -282,10 +365,11 @@ describe('fixture boards', () => {
     expect(html).toContain('See every provider in Automater Lite');
   });
 
-  it('SettingsUsage lists the four providers', () => {
+  it('SettingsUsage lists the providers', () => {
     const html = render('SettingsUsage');
     expect(html).toContain('Claude Code');
     expect(html).toContain('Kimi Code');
+    expect(html).toContain('Antigravity');
     expect(html).toContain('Z.ai GLM');
     expect(html).toContain('Get Lite');
     expect(html).toContain('Checked by Mini');

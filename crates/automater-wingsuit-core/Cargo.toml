@@ -1,0 +1,14 @@
+[package]
+name = "automater-wingsuit-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Core Rust engine for Automater Wingsuit: WingsuitTarget trait, streaming command/Boss/DOM/Surface grammar, sub-millisecond instant commands, 5-tier safety gate, Watchtower AI-fleet monitor, routines, six-clock telemetry, and seat lock."
+publish = false
+
+[features]
+hosted-planner = []
+
+[dependencies]
+automater-json = { workspace = true }
+automater-std = { workspace = true, features = ["http-json"] }

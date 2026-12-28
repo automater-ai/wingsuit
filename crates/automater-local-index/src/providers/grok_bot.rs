@@ -8,7 +8,7 @@
 use crate::discover::iso_from_millis;
 use crate::providers::{file_stem, finalize_session, read_bounded_file, read_source_text};
 use crate::types::{IndexedMessage, ParsedSession, ProviderId, Role, SourceFile};
-use serde_json::Value;
+use automater_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -77,7 +77,7 @@ fn roster_bot_name(path: &Path, agent_id: &str) -> Option<String> {
         _ => dir.join(&roster_stem),
     };
     let raw = read_bounded_file(&candidate, ROSTER_MAX_BYTES)?;
-    let root: Value = serde_json::from_str(&raw).ok()?;
+    let root: Value = automater_json::from_str(&raw).ok()?;
     let mut names: HashMap<String, String> = HashMap::new();
     let bots = root
         .get("value")
@@ -102,7 +102,7 @@ fn roster_bot_name(path: &Path, agent_id: &str) -> Option<String> {
 
 pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
     let raw = read_source_text(file)?;
-    let root: Value = serde_json::from_str(&raw).ok()?;
+    let root: Value = automater_json::from_str(&raw).ok()?;
     if root.get("schemaVersion").and_then(Value::as_i64) != Some(1) {
         return None;
     }

@@ -17,17 +17,22 @@ use std::io::{self, BufReader};
 
 /// Open the default shared Recall index and run the MCP stdio server until EOF.
 pub fn run_mcp_stdio() -> Result<(), String> {
+    run_mcp_with_snapshot(None)
+}
+
+/// Share the same index and framing with a host that supplies one local snapshot.
+pub fn run_mcp_with_snapshot(snapshot: Option<&mcp::SnapshotTool>) -> Result<(), String> {
     let mut index = LocalIndex::open_default().map_err(|e| e.to_string())?;
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_stdio_with_io(&mut index, BufReader::new(stdin.lock()), stdout.lock())
+    mcp::run_stdio_with_snapshot(&mut index, BufReader::new(stdin.lock()), stdout.lock(), snapshot)
         .map_err(|e| e.to_string())
 }
 
 /// Run the MCP stdio server with a custom `IndexEnv` (useful for tests).
 pub fn run_mcp_stdio_with_env(env: IndexEnv) -> Result<(), String> {
-    let index_path = env.default_index_path();
-    let config_path = env.default_config_path();
+    let index_path = env.default_index_path().map_err(|e| e.to_string())?;
+    let config_path = env.default_config_path().map_err(|e| e.to_string())?;
     let config = load_config(&config_path);
     let mut index = LocalIndex::open_with(&index_path, Some(&config_path), env, config)
         .map_err(|e| e.to_string())?;
@@ -134,7 +139,7 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            automater_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
         println!(
@@ -162,13 +167,15 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
 
     let mut index = LocalIndex::open_default().map_err(|e| e.to_string())?;
     if refresh {
-        let _ = index.refresh(None).map_err(|e| e.to_string())?;
+        let _ = index
+            .refresh(Some(crate::mcp::status_refresh_budget_ms()))
+            .map_err(|e| e.to_string())?;
     }
     let status = index.status().map_err(|e| e.to_string())?;
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            automater_json::to_string_pretty(&status).map_err(|e| e.to_string())?
         );
     } else {
         println!("{}", render_status(&status));
@@ -252,7 +259,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            automater_json::to_string_pretty(&res).map_err(|e| e.to_string())?
         );
     } else {
         println!("{}", render_search_result(&res));
@@ -337,7 +344,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            automater_json::to_string_pretty(&res).map_err(|e| e.to_string())?
         );
     } else {
         println!("{}", render_get_result(&res));

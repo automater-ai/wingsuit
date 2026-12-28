@@ -76,6 +76,7 @@ pub struct PaletteAction {
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedSearchResult {
     pub query: String,
+    #[serde(serialize_with = "crate::ipc_json::serialize_json")]
     pub chats: Vec<SearchHit>,
     pub takes: Vec<Take>,
     pub agents: Vec<AgentLine>,
@@ -130,7 +131,7 @@ fn builtin_actions() -> Vec<PaletteAction> {
         PaletteAction {
             id: "settings-usage".into(),
             label: "Plan usage rings".into(),
-            hint: "Configure footer usage providers (2 max)".into(),
+            hint: "Configure footer usage providers (up to 6)".into(),
             keywords: "usage limits rings quota claude codex".into(),
         },
         PaletteAction {
@@ -147,8 +148,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn open_for_env(env: IndexEnv) -> Result<LocalIndex, String> {
-    let index_path = env.default_index_path();
-    let config_path = env.default_config_path();
+    let index_path = env
+        .default_index_path()
+        .map_err(|e| format!("chats_unavailable: {e}"))?;
+    let config_path = env
+        .default_config_path()
+        .map_err(|e| format!("chats_unavailable: {e}"))?;
     let config = load_config(&config_path);
     LocalIndex::open_with(&index_path, Some(&config_path), env, config)
         .map_err(|e| format!("chats_unavailable: {e}"))
@@ -535,11 +540,18 @@ mod tests {
             id: "t1".into(),
             text: "fix the webhook retry timeout".into(),
             at: "2026-12-02T12:00:00Z".into(),
+            ts: None,
             engine: "local".into(),
             model: "parakeet".into(),
             inserted: true,
             duration_ms: Some(1200),
             kept: None,
+            raw_text: None,
+            dictionary_text: None,
+            snippet_triggered: None,
+            snippet_warning: None,
+            lens: None,
+            routed_to_pad: None,
         }];
         let agents = vec![AgentLine {
             id: "a1".into(),

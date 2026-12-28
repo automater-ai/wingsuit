@@ -3,6 +3,7 @@
 //! `src/contracts/ipc.ts`), and the host that builds it.
 
 use crate::{
+    answers::{AnswerServer, Ask, IsAdded},
     calibration::{Calibration, ChoiceKey},
     capture::{AudioSource, CpalSource},
     chats::{ChatsStore, ChatsSummary},
@@ -10,11 +11,14 @@ use crate::{
     dictation::{Dictation, Notify, Origin, Prewarm, TakeSetup, Warmup},
     downloads::{DownloadSetup, Downloader, Downloads, Fetch, NoFetch},
     engine::{self, Engine},
+    format_lens,
     hooks_installer,
     hotkey::{self, Hotkey, KeyEvent, NoRegistrar, Press},
+    model_speeds::{self, ModelSpeedRow, ModelSpeedsPoller, NoPublicFeedHttp, PublicFeedHttp, PublicNewsPoller},
+    paste::{self, ActiveAppContext},
     paths,
-    presence::{self, Presence, Ranked},
-    settings::{self, Settings, SettingsPatch},
+    presence::{self, CorePresenceSnapshot, LitePresence, Presence, Ranked},
+    settings::{self, DefaultHotkeyAction, Settings, SettingsPatch, VoiceLens},
     usage::{self, MiniUsage, UsageHttp, UsagePoller},
     speak::{self, OnSpeak, SpeakServer},
     speech::{CpalSink, Line, NoSink, Speech, TEST_LINE},
@@ -34,8 +38,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{mpsc::Receiver, Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, SystemTime},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Receiver,
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const MINI_APP: AppIdentity = AppIdentity {
@@ -83,6 +91,8 @@ pub struct Take {
     pub id: String,
     pub text: String,
     pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<u64>,
     pub engine: String,
     pub model: String,
     pub inserted: bool,
@@ -90,6 +100,29 @@ pub struct Take {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_triggered: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_warning: Option<crate::dictionary::SnippetWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<VoiceLens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_to_pad: Option<bool>,
+}
+
+/// Registration status for Mini's four global summon shortcuts so the UI
+/// never advertises chords owned by another app.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutStatus {
+    pub wingsuit: bool,
+    pub search: bool,
+    pub pad: bool,
+    pub clipboard: bool,
 }
 
 /// The OS Mini runs on, so the window can name OS-specific settings.
@@ -188,6 +221,8 @@ pub struct HookProject {
     pub path: String,
     pub name: String,
     pub hooks_installed: u32,
+    /// Claude's questions in this project can be answered in Mini.
+    pub answers_on: bool,
 }
 
 /// Kokoro, the voice talk back speaks with.
@@ -207,6 +242,8 @@ pub struct TalkBackState {
     pub voices: Vec<String>,
     pub endpoint: EndpointState,
     pub projects: Vec<HookProject>,
+    /// Whether Codex asks Mini too; `None` without Codex on this computer.
+    pub codex_answers: Option<bool>,
     pub voice_model: VoiceModelState,
 }
 
@@ -215,6 +252,68 @@ pub struct TalkBackState {
 pub struct Mic {
     pub id: String,
     pub label: String,
+}
+
+/// One lightweight cached AI News headline for Mini's Concept C Ambient Ticker.
+/// Read-only from local Automater Lite/shared cache files when present; never
+/// triggers network requests or fails if Lite is not installed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TickerNewsItem {
+    pub title: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_label: Option<String>,
+}
+
+/// Live agent/Wingsuit talk-back speech caption (mirrors or supplements `bar.agent`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSpeechCaption {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::speak::NoticeKind>,
+}
+
+/// Host outcome of handling the master global hotkey according to `settings.default_hotkey_action`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HotkeyDispatch {
+    None,
+    Dictate,
+    ControlStart,
+    ControlStop,
+    Search,
+}
+
+const NEWS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const LITE_PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const EXTERNAL_TARGET_TTL: Duration = Duration::from_secs(15);
+const MAX_NEWS_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TICKER_HEADLINES: usize = 12;
+const RECENT_TAKES_SNAPSHOT_LIMIT: usize = 5;
+
+#[derive(Default)]
+struct TickerCache {
+    last_take_revision: Option<u64>,
+    last_take_preview: Option<String>,
+    last_take_id: Option<String>,
+    last_take_at: Option<String>,
+    recent_takes_revision: Option<u64>,
+    recent_takes: Vec<Take>,
+    news_headlines: Vec<TickerNewsItem>,
+    news_checked_at: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct LitePresenceCache {
+    value: LitePresence,
+    desktop: LitePresence,
+    core: CorePresenceSnapshot,
+    checked_at: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -247,6 +346,29 @@ pub struct MiniState {
     pub activity_revision: u64,
     pub usage: MiniUsage,
     pub chats: ChatsSummary,
+    pub wingsuit: crate::wingsuit::WingsuitSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_take_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_take_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_take_at: Option<String>,
+    pub recent_takes: Vec<Take>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub news_headlines: Vec<TickerNewsItem>,
+    pub model_speeds: Vec<ModelSpeedRow>,
+    pub lite_presence: LitePresence,
+    pub desktop_presence: LitePresence,
+    pub core_presence: CorePresenceSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_app: Option<ActiveAppContext>,
+    pub pad_capture_armed: bool,
+    pub private_mode: bool,
+    pub effective_lens: VoiceLens,
+    pub last_latency: Option<crate::dictation::TakeLatency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_speech: Option<AgentSpeechCaption>,
+    pub shortcut_status: ShortcutStatus,
 }
 
 /// Everything behind the commands. Base paths come in from the caller, so
@@ -295,6 +417,12 @@ pub struct MiniHost {
     pub speak_port: u16,
     /// The speak endpoint, while talk back is on.
     speak: Mutex<Option<SpeakServer>>,
+    /// Where a waiting AI finds Mini, while a project lets Mini answer.
+    answers: Mutex<Option<AnswerServer>>,
+    /// One change of the projects at a time: they share Codex's file.
+    changing_projects: Mutex<()>,
+    /// The newest question the person has heard about.
+    asks_heard: AtomicU64,
     /// Talk back's queue and playback, with its own worker so a line being
     /// made never holds up a take.
     pub speech: Arc<Speech>,
@@ -306,9 +434,28 @@ pub struct MiniHost {
     pub bar: crate::bar::BarCell,
     /// User home for provider sign-in files. Tests pass a temp dir.
     pub home: PathBuf,
+    /// Where Codex keeps its hook file. Tests pass a temp dir.
+    pub codex_home: PathBuf,
     pub usage_http: Arc<dyn UsageHttp>,
     usage: Mutex<UsagePoller>,
+    pub official: bool,
+    pub public_feed_http: Arc<dyn PublicFeedHttp>,
+    model_speeds: Mutex<ModelSpeedsPoller>,
+    public_news: Mutex<PublicNewsPoller>,
     pub chats: Arc<ChatsStore>,
+    pub wingsuit: Arc<crate::wingsuit::MiniWingsuit>,
+    pub wingsuit_voice: crate::wingsuit_voice::WingsuitVoice,
+    pub wingsuit_live: crate::wingsuit_live::WingsuitLiveBridge,
+    ticker: Mutex<TickerCache>,
+    lite_presence: Mutex<LitePresenceCache>,
+    probe_os_lite: bool,
+    last_external_target: Mutex<Option<(paste::Target, Instant)>>,
+    active_app: Mutex<Option<ActiveAppContext>>,
+    pad_capture_armed: Arc<AtomicBool>,
+    private_mode: AtomicBool,
+    agent_speech: Mutex<Option<AgentSpeechCaption>>,
+    shortcut_status: Mutex<ShortcutStatus>,
+    on_wingsuit_voice_route: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
 }
 
 /// Lite and Desktop outrank Mini (decided 2026-11-13): what the seat poll
@@ -340,7 +487,22 @@ impl MiniHost {
         default_models_dir: PathBuf,
         version: String,
     ) -> Self {
-        let settings = crate::settings::load(&crate::settings::settings_path(&app_data_dir));
+        let wingsuit = Arc::new(crate::wingsuit::MiniWingsuit::new(&app_data_dir, &shared.write_dir));
+        Self::new_with_wingsuit(app_data_dir, shared, default_models_dir, version, wingsuit)
+    }
+
+    fn new_with_wingsuit(
+        app_data_dir: PathBuf,
+        shared: SharedPaths,
+        default_models_dir: PathBuf,
+        version: String,
+        wingsuit: Arc<crate::wingsuit::MiniWingsuit>,
+    ) -> Self {
+        let mut settings = crate::settings::load(&crate::settings::settings_path(&app_data_dir));
+        // A saved TypeSafe key enables Jev at startup unless the user opted out.
+        if !settings.jev_enabled && !settings.jev_manually_disabled && wingsuit.has_jev_key() {
+            settings.jev_enabled = true;
+        }
         // With no environment the home rule falls back to the app data dir.
         let automater_home = paths::resolve_automater_home(&app_data_dir, paths::Os::current(), |_| None);
         let dictation = Dictation::default();
@@ -351,6 +513,19 @@ impl MiniHost {
         let corrections = Arc::new(crate::corrections::Learning::new(settings.correction_learning));
         let home = app_data_dir.clone();
         let chats = Arc::new(ChatsStore::for_test_dir(&app_data_dir));
+        wingsuit.set_jev_enabled(settings.jev_enabled);
+        let always_own_shortcut = settings.always_own_shortcut;
+        if always_own_shortcut {
+            wingsuit.set_always_own_seat(true);
+            let _ = automater_wingsuit_core::write_shortcut_owner_preference(
+                &shared.write_dir,
+                "mini",
+            );
+        }
+        let initial_rank = Rank {
+            kept: always_own_shortcut,
+            ..Rank::default()
+        };
         Self {
             app_data_dir,
             shared,
@@ -362,7 +537,7 @@ impl MiniHost {
             seat: Arc::new(OwnerSeat::new(MINI_APP)),
             hotkey: Hotkey::new(Box::new(NoRegistrar)),
             arming: Mutex::new(()),
-            rank: Mutex::default(),
+            rank: Mutex::new(initial_rank),
             clock: Box::new(SystemTime::now),
             // No worker until the real host names one (tests bring a fake).
             engine: Arc::new(Engine::start(no_worker())),
@@ -379,14 +554,35 @@ impl MiniHost {
             automater_home,
             speak_port: 0,
             speak: Mutex::new(None),
+            answers: Mutex::new(None),
+            changing_projects: Mutex::new(()),
+            asks_heard: AtomicU64::new(0),
             speech,
             activity,
             mini_exe: None,
             bar: Arc::default(),
+            codex_home: paths::codex_home(&home, |_| None),
             home,
             usage_http: Arc::new(usage::NoHttp),
             usage: Mutex::new(UsagePoller::default()),
+            official: cfg!(feature = "official"),
+            public_feed_http: Arc::new(NoPublicFeedHttp),
+            model_speeds: Mutex::new(ModelSpeedsPoller::default()),
+            public_news: Mutex::new(PublicNewsPoller::default()),
             chats,
+            wingsuit,
+            wingsuit_voice: crate::wingsuit_voice::WingsuitVoice::default(),
+            wingsuit_live: crate::wingsuit_live::WingsuitLiveBridge::default(),
+            ticker: Mutex::default(),
+            lite_presence: Mutex::default(),
+            probe_os_lite: false,
+            last_external_target: Mutex::new(None),
+            active_app: Mutex::new(None),
+            pad_capture_armed: Arc::new(AtomicBool::new(false)),
+            private_mode: AtomicBool::new(false),
+            agent_speech: Mutex::new(None),
+            shortcut_status: Mutex::new(ShortcutStatus::default()),
+            on_wingsuit_voice_route: Mutex::new(None),
         }
     }
 
@@ -406,11 +602,17 @@ impl MiniHost {
         let default_models_dir = resolve_default_voice_models_dir(&app_data_dir);
         let automater_home = paths::resolve_automater_home(&app_data_dir, paths::Os::current(), paths::process_env);
         let home = paths::user_home(paths::Os::current(), &paths::process_env).unwrap_or_else(|| app_data_dir.clone());
+        automater_wingsuit_core::session::configure(&shared.write_dir, "mini");
         let mut host = Self::new(app_data_dir, shared, default_models_dir, version);
         host.automater_home = automater_home;
+        host.codex_home = paths::codex_home(&home, paths::process_env);
         host.home = home;
         host.chats = Arc::new(ChatsStore::for_process());
         host.usage_http = Arc::new(usage::ReqwestHttp::new());
+        #[cfg(feature = "official")]
+        {
+            host.public_feed_http = Arc::new(model_speeds::ReqwestPublicFeedHttp::new());
+        }
         host.speak_port = speak::PREFERRED_PORT;
         host.engine = Arc::new(Engine::start(bundled_worker(resource_dir.clone())));
         host.speech = Arc::new(Speech::start(
@@ -421,11 +623,15 @@ impl MiniHost {
         host.fetch = Arc::new(Downloader);
         host.mini_exe = hooks_installer::mini_executable();
         host.worker_binary = Box::new(move || bundled_worker_path(resource_dir.as_deref()));
+        host.probe_os_lite = true;
         host
     }
 
-    /// Writes Mini's Claude Code hooks into `project` and remembers it.
+    /// Writes Mini's Claude Code hooks into `project` and remembers it. From
+    /// then on Mini can answer there, and Codex asks Mini too; what fails
+    /// after the project is saved is said and can be tried again.
     pub fn add_hook_project(&self, project: &Path) -> Result<(), String> {
+        let _one = lock(&self.changing_projects);
         let exe = self.mini_exe.as_deref().ok_or("hooks_not_installed")?;
         hooks_installer::install(project, exe)?;
         let path = project.to_string_lossy().into_owned();
@@ -433,22 +639,98 @@ impl MiniHost {
             if !settings.talk_back_projects.contains(&path) {
                 settings.talk_back_projects.push(path);
             }
-        })
+        })?;
+        self.open_answers()?;
+        hooks_installer::install_codex(&self.codex_home, exe).map_err(codex_not_changed)
     }
 
     /// Remove: takes Mini's hooks out of a saved project and forgets it. A
     /// path Mini did not save is refused and left untouched.
     pub fn remove_hook_project(&self, path: &str) -> Result<(), String> {
+        let _one = lock(&self.changing_projects);
         if !self.current_settings().talk_back_projects.iter().any(|saved| saved == path) {
             return Err("hooks_not_installed".into());
         }
         let exe = self.mini_exe.as_deref().ok_or("hooks_not_installed")?;
         hooks_installer::remove(Path::new(path), exe)?;
-        self.update_settings(|settings| settings.talk_back_projects.retain(|saved| saved != path))
+        self.update_settings(|settings| settings.talk_back_projects.retain(|saved| saved != path))?;
+        if self.is_asked() {
+            self.wingsuit.answers.keep_added(&self.is_added());
+            return Ok(());
+        }
+        self.stop_answers();
+        hooks_installer::remove_codex(&self.codex_home, exe).map_err(codex_not_changed)
     }
 
-    /// Each saved project, with how many of the three hooks it has on disk.
+    /// "Turn on answers" for a saved project: one added by an earlier Mini
+    /// has the voice hooks only, and Codex may have come later.
+    pub fn turn_on_answers(&self, path: &str) -> Result<(), String> {
+        if !self.current_settings().talk_back_projects.iter().any(|saved| saved == path) {
+            return Err("hooks_not_installed".into());
+        }
+        self.add_hook_project(Path::new(path))
+    }
+
+    /// Start-up: the hooks find Mini again. No project is changed.
+    pub fn resume_answers(&self) {
+        if self.is_asked() {
+            if let Err(code) = self.open_answers() {
+                eprintln!("[mini] answers: not listening: {code}");
+            }
+        }
+    }
+
+    /// Without a project and at quit: whoever still waits asks the person itself.
+    pub fn stop_answers(&self) {
+        // It ends without the lock, which every look at the state needs.
+        let server = lock(&self.answers).take();
+        drop(server);
+    }
+
+    fn open_answers(&self) -> Result<(), String> {
+        let mut answers = lock(&self.answers);
+        if answers.is_none() {
+            *answers = Some(AnswerServer::start(&self.automater_home, Arc::clone(&self.wingsuit.answers), self.is_added())?);
+        }
+        Ok(())
+    }
+
+    /// Whether Claude lets Mini answer in one of the saved projects.
+    fn is_asked(&self) -> bool {
+        self.mini_exe.as_deref().is_some_and(|exe| {
+            self.current_settings().talk_back_projects.iter().any(|path| hooks_installer::answers_installed(Path::new(path), exe))
+        })
+    }
+
+    /// A folder counts when it is a saved project with answers on, or in one.
+    fn is_added(&self) -> IsAdded {
+        let (settings, exe) = (Arc::clone(&self.settings), self.mini_exe.clone());
+        Arc::new(move |dirs| {
+            let dirs: Vec<PathBuf> = dirs.iter().filter_map(|dir| fs::canonicalize(dir).ok()).collect();
+            let projects = lock(&settings).talk_back_projects.clone();
+            projects.iter().map(Path::new).any(|project| {
+                fs::canonicalize(project).is_ok_and(|root| dirs.iter().any(|dir| dir.starts_with(&root)))
+                    && exe.as_deref().is_some_and(|exe| hooks_installer::answers_installed(project, exe))
+            })
+        })
+    }
+
+    /// Whether one of these questions is new to the person's ear.
+    fn is_news(&self, asks: &[Ask]) -> bool {
+        let newest = asks.iter().map(|ask| ask.seq).max().unwrap_or(0);
+        self.asks_heard.fetch_max(newest, Ordering::SeqCst) < newest
+    }
+
+    /// Whether Codex's questions reach Mini; `None` without Codex.
+    fn codex_answers(&self) -> Option<bool> {
+        let exe = self.mini_exe.as_deref().filter(|_| self.codex_home.is_dir())?;
+        Some(lock(&self.answers).is_some() && hooks_installer::codex_installed(&self.codex_home, exe))
+    }
+
+    /// Each saved project, with how many of the three voice hooks it has on
+    /// disk and whether its questions reach Mini.
     fn hook_projects(&self, settings: &Settings) -> Vec<HookProject> {
+        let listening = lock(&self.answers).is_some();
         settings
             .talk_back_projects
             .iter()
@@ -456,6 +738,7 @@ impl MiniHost {
                 path: path.clone(),
                 name: Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
                 hooks_installed: self.mini_exe.as_deref().map_or(0, |exe| hooks_installer::installed(Path::new(path), exe)),
+                answers_on: listening && self.mini_exe.as_deref().is_some_and(|exe| hooks_installer::answers_installed(Path::new(path), exe)),
             })
             .collect()
     }
@@ -514,14 +797,348 @@ impl MiniHost {
     }
 
     /// The mic control: starts a take with the current settings.
+    #[cfg(test)]
     pub fn start_take(&self, notify: Notify) -> Result<(), String> {
         self.begin_take(notify, Origin::Window)
+    }
+
+    /// Starts a take with an explicit [`Origin`] (used by the floating pill to
+    /// paste back into the cached external window).
+    pub fn start_take_with_origin(&self, notify: Notify, origin: Origin) -> Result<(), String> {
+        self.begin_take(notify, origin)
+    }
+
+    /// Host-owned switch: when armed, hotkey, pill, and pad takes append to Catch Pad
+    /// instead of pasting externally.
+    pub fn set_pad_capture_armed(&self, armed: bool) {
+        self.pad_capture_armed.store(armed, Ordering::SeqCst);
+    }
+
+    pub fn pad_capture_armed(&self) -> bool {
+        self.pad_capture_armed.load(Ordering::SeqCst)
+    }
+
+    /// Ephemeral Private Dictation Mode (Incognito): never persisted to disk.
+    pub fn set_private_mode(&self, enabled: bool) {
+        self.private_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn private_mode(&self) -> bool {
+        self.private_mode.load(Ordering::SeqCst)
+    }
+
+    /// Saves or clears a per-application Voice Format Lens override (`process`
+    /// normalized to lowercase trimmed key `<= 64` chars; capped at 64 profiles).
+    pub fn set_app_voice_profile(
+        &self,
+        process: &str,
+        lens: Option<VoiceLens>,
+    ) -> Result<(), String> {
+        let key = settings::normalize_app_profile_key(process)
+            .ok_or_else(|| "invalid_app_voice_profile".to_string())?;
+        let _arming = self.arming.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = self.current_settings();
+        match lens {
+            Some(chosen) => {
+                if !next.app_voice_profiles.contains_key(&key)
+                    && next.app_voice_profiles.len() >= settings::MAX_APP_VOICE_PROFILES
+                {
+                    return Err("too_many_app_voice_profiles".into());
+                }
+                next.app_voice_profiles.insert(key, chosen);
+            }
+            None => {
+                next.app_voice_profiles.remove(&key);
+            }
+        }
+        settings::save(&settings::settings_path(&self.app_data_dir), &next)
+            .map_err(|error| format!("settings_not_saved: {error}"))?;
+        *self
+            .settings
+            .lock()
+            .map_err(|_| "settings_unavailable".to_string())? = next;
+        Ok(())
+    }
+
+    /// Resolves the effective Voice Format Lens for the current foreground app:
+    /// saved per-app profile if `app_context_enabled` and matched, else global `settings.voice_lens`.
+    pub fn effective_lens(&self) -> VoiceLens {
+        let settings = self.current_settings();
+        let active_app = lock(&self.active_app).clone();
+        effective_lens_for(&settings, active_app.as_ref())
+    }
+
+    #[cfg(test)]
+    pub fn set_active_app_for_test(&self, app: Option<ActiveAppContext>) {
+        *lock(&self.active_app) = app;
+    }
+
+    pub fn active_app_process(&self) -> Option<String> {
+        if !self.current_settings().app_context_enabled {
+            return None;
+        }
+        lock(&self.active_app).as_ref().map(|a| a.process.clone())
+    }
+
+    pub fn set_shortcut_status(&self, status: ShortcutStatus) {
+        *lock(&self.shortcut_status) = status;
+    }
+
+    pub fn wingsuit_is_active(&self) -> bool {
+        self.wingsuit_live.is_running()
+            || self.wingsuit_voice.is_busy()
+            || self.wingsuit.is_active()
+    }
+
+    /// Atomically appends a finalized take's text to `settings.note`, respecting
+    /// `settings::MAX_NOTE_BYTES` UTF-8 limit cleanly.
+    #[cfg(test)]
+    pub fn append_to_pad(&self, text: &str) -> Result<(), String> {
+        append_note_to_settings(&self.settings, &self.app_data_dir, text)
+    }
+
+    /// Clears dictation history on disk and every in-memory dictation projection,
+    /// bumping `activity_generation` so in-flight takes cannot repopulate `last_result`.
+    pub fn purge_history(&self) -> std::io::Result<()> {
+        let result = self.activity.clear_takes();
+        self.dictation.clear_last_result();
+        self.clear_ticker_takes_cache();
+        result
+    }
+
+    /// Clears dictation + agent ledgers, in-memory projections, AND Wingsuit recent
+    /// tasks + undo depth.
+    pub fn clear_all_activity(&self) -> std::io::Result<()> {
+        let result = self.activity.clear();
+        self.dictation.clear_last_result();
+        self.clear_ticker_takes_cache();
+        *lock(&self.agent_speech) = None;
+        self.wingsuit.clear_recent_activity();
+        result
+    }
+
+    fn clear_ticker_takes_cache(&self) {
+        let mut cache = lock(&self.ticker);
+        cache.last_take_revision = None;
+        cache.last_take_preview = None;
+        cache.last_take_id = None;
+        cache.last_take_at = None;
+        cache.recent_takes_revision = None;
+        cache.recent_takes.clear();
+    }
+
+    /// Last usable external foreground window observed within [`EXTERNAL_TARGET_TTL`] (15 s)
+    /// and still live. Expired or dead targets are evicted immediately.
+    pub fn fresh_external_target(&self) -> Option<paste::Target> {
+        self.fresh_external_target_at(Instant::now())
+    }
+
+    pub fn fresh_external_target_at(&self, now: Instant) -> Option<paste::Target> {
+        let mut slot = lock(&self.last_external_target);
+        let (target, observed_at) = (*slot)?;
+        if now.saturating_duration_since(observed_at) > EXTERNAL_TARGET_TTL
+            || !paste::is_target_live(target)
+        {
+            *slot = None;
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Captures and records the current foreground window immediately (e.g.
+    /// right before summoning Mini via a global shortcut).
+    pub fn capture_foreground_now(&self) -> bool {
+        self.record_foreground(paste::observe_foreground(), Instant::now())
+    }
+
+    /// Records a foreground observation at `now`:
+    /// - `External(t)` refreshes the timestamped cache and app context.
+    /// - `SelfApp` retains the cached external target ONLY while within 15 s TTL.
+    /// - `Unavailable` IMMEDIATELY clears the cached target so stale apps never receive pastes.
+    pub fn record_foreground(&self, obs: paste::ForegroundObservation, now: Instant) -> bool {
+        match obs {
+            paste::ForegroundObservation::External(target) if paste::is_usable(&target) => {
+                self.wingsuit.saw_app(target);
+                *lock(&self.last_external_target) = Some((target, now));
+                let next = if self.current_settings().app_context_enabled {
+                    paste::foreground_process_name(target).and_then(|name| paste::classify_app(&name))
+                } else {
+                    None
+                };
+                let mut slot = lock(&self.active_app);
+                if *slot != next {
+                    *slot = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            paste::ForegroundObservation::SelfApp => {
+                // Keep cached target ONLY while fresh; evict once TTL expires.
+                let expired = {
+                    let mut cached = lock(&self.last_external_target);
+                    if let Some((_, ts)) = *cached {
+                        if now.saturating_duration_since(ts) > EXTERNAL_TARGET_TTL {
+                            *cached = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if expired {
+                    let mut slot = lock(&self.active_app);
+                    if slot.is_some() {
+                        *slot = None;
+                        return true;
+                    }
+                }
+                false
+            }
+            paste::ForegroundObservation::External(_) | paste::ForegroundObservation::Unavailable => {
+                *lock(&self.last_external_target) = None;
+                let mut slot = lock(&self.active_app);
+                if slot.is_some() {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Retroactively reformats the latest take with `lens` from its preserved
+    /// `dictionary_text` (falling back to `raw_text` then `text`) so spoken
+    /// snippets and dictionary corrections are NEVER wiped. Preview-first:
+    /// touches clipboard/paste ONLY when `repaste == true`.
+    pub fn reformat_last_take(&self, lens: VoiceLens, repaste: bool) -> Result<(), String> {
+        self.update_settings(|settings| settings.voice_lens = lens)?;
+        let mem_take = self.dictation.view().last_result;
+        let expected_mem_id = mem_take.as_ref().map(|t| t.id.clone());
+        let latest = mem_take.or_else(|| self.activity.recent_takes(1).into_iter().next());
+        if let Some(mut take) = latest {
+            let source = take
+                .dictionary_text
+                .clone()
+                .or_else(|| take.raw_text.clone())
+                .unwrap_or_else(|| take.text.clone());
+            let formatted = format_lens::apply_lens(&source, lens);
+            if take.raw_text.is_none() {
+                take.raw_text = Some(source.clone());
+            }
+            take.dictionary_text = Some(source);
+            take.text = formatted.clone();
+            take.lens = Some(lens);
+            if !self.private_mode() {
+                if let Err(err) = self.activity.update_take(&take) {
+                    eprintln!("[mini] reformat: failed to persist take {}: {err}", take.id);
+                    return Err("activity_update_failed".into());
+                }
+            }
+            self.dictation
+                .update_last_result_if_matches(expected_mem_id.as_deref(), take);
+            if repaste {
+                let target = self.fresh_external_target().or_else(|| {
+                    match paste::observe_foreground() {
+                        paste::ForegroundObservation::External(t) => Some(t),
+                        _ => None,
+                    }
+                });
+                let _ = paste::paste_or_copy(target, &formatted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reverts the latest spoken snippet expansion back to its `raw_text`,
+    /// clears `snippet_triggered` / `snippet_warning`, and updates ledger by `id`.
+    /// No-ops cleanly if `snippet_triggered.is_none()`. Preview-first: touches
+    /// clipboard/paste ONLY when `repaste == true`.
+    pub fn undo_last_snippet(&self, repaste: bool) -> Result<(), String> {
+        let mem_take = self.dictation.view().last_result;
+        let expected_mem_id = mem_take.as_ref().map(|t| t.id.clone());
+        let latest = mem_take.or_else(|| self.activity.recent_takes(1).into_iter().next());
+        if let Some(mut take) = latest {
+            if take.snippet_triggered.is_none() {
+                return Ok(());
+            }
+            if let Some(raw) = take.raw_text.clone() {
+                take.text = raw.clone();
+                take.dictionary_text = Some(raw.clone());
+                take.snippet_triggered = None;
+                take.snippet_warning = None;
+                take.lens = Some(VoiceLens::Raw);
+                if !self.private_mode() {
+                    if let Err(err) = self.activity.update_take(&take) {
+                        eprintln!("[mini] undo_snippet: failed to persist take {}: {err}", take.id);
+                        return Err("activity_update_failed".into());
+                    }
+                }
+                self.dictation
+                    .update_last_result_if_matches(expected_mem_id.as_deref(), take);
+                if repaste {
+                    let target = self.fresh_external_target().or_else(|| {
+                        match paste::observe_foreground() {
+                            paste::ForegroundObservation::External(t) => Some(t),
+                            _ => None,
+                        }
+                    });
+                    let _ = paste::paste_or_copy(target, &raw);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn begin_take(&self, notify: Notify, origin: Origin) -> Result<(), String> {
         let settings = self.current_settings();
         let models_dir = self.models_dir(&settings);
-        self.dictation.start(TakeSetup {
+        let private_mode = self.private_mode();
+        let effective_lens = self.effective_lens();
+        let route_to_pad =
+            !private_mode && (matches!(origin, Origin::Pad) || self.pad_capture_armed());
+        let on_pad_append = if route_to_pad {
+            let settings_cell = Arc::clone(&self.settings);
+            let app_data_dir = self.app_data_dir.clone();
+            Some(Arc::new(move |text: &str| -> Result<(), String> {
+                append_note_to_settings(&settings_cell, &app_data_dir, text)
+            }) as crate::dictation::PadAppend)
+        } else {
+            None
+        };
+        let on_alert_cue = if settings.audio_alerts {
+            let speech = Arc::clone(&self.speech);
+            Some(Arc::new(move |cue| speech.play_alert_cue(cue)) as crate::dictation::OnAlertCue)
+        } else {
+            None
+        };
+        let on_wingsuit_route = if !route_to_pad
+            && !private_mode
+            && settings.smart_voice_routing != crate::settings::SmartVoiceRouting::Off
+        {
+            let wingsuit = Arc::clone(&self.wingsuit);
+            let routing = settings.smart_voice_routing;
+            let active_app = self.active_app_process();
+            lock(&self.on_wingsuit_voice_route).clone().map(|dispatch| {
+                Arc::new(move |spoken: &str| -> bool {
+                    if let Some(cmd) =
+                        wingsuit.resolve_smart_voice_command(spoken, routing, active_app.as_deref())
+                    {
+                        dispatch(cmd);
+                        true
+                    } else {
+                        false
+                    }
+                }) as crate::dictation::OnWingsuitRoute
+            })
+        } else {
+            None
+        };
+        let audio_alerts = settings.audio_alerts;
+        let result = self.dictation.start(TakeSetup {
             engine: Arc::clone(&self.engine),
             audio: Arc::clone(&self.audio),
             mics: Arc::clone(&self.mics),
@@ -539,9 +1156,19 @@ impl MiniHost {
             calibration: Arc::clone(&self.calibration),
             warmup: Arc::clone(&self.warmup),
             mic_device_id: settings.mic_device_id,
+            voice_lens: effective_lens,
             origin,
+            private_mode,
+            route_to_pad,
+            on_pad_append,
+            on_alert_cue,
+            on_wingsuit_route,
             notify,
-        })
+        });
+        if result.is_err() && audio_alerts {
+            self.speech.play_alert_cue(crate::speech::AlertCue::Error);
+        }
+        result
     }
 
     pub fn stop_take(&self) {
@@ -552,31 +1179,278 @@ impl MiniHost {
         self.dictation.cancel();
     }
 
-    /// One key change from the hotkey worker, in the order the keys came.
-    pub fn on_key(&self, key: KeyEvent, notify: Notify) {
-        let mode = self.current_settings().hotkey_mode;
-        match hotkey::press_action(mode, key.state, self.dictation.view().phase) {
-            Some(Press::Start) => {
-                if let Err(code) = self.begin_take(Arc::clone(&notify), Origin::Hotkey { target: key.target }) {
-                    eprintln!("[mini] hotkey: no take: {code}");
-                    self.dictation.show_refusal(&code);
-                    notify();
+    /// Starts dedicated Wingsuit voice capture (works even when Automater Lite
+    /// owns the global system dictation hotkey). Pass `prewarm_screen = false`
+    /// when dictating directly into the Search box so no screen frame is captured.
+    pub fn start_wingsuit_voice(
+        &self,
+        hands_free: bool,
+        notify: crate::wingsuit_voice::VoiceNotify,
+        on_final: crate::wingsuit_voice::VoiceFinal,
+    ) -> Result<(), String> {
+        self.start_wingsuit_voice_with_prewarm(hands_free, true, notify, on_final)
+    }
+
+    pub fn start_wingsuit_voice_with_prewarm(
+        &self,
+        hands_free: bool,
+        prewarm_screen: bool,
+        notify: crate::wingsuit_voice::VoiceNotify,
+        on_final: crate::wingsuit_voice::VoiceFinal,
+    ) -> Result<(), String> {
+        let settings = self.current_settings();
+        let models_dir = self.models_dir(&settings);
+        let wingsuit_listen = Arc::clone(&self.wingsuit);
+        let wingsuit_early = Arc::clone(&self.wingsuit);
+        self.wingsuit_voice.start(crate::wingsuit_voice::VoiceSetup {
+            engine: Arc::clone(&self.engine),
+            audio: Arc::clone(&self.audio),
+            mics: Arc::clone(&self.mics),
+            dictionary: Arc::clone(&self.dictionary),
+            models_ready: models_state(&models_dir).ready,
+            choice_key: self.choice_key(&models_dir),
+            models_dir,
+            provider: settings.engine_provider,
+            calibration: Arc::clone(&self.calibration),
+            mic_device_id: settings.mic_device_id,
+            hands_free,
+            notify,
+            on_listen_start: prewarm_screen.then(|| {
+                Arc::new(move || {
+                    if wingsuit_listen.disclosure_accepted()
+                        && wingsuit_listen.target_scope() != crate::wingsuit::TargetScopeKind::AiFleet
+                    {
+                        wingsuit_listen.prewarm_frame();
+                    }
+                }) as crate::wingsuit_voice::VoiceNotify
+            }),
+            on_early_speech: prewarm_screen.then(|| {
+                Arc::new(move || {
+                    wingsuit_early.prewarm_frame();
+                }) as crate::wingsuit_voice::VoiceNotify
+            }),
+            on_final,
+        })
+    }
+
+    pub fn stop_wingsuit_voice(&self) {
+        self.wingsuit_voice.stop();
+    }
+
+    pub fn cancel_wingsuit_voice(&self) {
+        self.wingsuit_voice.cancel();
+    }
+
+    /// Background pre-warm for local Wingsuit STT (`streaming-zipformer` + `parakeet`)
+    /// so clicking "Tap to talk" starts listening in <100 ms instead of cold-loading ~6.8 s.
+    pub fn prewarm_wingsuit_voice(&self) {
+        if automater_wingsuit_core::session::available() { return; }
+        let settings = self.current_settings();
+        let models_dir = self.models_dir(&settings);
+        // Pre-warm Kokoro TTS in parallel on its own worker so spoken replies start in ~680ms
+        // instead of waiting ~3.5s for cold model load after the AI finishes answering.
+        if voice_ready(&models_dir) {
+            self.speech
+                .prewarm(models_dir.join(KOKORO_TTS_MODEL_ID), settings.talk_back_voice.clone());
+        }
+        if !models_state(&models_dir).ready {
+            return;
+        }
+        self.engine.keep_up(true);
+        // Warm Parakeet first (~190ms warm transcription) so zero-key voice is crisp immediately.
+        let final_dir = models_dir.join(automater_voice_models::DEFAULT_STT_MODEL_ID);
+        let provider = self
+            .calibration
+            .provider(settings.engine_provider, &self.choice_key(&models_dir));
+        let reply = self.engine.request(serde_json::json!({
+            "action": "warm",
+            "modelDir": final_dir.to_string_lossy(),
+            "provider": provider.as_str(),
+        }));
+        self.calibration.settle(
+            settings.engine_provider,
+            &self.choice_key(&models_dir),
+            provider,
+            reply.as_ref(),
+        );
+        let stream_dir = models_dir.join(automater_voice_models::STREAMING_STT_MODEL_ID);
+        if let Ok(res) = self.engine.request(serde_json::json!({
+            "action": "stream-start",
+            "modelDir": stream_dir.to_string_lossy(),
+        })) {
+            if let Some(sid) = res["sessionId"].as_str() {
+                let _ = self.engine.request(serde_json::json!({
+                    "action": "stream-stop",
+                    "sessionId": sid,
+                }));
+            }
+        }
+    }
+
+    /// Plays a subtle 40 ms audio acknowledgment blip right when Wingsuit accepts
+    /// a voice utterance and starts working (only when spoken replies and audio alerts are enabled).
+    pub fn play_wingsuit_ack(&self) {
+        if !self.wingsuit.speak_replies_enabled() || !self.current_settings().audio_alerts {
+            return;
+        }
+        self.speech.play_ack_cue();
+    }
+
+    /// Plays a subtle synthesized alert earcon when `settings.audio_alerts` is enabled.
+    pub fn play_alert_cue(&self, cue: crate::speech::AlertCue) {
+        if !self.current_settings().audio_alerts {
+            return;
+        }
+        self.speech.play_alert_cue(cue);
+    }
+
+    /// Polls Watchtower with opt-in Jev Seat 3 filtering and plays `AlertCue::NeedsYou`
+    /// whenever the number of sessions needing attention increases, and once for each
+    /// question a hook still waits with. `force` reads all chat folders again instead of
+    /// only what may have changed.
+    pub fn poll_watchtower(&self, force: bool) -> bool {
+        let asks = self.wingsuit.answers.waiting();
+        let before = self.wingsuit.attention_count(&asks);
+        let jev_enabled = self.current_settings().jev_enabled;
+        let changed = self.wingsuit.poll_watchtower_with_jev(jev_enabled, force);
+        if self.is_news(&asks) || self.wingsuit.attention_count(&asks) > before {
+            self.play_alert_cue(crate::speech::AlertCue::NeedsYou);
+        }
+        changed
+    }
+
+    /// Speaks a short Wingsuit answer aloud via Mini's local Kokoro voice when
+    /// spoken replies are enabled and the voice model is installed.
+    /// Splits multi-sentence answers so sentence 1 starts playing immediately.
+    pub fn speak_wingsuit_reply(&self, text: &str) {
+        if !self.wingsuit.speak_replies_enabled() {
+            return;
+        }
+        let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let settings = self.current_settings();
+        let models_dir = self.models_dir(&settings);
+        if !voice_ready(&models_dir) {
+            return;
+        }
+        let capped: String = cleaned.chars().take(320).collect();
+        let model_dir = models_dir.join(KOKORO_TTS_MODEL_ID);
+        for chunk in split_speech_sentences(&capped) {
+            self.speech.say(Line {
+                text: chunk,
+                voice: settings.talk_back_voice.clone(),
+                volume: 1.0,
+                model_dir: model_dir.clone(),
+            });
+        }
+    }
+
+    /// One key change from the hotkey worker, routed by `settings.default_hotkey_action`.
+    pub fn handle_hotkey(
+        &self,
+        key: KeyEvent,
+        notify: Notify,
+        on_wingsuit_final: Option<crate::wingsuit_voice::VoiceFinal>,
+    ) -> HotkeyDispatch {
+        let settings = self.current_settings();
+        let mode = settings.hotkey_mode;
+        match settings.default_hotkey_action {
+            DefaultHotkeyAction::Dictate => {
+                match hotkey::press_action(mode, key.state, self.dictation.view().phase) {
+                    Some(Press::Start) => {
+                        if let Err(code) = self.begin_take(Arc::clone(&notify), Origin::Hotkey { target: key.target }) {
+                            eprintln!("[mini] hotkey: no take: {code}");
+                            self.dictation.show_refusal(&code);
+                            notify();
+                        }
+                        HotkeyDispatch::Dictate
+                    }
+                    Some(Press::Stop) => {
+                        self.stop_take();
+                        HotkeyDispatch::Dictate
+                    }
+                    None => HotkeyDispatch::None,
                 }
             }
-            Some(Press::Stop) => self.stop_take(),
-            None => {}
+            DefaultHotkeyAction::Control => {
+                let voice_phase = match self.wingsuit_voice.snapshot().phase {
+                    crate::wingsuit_voice::WingsuitVoicePhase::Listening => DictationPhase::Listening,
+                    crate::wingsuit_voice::WingsuitVoicePhase::Transcribing => DictationPhase::Transcribing,
+                    crate::wingsuit_voice::WingsuitVoicePhase::Idle => DictationPhase::Idle,
+                };
+                match hotkey::press_action(mode, key.state, voice_phase) {
+                    Some(Press::Start) => {
+                        if let Some(target) = key.target {
+                            self.record_foreground(
+                                paste::ForegroundObservation::External(target),
+                                Instant::now(),
+                            );
+                        }
+                        let on_final = on_wingsuit_final
+                            .or_else(|| lock(&self.on_wingsuit_voice_route).clone())
+                            .unwrap_or_else(|| Arc::new(|_| {}));
+                        if let Err(code) = self.start_wingsuit_voice(false, Arc::clone(&notify), on_final) {
+                            eprintln!("[mini] hotkey: no control voice: {code}");
+                        }
+                        notify();
+                        HotkeyDispatch::ControlStart
+                    }
+                    Some(Press::Stop) => {
+                        self.stop_wingsuit_voice();
+                        HotkeyDispatch::ControlStop
+                    }
+                    None => HotkeyDispatch::None,
+                }
+            }
+            DefaultHotkeyAction::Search => {
+                match hotkey::press_action(mode, key.state, DictationPhase::Idle) {
+                    Some(Press::Start) => {
+                        if let Some(target) = key.target {
+                            self.record_foreground(
+                                paste::ForegroundObservation::External(target),
+                                Instant::now(),
+                            );
+                        }
+                        HotkeyDispatch::Search
+                    }
+                    Some(Press::Stop) | None => HotkeyDispatch::None,
+                }
+            }
         }
+    }
+
+    /// One key change from the hotkey worker, in the order the keys came.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn on_key(&self, key: KeyEvent, notify: Notify) {
+        let _ = self.handle_hotkey(key, notify, None);
     }
 
     /// The 2 s owner poll, and start-up: arms the hotkey while the seat is
     /// free or Mini's, disarms it (and stops the heartbeat) while another live
-    /// app owns it, stands aside while Lite or Desktop runs, and keeps the
+    /// app owns it, stands aside while Lite or Desktop runs (unless
+    /// `always_own_shortcut` or manual `take_over` is active), and keeps the
     /// engine warm while armed. True when it armed or disarmed.
     pub fn poll_seat(&self) -> bool {
+        let session_changed = automater_wingsuit_core::session::refresh(
+            self.wingsuit.disclosure_accepted()
+                && self.wingsuit.target_scope() == crate::wingsuit::TargetScopeKind::Screen,
+        );
+        if automater_wingsuit_core::session::microphone_lost() {
+            self.cancel_take();
+            self.cancel_wingsuit_voice();
+            self.wingsuit_live.stop();
+        }
         let _arming = self.arming.lock().unwrap_or_else(PoisonError::into_inner);
+        let always_own = self.current_settings().always_own_shortcut;
         let owner = self.seat.owner_at(&self.shared);
         let armed = self.hotkey.is_armed();
-        let outranked = self.outranked_by(owner.as_ref().ok().copied());
+        let outranked = if always_own {
+            None
+        } else {
+            self.outranked_by(owner.as_ref().ok().copied())
+        };
         let acted = match (owner, outranked) {
             (Ok(DictationOwner::ThisApp | DictationOwner::None), Some(app)) => self.stand_aside(app),
             (Ok(DictationOwner::ThisApp), None) if armed => {
@@ -585,6 +1459,28 @@ impl MiniHost {
                 false
             }
             (Ok(DictationOwner::ThisApp | DictationOwner::None), None) => self.arm_hotkey().is_ok(),
+            (Ok(DictationOwner::Foreign | DictationOwner::Ambiguous), None) if always_own => {
+                // User opted into Mini always owning the shortcut: reclaim from Lite/Desktop
+                // automatically across restarts so Lite steps aside immediately.
+                self.wingsuit.set_always_own_seat(true);
+                match self.seat.take_over_at(&self.shared, hotkey::TAKE_OVER_REASON) {
+                    Ok(_) => {
+                        *lock(&self.rank) = Rank { kept: true, ..Rank::default() };
+                        if armed {
+                            self.hotkey.recheck_shared();
+                            false
+                        } else {
+                            hotkey::parse(&self.current_settings().hotkey)
+                                .and_then(|shortcut| self.hotkey.arm(shortcut))
+                                .is_ok()
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[mini] hotkey: always-own take over failed: {error}");
+                        false
+                    }
+                }
+            }
             _ if armed => {
                 self.hotkey.disarm();
                 self.seat.stop_heartbeat();
@@ -600,7 +1496,7 @@ impl MiniHost {
             }
         };
         self.keep_warm();
-        acted
+        acted || session_changed
     }
 
     /// The higher-ranked app Mini stands aside for now, if any. Another live
@@ -663,6 +1559,9 @@ impl MiniHost {
     /// The seat as the window shows it: while Mini leaves a free seat to Lite
     /// or Desktop, the standing-by board names that app.
     pub fn owner_state(&self) -> OwnerState {
+        if automater_wingsuit_core::session::available() {
+            return OwnerState { owner: Owner::None, owner_label: Some("Automater Core".into()), can_take_over: false };
+        }
         let state = owner_state(&self.seat, &self.shared);
         match lock(&self.rank).waiting {
             Some((_, app)) if state.owner == Owner::None => OwnerState {
@@ -688,6 +1587,15 @@ impl MiniHost {
     /// the idle stop is back and the next arm warms again. The poll and Take
     /// over call this, and never wait for the pre-warm.
     fn keep_warm(&self) {
+        if automater_wingsuit_core::session::available() {
+            self.engine.keep_up(false);
+            if !self.wingsuit_voice.is_busy() && !self.dictation.is_busy() {
+                self.release_engine();
+                self.speech.release_local_worker();
+            }
+            self.warmup.forget();
+            return;
+        }
         self.engine.keep_up(self.hotkey.is_armed());
         if !self.hotkey.is_armed() {
             self.warmup.forget();
@@ -751,13 +1659,15 @@ impl MiniHost {
 
     /// Take over (the HandledByLite board): writes Mini's lock whoever holds
     /// the seat, as Lite's manual takeover does, heartbeats it, arms the
-    /// hotkey. Mini then stands aside for no one for the rest of this run.
+    /// hotkey, and claims the Wingsuit seat too. Mini then stands aside for no
+    /// one for the rest of this run.
     pub fn take_over(&self) -> Result<(), String> {
         let _arming = self.arming.lock().unwrap_or_else(PoisonError::into_inner);
         self.seat.take_over_at(&self.shared, hotkey::TAKE_OVER_REASON).map_err(|error| {
             eprintln!("[mini] hotkey: take over failed: {error}");
             "seat_unavailable".to_string()
         })?;
+        let _ = self.wingsuit.take_over_seat();
         *lock(&self.rank) = Rank { kept: true, ..Rank::default() };
         let armed = self.hotkey.arm(hotkey::parse(&self.current_settings().hotkey)?);
         self.keep_warm();
@@ -769,12 +1679,24 @@ impl MiniHost {
     /// nothing (`hotkey_unavailable`).
     pub fn set_settings(&self, patch: SettingsPatch) -> Result<(), String> {
         let _arming = self.arming.lock().unwrap_or_else(PoisonError::into_inner);
+        let receiver_patched = patch.summary_receiver.is_some();
+        let always_own_patched = patch.always_own_shortcut;
         let current = self.current_settings();
         let next = settings::apply(&current, patch)?;
         let rebound = next.hotkey != current.hotkey;
         let provider_changed = next.engine_provider != current.engine_provider;
         if rebound {
             self.hotkey.rebind(hotkey::parse(&next.hotkey)?)?;
+        }
+        if receiver_patched {
+            if let Err(error) = speak::write_receiver_preference(&self.automater_home, &next.summary_receiver) {
+                if rebound {
+                    if let Ok(old) = hotkey::parse(&current.hotkey) {
+                        let _ = self.hotkey.rebind(old);
+                    }
+                }
+                return Err(error);
+            }
         }
         let saved = settings::save(&settings::settings_path(&self.app_data_dir), &next);
         if let Err(error) = saved {
@@ -786,15 +1708,53 @@ impl MiniHost {
             return Err(format!("settings_not_saved: {error}"));
         }
         self.corrections.set_enabled(next.correction_learning);
+        self.wingsuit.set_jev_enabled(next.jev_enabled);
         let picks_changed = next.usage_providers != current.usage_providers;
+        let hotkey_str = next.hotkey.clone();
         *self.settings.lock().map_err(|_| "settings_unavailable".to_string())? = next;
+        if let Some(always_own) = always_own_patched {
+            let _ = automater_wingsuit_core::write_shortcut_owner_preference(
+                &self.shared.write_dir,
+                if always_own { "mini" } else { "auto" },
+            );
+            self.wingsuit.set_always_own_seat(always_own);
+            if always_own {
+                *lock(&self.rank) = Rank { kept: true, ..Rank::default() };
+                if self.seat.take_over_at(&self.shared, hotkey::TAKE_OVER_REASON).is_ok() {
+                    if let Ok(shortcut) = hotkey::parse(&hotkey_str) {
+                        let _ = self.hotkey.arm(shortcut);
+                    }
+                }
+                self.keep_warm();
+            } else {
+                lock(&self.rank).kept = false;
+            }
+        }
         // Away from `auto` and back measures again: the saved choice goes too.
         if provider_changed {
             self.calibration.forget();
         }
         drop(_arming);
         if picks_changed {
-            lock(&self.usage).mark_due();
+            let mut usage = lock(&self.usage);
+            usage.mark_due();
+            usage::cache_rings(&self.app_data_dir, &[]);
+        }
+        Ok(())
+    }
+
+    /// Saves or clears a Wingsuit BYOK API key. Saving a TypeSafe Jev key
+    /// automatically turns the `jevEnabled` feature flag on; clearing it turns
+    /// the flag off. Users can still manually toggle `jevEnabled` afterwards.
+    pub fn set_wingsuit_api_key(&self, vendor: &str, api_key: &str) -> Result<(), String> {
+        self.wingsuit.set_api_key(vendor, api_key)?;
+        if matches!(vendor.trim().to_ascii_lowercase().as_str(), "typesafe" | "jev") {
+            let enabled = !api_key.trim().is_empty();
+            self.update_settings(|s| {
+                s.jev_enabled = enabled;
+                s.jev_manually_disabled = false;
+            })?;
+            self.wingsuit.set_jev_enabled(enabled);
         }
         Ok(())
     }
@@ -837,7 +1797,13 @@ impl MiniHost {
             &last.readings,
             lite_running,
         );
-        lock(&self.usage).store(now, next)
+        let mut poller = lock(&self.usage);
+        // The user can change providers while the HTTP requests are in flight.
+        if self.current_settings().usage_providers != picks {
+            return false;
+        }
+        usage::cache_rings(&self.app_data_dir, &next.readings);
+        poller.store(now, next)
     }
 
     /// Incrementally refresh the shared local Core-5 chat index when due.
@@ -852,6 +1818,254 @@ impl MiniHost {
             return false;
         }
         self.chats.refresh(force).unwrap_or(false)
+    }
+
+    /// Refreshes Mini's public live Model Speeds cache (15-min TTL) ONLY when
+    /// `official && !wingsuit.is_local_only()`. Never touches the network in
+    /// Community builds or local-only mode, and never holds a lock across HTTP.
+    pub fn poll_model_speeds(&self, force: bool) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        let local_only = self.wingsuit.is_local_only();
+        if !self.official || local_only {
+            return lock(&self.model_speeds).clear();
+        }
+        let now = (self.clock)();
+        let due = force || lock(&self.model_speeds).due(now);
+        if !due {
+            return false;
+        }
+        let fetched = model_speeds::fetch_model_speeds(
+            self.official,
+            local_only,
+            self.public_feed_http.as_ref(),
+            &self.version,
+            now,
+        );
+        let mut poller = lock(&self.model_speeds);
+        if !self.official || self.wingsuit.is_local_only() {
+            return poller.clear();
+        }
+        match fetched {
+            Some(rows) => poller.store(now, rows),
+            None => false,
+        }
+    }
+
+    /// Forces a fresh news refresh (Lite's local cache + optional public news
+    /// fallback/supplement when `official && !local_only`).
+    pub fn refresh_news(&self) -> bool {
+        self.poll_ticker_inner(true, true)
+    }
+
+    /// Refreshes Mini's ambient ticker cache (newest dictation preview + read-only
+    /// local Automater AI News cache, supplemented by public news ONLY when
+    /// `official && !wingsuit.is_local_only()`). Never blocks dictation and
+    /// strictly makes zero network calls in Community builds or local-only mode.
+    pub fn poll_ticker(&self, force: bool) -> bool {
+        self.poll_ticker_inner(force, false)
+    }
+
+    fn poll_ticker_inner(&self, force: bool, force_public_news: bool) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        let now = (self.clock)();
+        let rev = self.activity.revision();
+        let (need_take, need_news) = {
+            let cache = lock(&self.ticker);
+            let need_take = force || cache.last_take_revision != Some(rev);
+            let need_news = force
+                || force_public_news
+                || cache.news_checked_at.map_or(true, |checked| {
+                    now.duration_since(checked).map_or(true, |elapsed| elapsed >= NEWS_REFRESH_INTERVAL)
+                });
+            (need_take, need_news)
+        };
+        if !need_take && !need_news {
+            return false;
+        }
+
+        let latest_take = need_take.then(|| self.activity.recent_takes(1).into_iter().next());
+        let headlines = need_news.then(|| {
+            let local = self.scan_local_news_cache(now);
+            let local_only = self.wingsuit.is_local_only();
+            if !self.official || local_only {
+                lock(&self.public_news).clear();
+                return local;
+            }
+            let should_fetch_public = force_public_news
+                || (local.len() < model_speeds::MAX_PUBLIC_NEWS_ITEMS
+                    && lock(&self.public_news).due(now));
+            if should_fetch_public {
+                if let Some(fetched) = model_speeds::fetch_public_news(
+                    self.official,
+                    local_only,
+                    self.public_feed_http.as_ref(),
+                    &self.version,
+                    now,
+                ) {
+                    if self.official && !self.wingsuit.is_local_only() {
+                        lock(&self.public_news).store(now, fetched);
+                    }
+                }
+            }
+            let public = lock(&self.public_news).snapshot();
+            model_speeds::merge_news_headlines(local, public)
+        });
+
+        let mut cache = lock(&self.ticker);
+        let mut changed = false;
+        if let Some(take) = latest_take {
+            let next_preview = take.as_ref().map(|t| compact_preview(&t.text, 120));
+            let next_id = take.as_ref().map(|t| t.id.clone());
+            let next_at = take.as_ref().map(|t| t.at.clone());
+            if cache.last_take_preview != next_preview
+                || cache.last_take_id != next_id
+                || cache.last_take_at != next_at
+            {
+                cache.last_take_preview = next_preview;
+                cache.last_take_id = next_id;
+                cache.last_take_at = next_at;
+                changed = true;
+            }
+            cache.last_take_revision = Some(rev);
+        }
+        if let Some(next_news) = headlines {
+            cache.news_checked_at = Some(now);
+            if cache.news_headlines != next_news {
+                cache.news_headlines = next_news;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Lazily refreshes the cached 3-state Automater Lite presence (every 30 s,
+    /// never during active dictation). Returns true when the state changed.
+    pub fn poll_lite_presence(&self, force: bool) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        let now = (self.clock)();
+        let due = {
+            let cache = lock(&self.lite_presence);
+            force
+                || cache.checked_at.map_or(true, |checked| {
+                    now.duration_since(checked)
+                        .map_or(true, |elapsed| elapsed >= LITE_PRESENCE_REFRESH_INTERVAL)
+                })
+        };
+        if !due {
+            return false;
+        }
+        let wake_shared_dir = self
+            .shared
+            .read_dirs
+            .iter()
+            .find(|dir| dir.join(presence::LITE_APP_WAKE_FILE).is_file())
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.shared.write_dir);
+        let next_lite = if self.probe_os_lite {
+            presence::detect_lite_install(&self.automater_home, wake_shared_dir, now)
+        } else {
+            presence::detect_lite_install_with_os(&self.automater_home, wake_shared_dir, now, false)
+        };
+        let desktop_heartbeat = self.shared.read_path(presence::DESKTOP_HEARTBEAT_FILE);
+        let desktop_wake_dir = self
+            .shared
+            .read_dirs
+            .iter()
+            .find(|dir| dir.join(presence::DESKTOP_APP_WAKE_FILE).is_file())
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.shared.write_dir);
+        let next_desktop = if self.probe_os_lite {
+            presence::detect_desktop_install(desktop_wake_dir, &desktop_heartbeat, now)
+        } else {
+            presence::detect_desktop_install_with_os(desktop_wake_dir, &desktop_heartbeat, now, false)
+        };
+        let core_daemon_dir = self
+            .shared
+            .read_dirs
+            .iter()
+            .find(|dir| dir.join(presence::CORE_DAEMON_FILE).is_file())
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.shared.write_dir);
+        let next_core = presence::detect_core_presence(core_daemon_dir, wake_shared_dir, self.probe_os_lite);
+        let mut cache = lock(&self.lite_presence);
+        cache.checked_at = Some(now);
+        let mut changed = false;
+        if cache.value != next_lite {
+            cache.value = next_lite;
+            changed = true;
+        }
+        if cache.desktop != next_desktop {
+            cache.desktop = next_desktop;
+            changed = true;
+        }
+        if cache.core != next_core {
+            cache.core = next_core;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Passively caches the foreground non-Mini window target and its classified
+    /// app context (zero screenshots; expires after 15 s and clears immediately
+    /// when an unusable/unavailable window takes focus).
+    pub fn poll_active_app(&self) -> bool {
+        let take_busy = matches!(
+            self.dictation.view().phase,
+            DictationPhase::Listening | DictationPhase::Transcribing
+        );
+        if take_busy {
+            return false;
+        }
+        self.capture_foreground_now()
+    }
+
+    /// Returns the trusted `https://` URL for a cached ambient news headline by index.
+    pub fn ticker_news_url(&self, index: usize) -> Option<String> {
+        lock(&self.ticker)
+            .news_headlines
+            .get(index)
+            .and_then(|item| item.url.clone())
+            .filter(|url| url.starts_with("https://"))
+    }
+
+    fn scan_local_news_cache(&self, now: SystemTime) -> Vec<TickerNewsItem> {
+        let candidates = [
+            self.shared.read_path("ai-news.json"),
+            self.shared.read_path("news-feed.json"),
+            self.automater_home.join("ai-news.json"),
+            self.automater_home.join("cache").join("ai-news.json"),
+            self.automater_home.join("cache").join("news-feed.json"),
+        ];
+        for path in candidates {
+            let Ok(meta) = fs::metadata(&path) else { continue };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_NEWS_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let parsed = parse_cached_news_headlines(&bytes, now);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        Vec::new()
     }
 
     /// Talk back on or off, saved. On opens the speak endpoint first, so a
@@ -887,7 +2101,45 @@ impl MiniHost {
     pub fn stop_talk_back(&self) {
         lock(&self.speak).take();
         self.speech.clear();
+        *lock(&self.agent_speech) = None;
         self.voice_download.pause();
+    }
+
+    /// Updates `MiniState.agent_speech` from live speech playback captions.
+    pub fn update_agent_speech(&self, caption: &crate::speech::Caption<'_>, generation: u64) {
+        if generation != self.activity.agent_generation() {
+            return;
+        }
+        let mut slot = lock(&self.agent_speech);
+        match caption {
+            crate::speech::Caption::Playing { text, duration_ms, kind } => {
+                *slot = Some(AgentSpeechCaption {
+                    text: compact_preview(text, 160),
+                    duration_ms: Some(*duration_ms),
+                    kind: Some(*kind),
+                });
+            }
+            crate::speech::Caption::Finished { .. } => {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Immediately silences active/queued talk-back audio, clears `agent_speech`,
+    /// and returns any bar `'agent'` content back to `'home'`.
+    pub fn stop_talkback(&self) {
+        self.speech.clear();
+        *lock(&self.agent_speech) = None;
+        let mut bar = lock(&self.bar);
+        if let Some(state) = bar.as_mut() {
+            if state.content == crate::bar::Content::Agent {
+                state.content = crate::bar::Content::Home;
+                state.stage = crate::bar::BarStage::Press;
+                state.countdown = None;
+                state.fading = false;
+                state.agent = None;
+            }
+        }
     }
 
     fn open_speak(&self) -> Result<(), String> {
@@ -918,6 +2170,14 @@ impl MiniHost {
             if !voice_ready(&models_dir) {
                 return Err("voice_missing");
             }
+            if current.audio_alerts {
+                let cue = if line.kind == speak::NoticeKind::NeedsYou {
+                    crate::speech::AlertCue::NeedsYou
+                } else {
+                    crate::speech::AlertCue::Summary
+                };
+                speech.play_alert_cue(cue);
+            }
             speech.say_agent(Line {
                 text: line.text,
                 voice: line.voice.filter(|voice| settings::voice_is_valid(voice)).unwrap_or(current.talk_back_voice),
@@ -928,18 +2188,22 @@ impl MiniHost {
         })
     }
 
+    pub fn observe_wingsuit_voice_route(&self, notify: impl Fn(String) + Send + Sync + 'static) {
+        *lock(&self.on_wingsuit_voice_route) = Some(Arc::new(notify));
+    }
+
     pub fn observe_agent_playback(&self, notify: impl Fn(&AgentLine, u64) + Send + Sync + 'static) {
         let activity = Arc::clone(&self.activity);
         self.speech.on_played(Arc::new(move |line, duration_ms, generation| {
             if generation != activity.agent_generation() {
                 return;
             }
-            let now = time::OffsetDateTime::now_utc();
+            let now = automater_std::time::OffsetDateTime::now_utc();
             let id = speak::random_hex(16).unwrap_or_else(|_| now.unix_timestamp_nanos().to_string());
             let entry = AgentLine {
                 id,
                 text: line.text,
-                at: now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+                at: now.format(&automater_std::time::format_description::well_known::Rfc3339).unwrap_or_default(),
                 voice: line.voice,
                 duration_ms,
                 volume: line.volume,
@@ -977,6 +2241,33 @@ impl MiniHost {
         self.update_settings(|settings| settings.talk_back_voice = voice.to_string())
     }
 
+    /// Persists the user's dragged desktop position for Mini's floating bar.
+    pub fn set_window_position(&self, pos: Option<settings::WindowPosition>) -> Result<(), String> {
+        if self.current_settings().window_position == pos {
+            return Ok(());
+        }
+        self.update_settings(|settings| settings.window_position = pos)
+    }
+
+    /// Atomically persists the user's horizontally resized bar width and resulting desktop position.
+    pub fn set_bar_width_and_position(
+        &self,
+        bar_width: Option<u32>,
+        pos: Option<settings::WindowPosition>,
+    ) -> Result<(), String> {
+        let clamped = bar_width.map(settings::clamp_user_bar_width);
+        let cur = self.current_settings();
+        if cur.bar_width == clamped && cur.window_position == pos {
+            return Ok(());
+        }
+        self.update_settings(|settings| {
+            settings.bar_width = clamped;
+            if let Some(wp) = pos {
+                settings.window_position = Some(wp);
+            }
+        })
+    }
+
     /// Saves a change the Settings patch cannot make, serialized with
     /// [`MiniHost::set_settings`] so neither overwrites the other.
     fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
@@ -990,10 +2281,14 @@ impl MiniHost {
     }
 
     pub fn current_settings(&self) -> Settings {
-        self.settings
+        let mut settings = self.settings
             .lock()
             .map(|settings| settings.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if speak::receiver_path(&self.automater_home).is_file() {
+            settings.summary_receiver = speak::read_receiver_preference(&self.automater_home);
+        }
+        settings
     }
 
     pub fn models_dir(&self, settings: &Settings) -> PathBuf {
@@ -1022,9 +2317,67 @@ impl MiniHost {
     pub fn snapshot(&self) -> MiniState {
         let settings = self.current_settings();
         let take = self.dictation.view();
+        let rev = self.activity.revision();
+        let needs_recent = {
+            let cache = lock(&self.ticker);
+            cache.recent_takes_revision != Some(rev)
+        };
+        let refreshed_recent = needs_recent.then(|| self.activity.recent_takes(RECENT_TAKES_SNAPSHOT_LIMIT));
+        let (last_take_preview, last_take_id, last_take_at, recent_takes, news_headlines) = {
+            let mut cache = lock(&self.ticker);
+            if let Some(takes) = refreshed_recent {
+                let (next_preview, next_id, next_at) = match takes.first() {
+                    Some(newest) => (
+                        Some(compact_preview(&newest.text, 120)),
+                        Some(newest.id.clone()),
+                        Some(newest.at.clone()),
+                    ),
+                    None => (None, None, None),
+                };
+                cache.recent_takes = takes;
+                cache.recent_takes_revision = Some(rev);
+                cache.last_take_preview = next_preview;
+                cache.last_take_id = next_id;
+                cache.last_take_at = next_at;
+                cache.last_take_revision = Some(rev);
+            }
+            let (preview, id, at) = if let Some(ref result) = take.last_result {
+                (
+                    Some(compact_preview(&result.text, 120)),
+                    Some(result.id.clone()),
+                    Some(result.at.clone()),
+                )
+            } else {
+                (
+                    cache.last_take_preview.clone(),
+                    cache.last_take_id.clone(),
+                    cache.last_take_at.clone(),
+                )
+            };
+            (preview, id, at, cache.recent_takes.clone(), cache.news_headlines.clone())
+        };
+        let (lite_presence, desktop_presence, core_presence) = {
+            let cache = lock(&self.lite_presence);
+            (cache.value, cache.desktop, cache.core.clone())
+        };
+        let active_app = if settings.app_context_enabled {
+            lock(&self.active_app).clone()
+        } else {
+            None
+        };
+        let effective_lens = effective_lens_for(&settings, active_app.as_ref());
+        let jev_enabled = settings.jev_enabled;
+        let wingsuit_snap = self
+            .wingsuit
+            .snapshot_with_voice_and_jev(self.wingsuit_voice.snapshot(), jev_enabled);
+        let model_speeds = if self.official && !wingsuit_snap.local_only {
+            lock(&self.model_speeds).snapshot()
+        } else {
+            Vec::new()
+        };
         MiniState {
             version: self.version.clone(),
-            official: cfg!(feature = "official"),
+            official: self.official,
             updates_available: cfg!(all(windows, feature = "private-updater")),
             phase: take.phase,
             live_text: take.live_text,
@@ -1038,6 +2391,7 @@ impl MiniHost {
             talk_back: TalkBackState {
                 voice_model: self.voice_model_state(&settings),
                 projects: self.hook_projects(&settings),
+                codex_answers: self.codex_answers(),
                 ..talk_back_state(&settings, self.endpoint_state())
             },
             hotkey_state: self.hotkey.status(hotkey::parse(&settings.hotkey).ok()),
@@ -1047,11 +2401,197 @@ impl MiniHost {
             mics: self.mics.lock().map(|mics| mics.clone()).unwrap_or_default(),
             platform: Platform::current(),
             bar: lock(&self.bar).clone(),
-            activity_revision: self.activity.revision(),
+            activity_revision: rev,
             usage: lock(&self.usage).snapshot(),
             chats: self.chats.summary(),
+            wingsuit: wingsuit_snap,
+            last_take_preview,
+            last_take_id,
+            last_take_at,
+            recent_takes,
+            news_headlines,
+            model_speeds,
+            lite_presence,
+            desktop_presence,
+            core_presence,
+            active_app,
+            pad_capture_armed: self.pad_capture_armed(),
+            private_mode: self.private_mode(),
+            effective_lens,
+            last_latency: take.last_latency,
+            agent_speech: lock(&self.agent_speech).clone(),
+            shortcut_status: *lock(&self.shortcut_status),
         }
     }
+}
+
+fn codex_not_changed(_: String) -> String {
+    "codex_hooks_not_changed".into()
+}
+
+/// Pure resolver: returns the saved per-app profile lens when `app_context_enabled`
+/// is on and the active app matches a saved profile, else `settings.voice_lens`.
+pub fn effective_lens_for(
+    settings: &Settings,
+    active_app: Option<&ActiveAppContext>,
+) -> VoiceLens {
+    if settings.app_context_enabled {
+        if let Some(app) = active_app {
+            if let Some(key) = settings::normalize_app_profile_key(&app.process) {
+                if let Some(&lens) = settings.app_voice_profiles.get(&key) {
+                    return lens;
+                }
+            }
+        }
+    }
+    settings.voice_lens
+}
+
+fn append_note_to_settings(
+    settings_cell: &Mutex<Settings>,
+    app_data_dir: &Path,
+    text: &str,
+) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut current = lock(settings_cell);
+    let combined = if current.note.is_empty() {
+        trimmed.to_owned()
+    } else if current.note.ends_with('\n') {
+        format!("{}{}", current.note, trimmed)
+    } else {
+        format!("{}\n{}", current.note, trimmed)
+    };
+    if combined.len() > settings::MAX_NOTE_BYTES {
+        return Err("note_too_large".into());
+    }
+    let mut next = current.clone();
+    next.note = combined;
+    settings::save(&settings::settings_path(app_data_dir), &next)
+        .map_err(|error| format!("settings_not_saved: {error}"))?;
+    *current = next;
+    Ok(())
+}
+
+fn compact_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn format_news_age(published_raw: &str, now: SystemTime) -> Option<String> {
+    let published = automater_std::time::OffsetDateTime::parse(
+        published_raw.trim(),
+        &automater_std::time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    let now_dt = automater_std::time::OffsetDateTime::from(now);
+    let secs = (now_dt - published).whole_seconds();
+    if secs < 60 {
+        Some("now".to_string())
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else if secs < 86_400 {
+        Some(format!("{}h", secs / 3600))
+    } else {
+        Some(format!("{}d", secs / 86_400))
+    }
+}
+
+pub(crate) fn parse_cached_news_headlines(bytes: &[u8], now: SystemTime) -> Vec<TickerNewsItem> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let items = val
+        .get("articles")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("items").and_then(|v| v.as_array()))
+        .or_else(|| val.get("stories").and_then(|v| v.as_array()))
+        .or_else(|| {
+            val.get("feed")
+                .and_then(|f| f.get("items").or_else(|| f.get("stories")))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| val.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_TICKER_HEADLINES));
+    for item in items {
+        if out.len() >= MAX_TICKER_HEADLINES {
+            break;
+        }
+        let Some(raw_title) = item
+            .get("title")
+            .or_else(|| item.get("headline"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let title = compact_preview(raw_title, 120);
+        if title.is_empty() {
+            continue;
+        }
+        let raw_source = item
+            .get("source")
+            .or_else(|| item.get("sourceName"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("author").and_then(|a| a.get("name")).and_then(|v| v.as_str()))
+            .or_else(|| {
+                item.get("_automater")
+                    .and_then(|a| a.get("source_name"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("AI News");
+        let source = compact_preview(raw_source, 40);
+        let url = item
+            .get("url")
+            .or_else(|| item.get("external_url"))
+            .or_else(|| item.get("link"))
+            .and_then(|v| v.as_str())
+            .and_then(model_speeds::validate_https_url);
+        let age_label = item
+            .get("publishedAt")
+            .or_else(|| item.get("published_at"))
+            .or_else(|| item.get("date_published"))
+            .and_then(|v| v.as_str())
+            .and_then(|raw| format_news_age(raw, now));
+        out.push(TickerNewsItem {
+            title,
+            source: if source.is_empty() { "AI News".to_string() } else { source },
+            url,
+            age_label,
+        });
+    }
+    out
+}
+
+fn split_speech_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        cur.push(ch);
+        let at_end = idx + 1 == chars.len();
+        let next_space = chars.get(idx + 1).is_some_and(|c| c.is_whitespace());
+        if (matches!(ch, '.' | '!' | '?') && (at_end || next_space)) || at_end {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.trim().to_string());
+    }
+    out
 }
 
 fn no_worker() -> engine::EngineConfig {
@@ -1249,6 +2789,7 @@ pub fn talk_back_state(settings: &Settings, endpoint: EndpointState) -> TalkBack
         voices: KOKORO_VOICE_IDS.iter().map(|id| id.to_string()).collect(),
         endpoint,
         projects: Vec::new(),
+        codex_answers: None,
         voice_model: VoiceModelState { state: FileState::Missing, total_bytes: 0, done_bytes: 0 },
     }
 }
@@ -1257,6 +2798,7 @@ pub fn talk_back_state(settings: &Settings, endpoint: EndpointState) -> TalkBack
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        answers,
         hotkey::tests::FakeRegistrar,
         paths::tests::Scratch,
         presence::tests::{write_desktop, write_lite},
@@ -1447,8 +2989,8 @@ pub(crate) mod tests {
     /// Another app's lock under a live pid (this process), or a dead one.
     pub(crate) fn foreign_lock(shared: &Path, pid: u32) -> Vec<u8> {
         fs::create_dir_all(shared).expect("shared");
-        let now = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
+        let now = automater_std::time::OffsetDateTime::now_utc()
+            .format(&automater_std::time::format_description::well_known::Rfc3339)
             .expect("now");
         let raw = serde_json::to_vec(&serde_json::json!({
             "version": 1, "appId": "example.other-app", "ownerLabel": "Automater Lite",
@@ -1914,6 +3456,8 @@ pub(crate) mod tests {
         let sink = Arc::new(FakeSink::default());
         let worker = fake_engine(&[("FAKE_VOICE_LOG", log.to_str().expect("utf-8"))], engine::IDLE_STOP, engine::REPLY_TIMEOUT);
         host.speech = Arc::new(Speech::start(Arc::new(worker), Arc::clone(&sink) as _, host.dictation.busy_flag()));
+        // Disable alert chimes here so FakeSink assertions track exact Kokoro WAV plays.
+        host.set_settings(serde_json::from_value(serde_json::json!({ "audioAlerts": false })).expect("patch")).expect("disable alerts");
         let (notify, completed) = std::sync::mpsc::channel();
         host.observe_agent_playback(move |line, _| notify.send(line.id.clone()).expect("playback event"));
         assert_eq!(host.talk_back_test(quiet()), Err("voice_missing".into()));
@@ -1950,6 +3494,63 @@ pub(crate) mod tests {
         assert_eq!(host.activity.recent_agents(200).len(), 2, "Test speak and replay are not recorded");
         host.activity.clear().expect("clear");
         assert_eq!(host.replay_agent(&first), Err("activity_line_missing".into()));
+    }
+
+    #[test]
+    fn summary_receiver_syncs_with_receiver_json_and_writes_atomically_on_set_settings() {
+        let scratch = Scratch::new("host-summary-receiver");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        assert_eq!(host.snapshot().settings.summary_receiver, "auto");
+
+        // External write to ~/.automater/voice/receiver.json is reflected on snapshot/read.
+        speak::write_receiver_preference(&host.automater_home, "lite").expect("external write");
+        assert_eq!(host.current_settings().summary_receiver, "lite");
+        assert_eq!(host.snapshot().settings.summary_receiver, "lite");
+
+        // Updating via set_settings validates and writes receiver.json atomically.
+        let patch = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "summaryReceiver": "mini" })).expect("patch");
+        assert_eq!(host.set_settings(patch), Ok(()));
+        assert_eq!(speak::read_receiver_preference(&host.automater_home), "mini");
+        assert_eq!(host.snapshot().settings.summary_receiver, "mini");
+
+        // Invalid summaryReceiver is refused without changing receiver.json.
+        let bad = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "summaryReceiver": "invalid" })).expect("patch");
+        assert_eq!(host.set_settings(bad), Err("invalid_summary_receiver".into()));
+        assert_eq!(speak::read_receiver_preference(&host.automater_home), "mini");
+    }
+
+    #[test]
+    fn incoming_speak_plays_summary_chime_when_audio_alerts_enabled_and_not_busy() {
+        use crate::{engine::tests::fake_engine, speak::tests::post, speech::{AlertCue, ALERT_CUE_RATE, tests::FakeSink}};
+        let scratch = Scratch::new("talk-back-chime");
+        let log = scratch.0.join("engine.jsonl");
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        let sink = Arc::new(FakeSink::default());
+        let worker = fake_engine(&[("FAKE_VOICE_LOG", log.to_str().expect("utf-8"))], engine::IDLE_STOP, engine::REPLY_TIMEOUT);
+        host.speech = Arc::new(Speech::start(Arc::new(worker), Arc::clone(&sink) as _, host.dictation.busy_flag()));
+        install_voice(&scratch.0.join("models"));
+        assert_eq!(host.set_talk_back_enabled(true, quiet()), Ok(()));
+
+        let address = host.snapshot().talk_back.endpoint.address.expect("listening");
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(speak::endpoint_path(&host.automater_home)).expect("file")).expect("json");
+        let token = document["token"].as_str().expect("token");
+        let (status, _) = post(&address, "/speak", Some(token), r#"{"text":"All done!"}"#);
+        assert_eq!(status, 202);
+        let played = sink.wait_for(2);
+        let expected_cue = ((ALERT_CUE_RATE as usize * AlertCue::Summary.duration_ms()) / 1_000, ALERT_CUE_RATE, AlertCue::Summary.volume());
+        assert!(played.contains(&expected_cue), "expected Summary cue in {played:?}");
+        assert!(played.contains(&(900, 24_000, 1.0)), "expected Kokoro line in {played:?}");
     }
 
     #[test]
@@ -2028,7 +3629,10 @@ pub(crate) mod tests {
         assert_eq!(host.add_hook_project(&project), Ok(()), "twice is once");
         let path = project.to_string_lossy().into_owned();
         let state = serde_json::to_value(host.snapshot()).expect("state");
-        assert_eq!(state["talkBack"]["projects"], serde_json::json!([{ "path": path, "name": "shop-frontend", "hooksInstalled": 3 }]));
+        assert_eq!(
+            state["talkBack"]["projects"],
+            serde_json::json!([{ "path": path, "name": "shop-frontend", "hooksInstalled": 3, "answersOn": true }])
+        );
         assert_eq!(state["settings"]["talkBackProjects"], serde_json::json!([path]));
 
         // Someone took one hook out by hand: the count follows the file.
@@ -2048,6 +3652,224 @@ pub(crate) mod tests {
         assert!(host.snapshot().talk_back.projects.is_empty());
         assert_eq!(hooks_installer::installed(&project, host.mini_exe.as_deref().expect("exe")), 0);
         assert!(crate::settings::load(&crate::settings::settings_path(&host.app_data_dir)).talk_back_projects.is_empty());
+    }
+
+    /// A host with its own Codex folder and Mini's program named.
+    fn answering_host(scratch: &Scratch) -> MiniHost {
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        host.mini_exe = Some(scratch.0.join("bin").join("automater-mini"));
+        host.codex_home = scratch.0.join("codex");
+        host
+    }
+
+    fn project_in(scratch: &Scratch, name: &str) -> PathBuf {
+        let project = scratch.0.join(name);
+        fs::create_dir_all(&project).expect("project");
+        project
+    }
+
+    /// Whether answers are on for each project, and whether the way in is open.
+    fn answers_of(host: &MiniHost) -> (Vec<bool>, bool) {
+        let on = host.snapshot().talk_back.projects.iter().map(|project| project.answers_on).collect();
+        (on, answers::endpoint_path(&host.automater_home).exists())
+    }
+
+    #[test]
+    fn answers_come_with_a_project_and_go_with_the_last_one() {
+        let scratch = Scratch::new("answers-projects");
+        let host = answering_host(&scratch);
+        let (shop, blog) = (project_in(&scratch, "shop"), project_in(&scratch, "blog"));
+        assert_eq!(answers_of(&host), (vec![], false));
+
+        assert_eq!(host.add_hook_project(&shop), Ok(()));
+        assert_eq!(host.add_hook_project(&blog), Ok(()));
+        assert_eq!(answers_of(&host), (vec![true, true], true));
+        assert_eq!(host.remove_hook_project(&shop.to_string_lossy()), Ok(()));
+        assert_eq!(answers_of(&host), (vec![true], true), "the other project still asks");
+        assert_eq!(host.remove_hook_project(&blog.to_string_lossy()), Ok(()));
+        assert_eq!(answers_of(&host), (vec![], false));
+    }
+
+    #[test]
+    fn a_project_of_before_stays_as_it_is_until_the_person_turns_answers_on() {
+        let scratch = Scratch::new("answers-older-project");
+        let host = answering_host(&scratch);
+        let shop = project_in(&scratch, "shop");
+        let path = shop.to_string_lossy().into_owned();
+        // What an earlier Mini left: the three hooks for the voice.
+        host.add_hook_project(&shop).expect("added");
+        let file = hooks_installer::settings_path(&shop);
+        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&file).expect("file")).expect("json");
+        settings["hooks"].as_object_mut().expect("hooks").remove("PermissionRequest");
+        fs::write(&file, settings.to_string()).expect("older");
+        host.stop_answers();
+        let before = fs::read(&file).expect("file");
+
+        host.resume_answers();
+        assert_eq!(answers_of(&host), (vec![false], false));
+        assert_eq!(fs::read(&file).expect("file"), before, "starting Mini changes no project");
+        assert_eq!(host.turn_on_answers("/not/saved"), Err("hooks_not_installed".into()));
+
+        assert_eq!(host.turn_on_answers(&path), Ok(()));
+        assert_eq!(answers_of(&host), (vec![true], true));
+        let project = &host.snapshot().talk_back.projects[0];
+        assert_eq!((project.path.as_str(), project.hooks_installed), (path.as_str(), 3), "the same project, not a second one");
+    }
+
+    #[test]
+    fn mini_listens_again_after_a_start_and_lets_go_when_it_quits() {
+        let scratch = Scratch::new("answers-restart");
+        let host = answering_host(&scratch);
+        let shop = project_in(&scratch, "shop");
+        host.add_hook_project(&shop).expect("added");
+        host.stop_answers();
+        assert_eq!(answers_of(&host), (vec![false], false), "nobody would answer");
+        drop(host);
+
+        let host = answering_host(&scratch);
+        let file = hooks_installer::settings_path(&shop);
+        let before = fs::read(&file).expect("file");
+        host.resume_answers();
+        assert_eq!(answers_of(&host), (vec![true], true));
+        assert_eq!(fs::read(&file).expect("file"), before);
+        assert!(!host.codex_home.exists());
+        drop(host);
+        assert!(!answers::endpoint_path(&answering_host(&scratch).automater_home).exists());
+    }
+
+    #[test]
+    fn codex_asks_mini_as_long_as_a_project_does() {
+        let scratch = Scratch::new("answers-codex");
+        let host = answering_host(&scratch);
+        let (shop, blog) = (project_in(&scratch, "shop"), project_in(&scratch, "blog"));
+        let codex = || host.snapshot().talk_back.codex_answers;
+        host.add_hook_project(&shop).expect("added");
+        assert_eq!(codex(), None, "no Codex here");
+        assert!(!host.codex_home.exists(), "and none is made up");
+
+        // Codex comes later: the same button turns it on.
+        fs::create_dir_all(&host.codex_home).expect("codex");
+        assert_eq!(codex(), Some(false));
+        assert_eq!(host.turn_on_answers(&shop.to_string_lossy()), Ok(()));
+        assert_eq!(codex(), Some(true));
+        host.stop_answers();
+        assert_eq!(codex(), Some(false), "nobody would answer");
+        host.add_hook_project(&blog).expect("added");
+        host.remove_hook_project(&shop.to_string_lossy()).expect("removed");
+        assert_eq!(codex(), Some(true), "one project is left");
+        host.remove_hook_project(&blog.to_string_lossy()).expect("removed");
+        assert_eq!(codex(), Some(false));
+        let hooks = fs::read_to_string(hooks_installer::codex_hooks_path(&host.codex_home)).expect("file");
+        assert!(!hooks.contains("automater-mini"), "{hooks}");
+    }
+
+    #[test]
+    fn a_removed_projects_open_question_goes_back_to_its_ai() {
+        let scratch = Scratch::new("answers-removed");
+        let host = answering_host(&scratch);
+        let (shop, blog) = (project_in(&scratch, "shop"), project_in(&scratch, "blog"));
+        host.add_hook_project(&shop).expect("added");
+        host.add_hook_project(&blog).expect("added");
+        let ask = |project: &Path, command: &str| {
+            let before = host.wingsuit.answers.waiting().len();
+            let mut document = answers::tests::document("Bash", serde_json::json!({ "command": command }));
+            document["cwd"] = project.to_string_lossy().into();
+            let hook = answers::call(&host.automater_home, serde_json::json!({ "agent": "claude", "hold": 0, "document": document })).expect("Mini");
+            let until = Instant::now() + Duration::from_secs(5);
+            while host.wingsuit.answers.waiting().len() == before && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hook
+        };
+        let (mut of_shop, _of_blog) = (ask(&shop, "npm test"), ask(&blog, "hugo"));
+        let texts = || host.wingsuit.answers.waiting().into_iter().map(|ask| ask.text).collect::<Vec<_>>();
+        assert_eq!(texts(), ["npm test", "hugo"]);
+
+        host.remove_hook_project(&shop.to_string_lossy()).expect("removed");
+        assert_eq!(texts(), ["hugo"], "the other project's question stays");
+        let asked = Instant::now();
+        assert_eq!(answers::read_line(&mut of_shop), None);
+        assert!(asked.elapsed() < Duration::from_secs(2), "Mini hung up");
+    }
+
+    #[test]
+    fn projects_changed_at_the_same_time_do_not_undo_each_other() {
+        let scratch = Scratch::new("answers-at-once");
+        let host = answering_host(&scratch);
+        fs::create_dir_all(&host.codex_home).expect("codex");
+        let (odd, even): (Vec<_>, Vec<_>) = (0..8).map(|at| (at % 2 == 1, project_in(&scratch, &at.to_string()))).partition(|(odd, _)| *odd);
+        let at_once = |adds: &[(bool, PathBuf)], removes: &[(bool, PathBuf)]| {
+            let host = &host;
+            std::thread::scope(|scope| {
+                let adds = adds.iter().map(|(_, project)| scope.spawn(move || host.add_hook_project(project))).collect::<Vec<_>>();
+                let removes = removes.iter().map(|(_, project)| scope.spawn(move || host.remove_hook_project(&project.to_string_lossy()))).collect::<Vec<_>>();
+                adds.into_iter().chain(removes).map(|change| change.join().expect("change")).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(at_once(&odd, &[]), vec![Ok(()); 4]);
+        for round in 0..6 {
+            let (adds, removes) = if round % 2 == 0 { (&even, &odd) } else { (&odd, &even) };
+            assert_eq!(at_once(adds, removes), vec![Ok(()); 8], "round {round}");
+            assert_eq!(answers_of(&host), (vec![true; 4], true), "round {round}");
+            assert_eq!(host.snapshot().talk_back.codex_answers, Some(true), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_codex_file_mini_cannot_change_does_not_keep_claude_from_asking() {
+        let scratch = Scratch::new("answers-codex-odd");
+        let host = answering_host(&scratch);
+        let shop = project_in(&scratch, "shop");
+        fs::create_dir_all(&host.codex_home).expect("codex");
+        fs::write(hooks_installer::codex_hooks_path(&host.codex_home), "// mine").expect("odd");
+        assert_eq!(host.add_hook_project(&shop), Err("codex_hooks_not_changed".into()));
+        assert_eq!(answers_of(&host), (vec![true], true));
+        assert_eq!(host.snapshot().talk_back.codex_answers, Some(false));
+        assert_eq!(host.remove_hook_project(&shop.to_string_lossy()), Err("codex_hooks_not_changed".into()));
+        assert_eq!(answers_of(&host), (vec![], false), "the project itself is out");
+        assert_eq!(fs::read(hooks_installer::codex_hooks_path(&host.codex_home)).expect("file"), b"// mine");
+    }
+
+    #[test]
+    fn only_an_added_project_and_what_is_in_it_may_ask() {
+        let scratch = Scratch::new("answers-scope");
+        let host = answering_host(&scratch);
+        let (shop, old) = (project_in(&scratch, "shop"), project_in(&scratch, "shop-old"));
+        let (src, voice_only) = (project_in(&scratch, "shop/src"), project_in(&scratch, "voice-only"));
+        host.add_hook_project(&shop).expect("added");
+        host.add_hook_project(&voice_only).expect("added");
+        fs::write(hooks_installer::settings_path(&voice_only), "{}").expect("without the entry");
+
+        let is_added = host.is_added();
+        assert!(is_added(&[shop.clone()]) && is_added(&[src.clone()]));
+        assert!(is_added(&[scratch.0.clone(), src.join("..")]), "one of the folders is enough");
+        for elsewhere in [old, voice_only, scratch.0.clone(), src.join("../.."), shop.join("gone"), PathBuf::new()] {
+            assert!(!is_added(std::slice::from_ref(&elsewhere)), "{}", elsewhere.display());
+        }
+        assert!(!is_added(&[]));
+        host.remove_hook_project(&shop.to_string_lossy()).expect("removed");
+        assert!(!is_added(&[shop]), "it follows the list");
+    }
+
+    #[test]
+    fn each_new_question_is_heard_once() {
+        use crate::answers::{tests::{document, sit}, Outcome};
+        let scratch = Scratch::new("answers-heard");
+        let host = answering_host(&scratch);
+        let desk = &host.wingsuit.answers;
+        assert!(!host.is_news(&desk.waiting()));
+        let command = || document("Bash", serde_json::json!({ "command": "npm test" }));
+        let _first = sit(desk, command(), Outcome::Taken);
+        assert!(host.is_news(&desk.waiting()));
+        assert!(!host.is_news(&desk.waiting()), "it still waits, and nothing is new");
+        let _second = sit(desk, command(), Outcome::Taken);
+        assert!(host.is_news(&desk.waiting()));
+        assert!(!host.is_news(&desk.waiting()[..1]), "one of them went");
     }
 
     #[test]
@@ -2154,6 +3976,11 @@ pub(crate) mod tests {
             );
             let _ = release_tx.send(());
         });
+        let path = host.app_data_dir.join("usage-rings.json");
+        let cache = fs::read_to_string(&path).expect("MCP receives the completed poll");
+        assert!(cache.contains("42.5") && !cache.contains("secret-"));
+        host.set_settings(serde_json::from_value(serde_json::json!({"usageProviders":[]})).unwrap()).unwrap();
+        assert!(!path.exists(), "deselecting a provider clears its cached reading");
     }
 
     #[test]
@@ -2184,5 +4011,515 @@ pub(crate) mod tests {
             started_rx.recv_timeout(Duration::from_secs(2)).expect("poll after pick");
             let _ = release_tx.send(());
         });
+    }
+
+    #[test]
+    fn poll_ticker_reads_local_cached_news_and_newest_take_without_network() {
+        let scratch = Scratch::new("ticker-cache");
+        let app_data = scratch.0.join("ai.automater.mini");
+        let shared_dir = scratch.0.join("shared");
+        fs::create_dir_all(&shared_dir).expect("shared dir");
+        fs::write(
+            shared_dir.join("ai-news.json"),
+            serde_json::json!({
+                "feed": {
+                    "items": [
+                        {
+                            "title": "  Claude 4.5 ships faster tool streaming  ",
+                            "source": "Anthropic",
+                            "url": "https://anthropic.com/news/claude",
+                            "publishedAt": "2026-11-11T14:30:00Z"
+                        },
+                        {
+                            "title": "Unsafe link ignored",
+                            "source": "Test",
+                            "url": "javascript:alert(1)"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .expect("write news cache");
+
+        let mut host = MiniHost::new(
+            app_data,
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        host.clock = Box::new(|| {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_409_200) // 2026-11-11T15:00:00Z
+        });
+        host.activity
+            .append_take(
+                0,
+                &Take {
+                    id: "take-99".to_string(),
+                    text: "ship concept c dynamic island pill".to_string(),
+                    at: "2026-11-11T14:58:00Z".to_string(),
+                    ts: Some(1_794_409_080_000),
+                    engine: "local".to_string(),
+                    model: "parakeet-tdt-0.6b-v3".to_string(),
+                    inserted: true,
+                    duration_ms: Some(1200),
+                    kept: None,
+                    raw_text: None,
+                    dictionary_text: None,
+                    snippet_triggered: None,
+                    snippet_warning: None,
+                    lens: None,
+                    routed_to_pad: None,
+                },
+            )
+            .expect("append take");
+
+        assert!(host.poll_ticker(true));
+        let snap = host.snapshot();
+        assert_eq!(snap.last_take_id.as_deref(), Some("take-99"));
+        assert_eq!(snap.last_take_preview.as_deref(), Some("ship concept c dynamic island pill"));
+        assert_eq!(snap.news_headlines.len(), 2);
+        assert_eq!(snap.news_headlines[0].title, "Claude 4.5 ships faster tool streaming");
+        assert_eq!(snap.news_headlines[0].source, "Anthropic");
+        assert_eq!(snap.news_headlines[0].url.as_deref(), Some("https://anthropic.com/news/claude"));
+        assert_eq!(snap.news_headlines[0].age_label.as_deref(), Some("30m"));
+        assert_eq!(snap.news_headlines[1].url, None, "non-https URLs must be stripped");
+        assert_eq!(host.ticker_news_url(0).as_deref(), Some("https://anthropic.com/news/claude"));
+        assert_eq!(host.ticker_news_url(1), None);
+        assert_eq!(snap.recent_takes.len(), 1);
+        assert_eq!(snap.recent_takes[0].id, "take-99");
+        assert_eq!(snap.lite_presence, LitePresence::Absent);
+    }
+
+    #[test]
+    fn poll_lite_presence_caches_for_30_seconds_and_exposes_state() {
+        let scratch = Scratch::new("lite-presence-poll");
+        let shared_dir = scratch.0.join("shared");
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&shared_dir),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        let clock = hand_clock(&mut host);
+        assert!(!host.poll_lite_presence(false), "initial absent matches default");
+        assert_eq!(host.snapshot().lite_presence, LitePresence::Absent);
+
+        // Install fake Lite binary & wake descriptor; before 30 s elapsed, cache holds.
+        let fake_exe = scratch.0.join("automater-lite");
+        fs::write(&fake_exe, b"bin").expect("exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).expect("exec");
+        }
+        let wake = shared_dir.join(presence::LITE_APP_WAKE_FILE);
+        fs::create_dir_all(wake.parent().expect("dir")).expect("dir");
+        fs::write(&wake, serde_json::json!({ "executable": fake_exe }).to_string()).expect("wake");
+        advance(&clock, 10);
+        assert!(!host.poll_lite_presence(false), "throttled within 30 s");
+        assert_eq!(host.snapshot().lite_presence, LitePresence::Absent);
+
+        advance(&clock, 25);
+        assert!(host.poll_lite_presence(false), "refreshed after 30 s");
+        assert_eq!(host.snapshot().lite_presence, LitePresence::Installed);
+    }
+
+    #[test]
+    fn external_target_cache_expires_after_15s_and_evicts_immediately_on_unavailable_foreground() {
+        let scratch = Scratch::new("external-target-ttl");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        // Use PID 1 on Linux (alive init process) or a non-self PID on other platforms.
+        let live_pid = if cfg!(target_os = "linux") { 1 } else { 4_242 };
+        let slack = paste::Target { window: 0x1111, process_id: live_pid };
+        let t0 = Instant::now();
+
+        host.record_foreground(paste::ForegroundObservation::External(slack), t0);
+        // While Mini itself is foreground within 15s, cached target stays valid.
+        host.record_foreground(paste::ForegroundObservation::SelfApp, t0 + Duration::from_secs(5));
+        #[cfg(target_os = "linux")]
+        assert_eq!(host.fresh_external_target_at(t0 + Duration::from_secs(5)), Some(slack));
+
+        // After 15s TTL, target expires cleanly.
+        assert_eq!(host.fresh_external_target_at(t0 + Duration::from_secs(16)), None);
+
+        // Re-observe Slack, then observe Unavailable foreground -> immediately evicted!
+        host.record_foreground(paste::ForegroundObservation::External(slack), t0);
+        host.record_foreground(paste::ForegroundObservation::Unavailable, t0 + Duration::from_secs(1));
+        assert_eq!(host.fresh_external_target_at(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn shortcut_status_and_pad_capture_armed_are_exposed_in_snapshot() {
+        let scratch = Scratch::new("shortcut-status");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        host.set_shortcut_status(ShortcutStatus {
+            wingsuit: true,
+            search: true,
+            pad: false,
+            clipboard: false,
+        });
+        host.set_pad_capture_armed(true);
+        let json = serde_json::to_value(host.snapshot()).expect("json");
+        assert_eq!(json["padCaptureArmed"], true);
+        assert_eq!(
+            json["shortcutStatus"],
+            serde_json::json!({
+                "wingsuit": true,
+                "search": true,
+                "pad": false,
+                "clipboard": false
+            })
+        );
+    }
+
+    #[test]
+    fn app_voice_profiles_and_private_mode_resolution_work_in_mini_host() {
+        let scratch = Scratch::new("host-app-profiles-private");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        assert_eq!(host.effective_lens(), VoiceLens::Raw);
+        assert!(!host.private_mode());
+
+        // Set global lens Clean, per-app profile for `code` = Code.
+        host.set_settings(
+            serde_json::from_value(serde_json::json!({ "voiceLens": "clean" })).unwrap(),
+        )
+        .unwrap();
+        host.set_app_voice_profile("  Code.EXE ", Some(VoiceLens::Code))
+            .unwrap();
+        assert_eq!(host.effective_lens(), VoiceLens::Clean, "no active app falls back to global");
+
+        host.set_active_app_for_test(paste::classify_app("code"));
+        assert_eq!(host.effective_lens(), VoiceLens::Code);
+        assert_eq!(host.snapshot().effective_lens, VoiceLens::Code);
+
+        // Switching app context off disables per-app profile override cleanly.
+        host.set_settings(
+            serde_json::from_value(serde_json::json!({ "appContextEnabled": false })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(host.effective_lens(), VoiceLens::Clean);
+
+        // Re-enable app context and remove profile -> falls back to global Clean.
+        host.set_settings(
+            serde_json::from_value(serde_json::json!({ "appContextEnabled": true })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(host.effective_lens(), VoiceLens::Code);
+        host.set_app_voice_profile("code", None).unwrap();
+        assert_eq!(host.effective_lens(), VoiceLens::Clean);
+
+        // Private mode is strictly ephemeral (never written to settings.json).
+        host.set_private_mode(true);
+        assert!(host.snapshot().private_mode);
+        let raw_settings = fs::read_to_string(settings::settings_path(&host.app_data_dir)).unwrap();
+        assert!(!raw_settings.contains("privateMode"));
+        let reloaded_host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        assert!(!reloaded_host.private_mode());
+    }
+
+    #[test]
+    fn saving_typesafe_key_auto_enables_jev_flag_and_clearing_disables_it() {
+        let scratch = Scratch::new("host-jev-autoflag");
+        // Share only this test's in-memory keyring across simulated restarts.
+        let store = Arc::new(crate::wingsuit::InMemoryWingsuitStore::default());
+        let load_host = || {
+            let app_data = scratch.0.join("app-data");
+            let shared = shared_in(&scratch.0.join("shared"));
+            let wingsuit = crate::wingsuit::MiniWingsuit::new_in_dir_with_store(
+                &app_data,
+                &shared.write_dir,
+                store.clone(),
+            );
+            MiniHost::new_with_wingsuit(
+                app_data,
+                shared,
+                scratch.0.join("models"),
+                "0.1.0".to_string(),
+                Arc::new(wingsuit),
+            )
+        };
+        let host = load_host();
+        assert!(!host.current_settings().jev_enabled);
+        assert!(!host.wingsuit.has_jev_key());
+
+        // Saving a non-empty TypeSafe key flips the feature flag on and persists it.
+        host.set_wingsuit_api_key("typesafe", "ts_test_key_12345").unwrap();
+        assert!(host.current_settings().jev_enabled);
+        assert!(host.wingsuit.has_jev_key());
+        assert!(host.snapshot().wingsuit.jev_enabled);
+
+        // User can still manually toggle Jev off without losing their saved key,
+        // and reloading respects that explicit opt-out.
+        host.set_settings(serde_json::from_value(serde_json::json!({ "jevEnabled": false })).unwrap())
+            .unwrap();
+        assert!(!host.current_settings().jev_enabled);
+        assert!(host.current_settings().jev_manually_disabled);
+        assert!(host.wingsuit.has_jev_key());
+
+        let reloaded_opted_out = load_host();
+        assert!(reloaded_opted_out.wingsuit.has_jev_key());
+        assert!(!reloaded_opted_out.current_settings().jev_enabled);
+
+        // Saving a key for another vendor does not touch jevEnabled.
+        host.set_wingsuit_api_key("gemini", "AIza_test_key").unwrap();
+        assert!(!host.current_settings().jev_enabled);
+
+        // Re-saving TypeSafe key clears manual opt-out and turns Jev back on.
+        host.set_wingsuit_api_key("jev", "ts_test_key_67890").unwrap();
+        assert!(host.current_settings().jev_enabled);
+        assert!(!host.current_settings().jev_manually_disabled);
+
+        // Existing settings.json with default `jevEnabled: false` (no explicit disable)
+        // still auto-enables Jev on boot once a key is present.
+        let path = settings::settings_path(&scratch.0.join("app-data"));
+        std::fs::write(&path, serde_json::json!({ "jevEnabled": false }).to_string()).unwrap();
+        let reloaded_auto = load_host();
+        assert!(reloaded_auto.wingsuit.has_jev_key());
+        assert!(reloaded_auto.current_settings().jev_enabled);
+        assert!(reloaded_auto.snapshot().wingsuit.jev_enabled);
+
+        // Clearing TypeSafe key turns the feature flag back off.
+        host.set_wingsuit_api_key("typesafe", "").unwrap();
+        assert!(!host.current_settings().jev_enabled);
+    }
+
+    #[test]
+    fn always_own_shortcut_persists_across_restarts_and_reclaims_from_lite() {
+        let scratch = Scratch::new("always-own-shortcut");
+        let shared = scratch.0.join("shared");
+        let host = hotkey_host(&scratch, FakeRegistrar::default());
+        write_lite(&host.automater_home, std::process::id(), SystemTime::now());
+        foreign_lock(&shared, std::process::id());
+        // Default behavior: yields to live foreign Lite lock.
+        assert!(!host.poll_seat());
+        assert!(!host.hotkey.is_armed());
+
+        // Enabling alwaysOwnShortcut takes over immediately, writes shortcut-owner.json,
+        // and claims both dictation-owner.lock and wingsuit-owner.lock.
+        let enable: SettingsPatch =
+            serde_json::from_value(serde_json::json!({ "alwaysOwnShortcut": true })).unwrap();
+        host.set_settings(enable).unwrap();
+        assert!(host.current_settings().always_own_shortcut);
+        assert!(host.hotkey.is_armed());
+        assert_eq!(lock_json(&shared)["appId"], MINI_APP.app_id);
+        assert!(automater_wingsuit_core::mini_is_preferred_shortcut_owner(&shared));
+        assert_eq!(host.wingsuit.snapshot().owner, automater_wingsuit_core::WingsuitOwner::ThisApp);
+
+        // Simulate Mini restart while Lite reclaimed dictation-owner.lock in between:
+        // on startup poll_seat(), Mini automatically reclaims without manual Take over.
+        drop(host);
+        foreign_lock(&shared, std::process::id());
+        let restarted = hotkey_host(&scratch, FakeRegistrar::default());
+        assert!(restarted.current_settings().always_own_shortcut);
+        assert!(restarted.poll_seat());
+        assert!(restarted.hotkey.is_armed());
+        assert_eq!(lock_json(&shared)["appId"], MINI_APP.app_id);
+        assert_eq!(restarted.owner_state().owner, Owner::This);
+
+        // Turning it off resets shortcut-owner.json back to "auto".
+        let disable: SettingsPatch =
+            serde_json::from_value(serde_json::json!({ "alwaysOwnShortcut": false })).unwrap();
+        restarted.set_settings(disable).unwrap();
+        assert!(!automater_wingsuit_core::mini_is_preferred_shortcut_owner(&shared));
+    }
+
+    #[test]
+    fn stop_talkback_clears_speech_caption_and_resets_bar_agent_to_home() {
+        let scratch = Scratch::new("host-stop-talkback");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        // Simulate active speech caption and bar showing Agent content.
+        host.update_agent_speech(
+            &crate::speech::Caption::Playing {
+                text: "Deploying build now.",
+                duration_ms: 1800,
+                kind: crate::speak::NoticeKind::Agent,
+            },
+            0,
+        );
+        *lock(&host.bar) = Some(crate::bar::BarState {
+            content: crate::bar::Content::Agent,
+            stage: crate::bar::BarStage::Press,
+            countdown: None,
+            fading: false,
+            agent: None,
+        });
+        let before = host.snapshot();
+        assert_eq!(
+            before.agent_speech.as_ref().map(|c| c.text.as_str()),
+            Some("Deploying build now.")
+        );
+        assert_eq!(before.bar.as_ref().map(|b| b.content), Some(crate::bar::Content::Agent));
+
+        host.stop_talkback();
+        let after = host.snapshot();
+        assert_eq!(after.agent_speech, None);
+        assert_eq!(after.bar.as_ref().map(|b| b.content), Some(crate::bar::Content::Home));
+    }
+
+    #[test]
+    fn handle_hotkey_routes_dictate_control_and_search_actions() {
+        use tauri_plugin_global_shortcut::ShortcutState;
+        let scratch = Scratch::new("host-default-hotkey-action");
+        let host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        let key = |state| KeyEvent { state, target: None };
+
+        // Default is Dictate.
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Pressed), quiet(), None),
+            HotkeyDispatch::Dictate
+        );
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Released), quiet(), None),
+            HotkeyDispatch::Dictate
+        );
+
+        // Search mode: Press::Start returns Search, Release returns None.
+        host.set_settings(
+            serde_json::from_value(serde_json::json!({ "defaultHotkeyAction": "search" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Pressed), quiet(), None),
+            HotkeyDispatch::Search
+        );
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Released), quiet(), None),
+            HotkeyDispatch::None
+        );
+
+        // Control mode in Hold: Pressed -> ControlStart, Released -> ControlStop.
+        host.set_settings(
+            serde_json::from_value(serde_json::json!({
+                "defaultHotkeyAction": "control",
+                "hotkeyMode": "hold"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Pressed), quiet(), None),
+            HotkeyDispatch::ControlStart
+        );
+        assert_eq!(
+            host.handle_hotkey(key(ShortcutState::Released), quiet(), None),
+            HotkeyDispatch::ControlStop
+        );
+    }
+
+    #[test]
+    fn model_speeds_and_public_news_respect_official_and_local_only_guards() {
+        let scratch = Scratch::new("host-public-feeds");
+        let mut host = MiniHost::new(
+            scratch.0.join("app-data"),
+            shared_in(&scratch.0.join("shared")),
+            scratch.0.join("models"),
+            "0.1.0".to_string(),
+        );
+        let clock = hand_clock(&mut host);
+        let now_ms = (*lock(&clock))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let speeds_http = Arc::new(model_speeds::tests::FakeFeedHttp::ok(
+            serde_json::json!({
+                "status": "ready",
+                "rows": [{
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "firstTokenMs": 390.0,
+                    "tokensPerSecond": 84.5,
+                    "measuredAtMs": now_ms - 1000,
+                    "samples": 9,
+                    "source": "hosted"
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ));
+        host.public_feed_http = speeds_http.clone();
+
+        // Non-local-only Wingsuit provider so local_only == false.
+        host.wingsuit.set_provider("openai:gpt-5".into()).unwrap();
+        assert!(!host.wingsuit.is_local_only());
+
+        // Community build (official == false): zero HTTP calls, empty model_speeds.
+        host.official = false;
+        assert!(!host.poll_model_speeds(true));
+        assert!(speeds_http.calls().is_empty());
+        assert!(host.snapshot().model_speeds.is_empty());
+
+        // Official build + non-local-only: fetches speeds and exposes in snapshot.
+        host.official = true;
+        assert!(host.poll_model_speeds(false));
+        assert_eq!(speeds_http.calls().len(), 1);
+        let snap = host.snapshot();
+        assert_eq!(snap.model_speeds.len(), 1);
+        assert_eq!(snap.model_speeds[0].usage_provider_id, Some(usage::UsageProviderId::Claude));
+
+        // Within 15-min cache TTL: poll_model_speeds(false) makes no extra call.
+        advance(&clock, 60);
+        assert!(!host.poll_model_speeds(false));
+        assert_eq!(speeds_http.calls().len(), 1);
+
+        // Switching Wingsuit to local-only immediately hides/clears cloud speeds & skips HTTP.
+        host.wingsuit.set_provider("fake:demo".into()).unwrap();
+        assert!(host.wingsuit.is_local_only());
+        assert!(host.snapshot().model_speeds.is_empty());
+        assert!(host.poll_model_speeds(true));
+        assert_eq!(speeds_http.calls().len(), 1);
+
+        // Public news fallback when official && !local_only.
+        host.wingsuit.set_provider("openai:gpt-5".into()).unwrap();
+        let news_http = Arc::new(model_speeds::tests::FakeFeedHttp::ok(
+            serde_json::json!({
+                "articles": [{
+                    "slug": "automater-v13-launch",
+                    "title": "Automater v13 launches live model speeds",
+                    "publishedAt": "2026-11-24T22:50:00Z"
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ));
+        host.public_feed_http = news_http.clone();
+        assert!(host.refresh_news());
+        assert_eq!(news_http.calls().len(), 1);
+        let news_snap = host.snapshot();
+        assert_eq!(news_snap.news_headlines.len(), 1);
+        assert_eq!(
+            news_snap.news_headlines[0].url.as_deref(),
+            Some("https://automater.ai/news/automater-v13-launch/")
+        );
     }
 }

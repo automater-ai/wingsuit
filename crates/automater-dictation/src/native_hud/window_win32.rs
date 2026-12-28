@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Win32 window provider for the native HUD.
 //!
 //! Owns a dedicated message-pump thread (same shape as

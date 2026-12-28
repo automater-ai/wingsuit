@@ -1,6 +1,6 @@
 # Automater™ Mini
 
-Free, local dictation, talk-back voice, Core 5 local AI session viewer, and `Ctrl+K` Search Everything for your apps. Your voice and transcripts never leave your computer.
+Dictate locally, hear your agents speak, search past coding sessions and track up to two AI usage limits from a floating strip.
 
 MPL-2.0 · Windows · macOS · Linux · No account · Runs locally on your hardware
 
@@ -34,11 +34,23 @@ payloads stay excluded.
 Core 5 conversations, dictation history, spoken agent lines, and quick actions
 in a single unified palette.
 
-**Built-in Recall MCP.** Shares `~/.automater-recall/index.db`
-(`%LOCALAPPDATA%\automater-recall\index.db` on Windows) concurrently over
-SQLite WAL with the standalone [Automater™ Recall](https://github.com/automater-ai/recall)
-MCP server (`npx -y @automater-ai/recall`), or run `automater-mini mcp`
-directly over stdio.
+**Built-in Recall MCP.** Open **Agents → Copy MCP config** and merge the
+`automater-recall` entry into your AI client's MCP settings. Reconnect the
+client. It starts the installed Mini executable with the argument `mcp` over
+stdio, without opening a window. Copy the config again if you move the app.
+No npm package or Automater account is required.
+
+| Tool | What the client can read |
+| --- | --- |
+| `automater_recall_search` | Matches from your local coding sessions |
+| `automater_recall_get` | A masked excerpt or paginated transcript |
+| `automater_status` | Index location, counts and scan progress |
+| `automater_usage` | Cached limits for your selected usage rings, with check and reset times when available |
+
+Mini shares its index with [standalone Recall](https://github.com/automater-ai/recall)
+at `~/.automater-recall/index.db` (`%LOCALAPPDATA%\automater-recall\index.db` on Windows).
+Only Mini offers the usage tool. Register one server per client to avoid duplicate tools.
+Connect only clients you trust. A client may send tool results to its AI provider.
 
 **Voice activity.** Every take is kept with Copy. Agent replies are kept with
 Play.
@@ -49,8 +61,15 @@ read aloud.
 **Learns your spelling.** A dictionary, plus corrections you make after a paste
 (Windows).
 
-**AI usage at a glance.** The idle strip and expanded footer show rings for
-up to two providers you select. Click a strip ring for its usage settings.
+**AI usage at a glance.** Choose up to two providers under **Settings → Appearance →
+Usage on the strip**. Claude Code, Codex and Kimi Code support direct checks.
+Z.ai requires Automater Lite, as do some Claude sign-ins. Mini prefers a recent
+Lite reading for each selected provider. The rings show the fullest plan window.
+
+`automater_usage` takes no arguments. It reads the selected rings from a local
+cache and never contacts a provider or reads sign-in files. Open Mini to refresh
+missing readings or values older than 15 minutes. Clearing your selection stops
+usage sharing immediately.
 
 ## Screenshots
 
@@ -65,17 +84,15 @@ Expanded views from an earlier Windows 11 build. The usage numbers are sample va
 | What | When | Goes to |
 | --- | --- | --- |
 | Speech models | First run, once | The model host |
-| Update check | At start, daily | automater.ai |
-| Usage rings | Only after you pick providers, every 10 min | That provider only |
+| Updates | None (no automatic production updater in community build) | — |
+| Usage rings | When selected, normally every 10 minutes if a fresh Lite reading is unavailable | The selected provider |
 | Local chats & Recall index | Never | Stays on your computer |
 | Your voice, your text | Never | Stays on your computer |
 
-## Want 70+ providers, semantic search, and cross-device sync?
+## Need more chat sources or cross-device sync?
 
-Automater Lite tracks usage across every AI tool you use, warns before limits,
-and indexes 70+ tools (including IDEs and web chats) with semantic vector
-search, session digests, notes, and cross-device sync. When Lite runs, Mini
-uses its usage numbers and yields the dictation seat automatically.
+Automater Lite offers broader provider support, session digests, notes
+and optional PRO cross-device sync. Mini yields dictation to Lite when it runs.
 
 <p align="center">
   <img src="docs/media/usage-pop.webp" alt="A usage ring opened: Claude's weekly and 5-hour limits, from Automater Lite" width="320">
@@ -101,16 +118,17 @@ cargo test --locked --workspace
 pnpm tauri build --no-bundle -- --locked
 ```
 
-Run `pnpm tauri dev` to open the app during development. To use dictation or
-talk-back, build a matching [automater-voice](https://github.com/automater-ai/automater-voice)
-worker and set `AUTOMATER_MINI_VOICE_WORKER` to the executable's absolute path.
-Mini also finds the worker beside its executable or in the app's resource
-directory. See the worker project's instructions for its native library
-requirements.
+> **Note:** The pinned lockfiles pair `@tauri-apps/api` `2.12.5` / `@tauri-apps/cli` `2.12.6` with the `tauri` Rust crate `2.11.5`. If your Tauri CLI enforces matching minor versions, pass `--ignore-version-mismatches` before `--`.
+
+Run `pnpm tauri dev` to open the app during development. Local chats, usage
+rings and the MCP server work without a speech worker. Dictation and talk-back
+require a separate `automater-voice` worker and its native libraries. This
+repository does not include them. If you have a compatible worker, set
+`AUTOMATER_MINI_VOICE_WORKER` to its absolute path or put it beside the Mini
+executable or in the app's resource directory.
 
 This source export builds **Mini (community build)** with a neutral icon.
-Speech uses the [automater-voice](https://github.com/automater-ai/automater-voice)
-worker, and local session search uses the MIT-licensed `automater-local-index`
+Local session search uses the MIT-licensed `automater-local-index`
 and `automater-recall-bin` crates shared with [Automater™ Recall](https://github.com/automater-ai/recall).
 See [licensing and dependency notices](THIRD-PARTY-NOTICES.md),
 [trademark policy](TRADEMARKS.md), and the [contribution guide](CONTRIBUTING.md).

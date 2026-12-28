@@ -22,12 +22,14 @@ use crate::{
     capture::{pcm16_base64, AudioSource, STT_SAMPLE_RATE},
     activity::ActivityStore,
     engine::{Engine, EngineError, Reply},
+    format_lens,
     paste,
-    settings::EngineProvider,
+    settings::{EngineProvider, VoiceLens},
     state::{DictationPhase, Mic, Take},
 };
 use automater_dictation::owner_lock::{DictationOwner, OwnerSeat, SharedPaths};
 use automater_voice_models::{DEFAULT_STT_MODEL_ID, STREAMING_STT_MODEL_ID};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -61,6 +63,50 @@ const STREAM_STOP_WAIT: Duration = Duration::from_secs(2);
 /// How long a pre-warm refused for memory waits before it tries again.
 pub const PREWARM_RETRY: Duration = Duration::from_secs(60);
 
+/// Pure local timings for the most recent completed dictation take (zero telemetry).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeLatency {
+    pub mic_open_ms: u64,
+    pub first_partial_ms: Option<u64>,
+    pub transcribe_ms: u64,
+    pub paste_ms: u64,
+    pub total_ms: u64,
+    pub cold_model: bool,
+    pub hint: Option<String>,
+}
+
+/// Pure helper constructing [`TakeLatency`] with deterministic warm-up / fallback hints.
+pub fn build_take_latency(
+    mic_open_ms: u64,
+    first_partial_ms: Option<u64>,
+    transcribe_ms: u64,
+    paste_ms: u64,
+    total_ms: u64,
+    paste_fell_back: bool,
+    cpu_fallback: bool,
+) -> TakeLatency {
+    let cold_model = transcribe_ms >= 2_500;
+    let hint = if cold_model {
+        Some("Cold speech model warm-up".to_string())
+    } else if paste_fell_back {
+        Some("Paste fell back to clipboard".to_string())
+    } else if cpu_fallback {
+        Some("CPU fallback active".to_string())
+    } else {
+        None
+    };
+    TakeLatency {
+        mic_open_ms,
+        first_partial_ms,
+        transcribe_ms,
+        paste_ms,
+        total_ms,
+        cold_model,
+        hint,
+    }
+}
+
 /// The dictation part of `MiniState`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TakeView {
@@ -69,6 +115,7 @@ pub struct TakeView {
     pub live_tentative: String,
     pub elapsed_ms: u64,
     pub last_result: Option<Take>,
+    pub last_latency: Option<TakeLatency>,
     /// The take's problem as a code: why it failed (`Error`), that the final
     /// pass could not load yet (`Listening`, `Transcribing`), or why the live
     /// words were kept instead of the final text (`Result`).
@@ -86,6 +133,7 @@ impl Default for TakeView {
             will_paste: false,
             elapsed_ms: 0,
             last_result: None,
+            last_latency: None,
             error_message: None,
         }
     }
@@ -94,18 +142,41 @@ impl Default for TakeView {
 /// Tells the window the state changed (the host emits `mini://state`).
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// What started a take. Only a hotkey take pastes (Lite: an in-app take
-/// never does), with the window that was in front at the press.
+/// What started a take. Hotkey takes paste to the window in front at the press;
+/// Pill takes paste back into the cached external window when clicked from the
+/// floating bar; Window and Pad takes never paste externally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
     Window,
+    Pad,
+    Pill { target: paste::Target },
     Hotkey { target: Option<paste::Target> },
 }
 
 impl Origin {
     pub fn pastes(self) -> bool {
-        matches!(self, Self::Hotkey { target } if cfg!(windows) || target.is_some())
+        match self {
+            Self::Window | Self::Pad => false,
+            Self::Pill { .. } => true,
+            Self::Hotkey { target } => cfg!(windows) || target.is_some(),
+        }
     }
+}
+
+/// Callback invoked by the host when a take is routed to Catch Pad.
+pub type PadAppend = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Optional subtle alert chime callback fired on dictation start, stop, and error.
+pub type OnAlertCue = Arc<dyn Fn(crate::speech::AlertCue) + Send + Sync>;
+
+/// Optional smart voice router invoked after STT + formatting and before external paste.
+/// Returning `true` claims the spoken text for Wingsuit and suppresses paste/history save.
+pub type OnWingsuitRoute = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Pure rule: skip correction learning when a spoken snippet expanded or a
+/// non-`Raw` Format Lens was applied, since edits may reflect generated content.
+pub fn should_learn_corrections(snippet_triggered: Option<&str>, lens: VoiceLens) -> bool {
+    snippet_triggered.is_none() && lens == VoiceLens::Raw
 }
 
 /// Everything one take needs, gathered by the host when it starts.
@@ -132,7 +203,17 @@ pub struct TakeSetup {
     /// What the armed hotkey's pre-warm already loaded.
     pub warmup: Arc<Warmup>,
     pub mic_device_id: Option<String>,
+    pub voice_lens: VoiceLens,
     pub origin: Origin,
+    /// Ephemeral Private Dictation Mode (Incognito) frozen at take start:
+    /// skips disk ledger, correction learning, clipboard snippet reads, and Pad writes.
+    pub private_mode: bool,
+    /// Immutable host-side destination flag frozen at take start: when true,
+    /// external paste is completely suppressed and finalized text appends to Pad.
+    pub route_to_pad: bool,
+    pub on_pad_append: Option<PadAppend>,
+    pub on_alert_cue: Option<OnAlertCue>,
+    pub on_wingsuit_route: Option<OnWingsuitRoute>,
     pub notify: Notify,
 }
 
@@ -334,9 +415,14 @@ enum Control {
     Cancel,
 }
 
+struct ActiveTake {
+    sender: mpsc::Sender<Control>,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// Lets the pre-warm queue a request only between takes.
 pub struct TakeGate {
-    control: Arc<Mutex<Option<mpsc::Sender<Control>>>>,
+    control: Arc<Mutex<Option<ActiveTake>>>,
     busy: Arc<AtomicBool>,
 }
 
@@ -355,7 +441,7 @@ pub struct Dictation {
     /// A take thread is alive.
     busy: Arc<AtomicBool>,
     /// Held while a take starts, so [`TakeGate`] can keep out of its way.
-    control: Arc<Mutex<Option<mpsc::Sender<Control>>>>,
+    control: Arc<Mutex<Option<ActiveTake>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -365,6 +451,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Dictation {
     pub fn view(&self) -> TakeView {
         lock(&self.view).clone()
+    }
+
+    /// Updates `last_result` in place ONLY when the current in-memory take matches
+    /// `expected_id` (preventing retroactive edits from overwriting a newer take).
+    pub fn update_last_result_if_matches(&self, expected_id: Option<&str>, take: Take) -> bool {
+        let mut view = lock(&self.view);
+        if view.last_result.as_ref().map(|t| t.id.as_str()) == expected_id {
+            view.last_result = Some(take);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the in-memory last take projection and latency diagnostics (used by activity clear / history purge).
+    pub fn clear_last_result(&self) {
+        let mut view = lock(&self.view);
+        view.last_result = None;
+        view.last_latency = None;
+        if view.phase == DictationPhase::Result {
+            view.phase = DictationPhase::Idle;
+            view.error_message = None;
+        }
     }
 
     /// A take thread is alive (it holds the seat until it ends).
@@ -392,39 +501,48 @@ impl Dictation {
         if !setup.models_ready {
             return Err("models_missing".into());
         }
-        // A live owner, or a lock nobody can read, keeps the seat; a free or
-        // stale seat becomes this take's.
-        match setup.seat.claim_at(&setup.shared, "in-app-take") {
-            Ok(DictationOwner::ThisApp) => {}
-            Ok(DictationOwner::Foreign | DictationOwner::Ambiguous | DictationOwner::None) => {
-                return Err("owner_foreign".into());
-            }
-            Err(error) => {
-                eprintln!("[mini] dictation: the seat could not be claimed: {error}");
-                return Err("seat_unavailable".into());
+        // Only standalone and legacy hosts need the shortcut lock for a window take.
+        let microphone = automater_wingsuit_core::session::microphone()?;
+        if !microphone.shared() {
+            match setup.seat.claim_at(&setup.shared, "in-app-take") {
+                Ok(DictationOwner::ThisApp) => {}
+                Ok(_) => return Err("owner_foreign".into()),
+                Err(error) => {
+                    eprintln!("[mini] dictation: the seat could not be claimed: {error}");
+                    return Err("seat_unavailable".into());
+                }
             }
         }
         let (sender, receiver) = mpsc::channel();
         let (opened_sender, opened) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread_cancelled = Arc::clone(&cancelled);
         self.busy.store(true, Ordering::SeqCst);
         let (view, busy) = (Arc::clone(&self.view), Arc::clone(&self.busy));
         let setup = Arc::new(setup);
         let thread_setup = Arc::clone(&setup);
         let spawned = thread::Builder::new()
             .name("mini-take".into())
-            .spawn(move || run_take(&thread_setup, view, busy, receiver, opened_sender));
+            .spawn(move || {
+                let _mic = microphone;
+                run_take(&thread_setup, view, busy, thread_cancelled, receiver, opened_sender)
+            });
         if spawned.is_err() {
             self.busy.store(false, Ordering::SeqCst);
             setup.release_seat();
             return Err("take_failed".into());
         }
-        *control = Some(sender);
+        *control = Some(ActiveTake {
+            sender,
+            cancelled: Arc::clone(&cancelled),
+        });
         match opened.recv_timeout(OPEN_TIMEOUT) {
             Ok(result) => result,
             Err(_) => {
                 // The thread gives the seat back when it sees this.
-                if let Some(sender) = control.as_ref() {
-                    let _ = sender.send(Control::Cancel);
+                if let Some(active) = control.as_ref() {
+                    active.cancelled.store(true, Ordering::SeqCst);
+                    let _ = active.sender.send(Control::Cancel);
                 }
                 Err("mic_unavailable".into())
             }
@@ -432,11 +550,18 @@ impl Dictation {
     }
 
     pub fn stop(&self) {
-        self.send(Control::Stop);
+        if let Some(active) = lock(&self.control).as_ref() {
+            let _ = active.sender.send(Control::Stop);
+        }
     }
 
     pub fn cancel(&self) {
-        self.send(Control::Cancel);
+        if let Some(active) = lock(&self.control).as_ref() {
+            // Set atomic cancellation token BEFORE sending Control::Cancel so even
+            // a worker already past its capture loop (transcribing/pasting) aborts.
+            active.cancelled.store(true, Ordering::SeqCst);
+            let _ = active.sender.send(Control::Cancel);
+        }
     }
 
     /// A hotkey press that could not start a take has no command to answer:
@@ -448,12 +573,6 @@ impl Dictation {
         let mut view = lock(&self.view);
         view.phase = DictationPhase::Error;
         view.error_message = Some(code.to_string());
-    }
-
-    fn send(&self, message: Control) {
-        if let Some(sender) = lock(&self.control).as_ref() {
-            let _ = sender.send(message);
-        }
     }
 }
 
@@ -492,19 +611,37 @@ impl Finish<'_> {
         (self.setup.notify)();
     }
 
-    fn show_ending(&self, ending: Ending) {
+    fn show_ending(&self, ending: Ending, cancelled: &AtomicBool) {
+        if cancelled.load(Ordering::SeqCst) {
+            self.done(|view| view.phase = DictationPhase::Idle);
+            return;
+        }
+        let failed = matches!(ending, Ending::Failed(_));
         self.done(|view| match ending {
-            Ending::Take(take, notice) => {
-                view.phase = DictationPhase::Result;
-                view.last_result = Some(take);
-                view.error_message = notice.map(str::to_string);
+            Ending::Take(take, notice, latency) => {
+                // If activity/history was cleared while this take was in flight,
+                // never repopulate `last_result` or `last_latency` with invalidated data.
+                if self.setup.activity.take_generation() != self.setup.activity_generation {
+                    view.phase = DictationPhase::Idle;
+                    view.last_latency = None;
+                } else {
+                    view.phase = DictationPhase::Result;
+                    view.last_result = Some(take);
+                    view.last_latency = latency;
+                    view.error_message = notice.map(str::to_string);
+                }
             }
-            Ending::Empty => view.phase = DictationPhase::Idle,
+            Ending::Empty | Ending::Cancelled => view.phase = DictationPhase::Idle,
             Ending::Failed(code) => {
                 view.phase = DictationPhase::Error;
                 view.error_message = Some(code.into());
             }
         });
+        if failed {
+            if let Some(cue) = &self.setup.on_alert_cue {
+                cue(crate::speech::AlertCue::Error);
+            }
+        }
     }
 }
 
@@ -512,12 +649,14 @@ fn run_take(
     setup: &TakeSetup,
     view: Arc<Mutex<TakeView>>,
     busy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     control: Receiver<Control>,
     opened: mpsc::Sender<Result<(), String>>,
 ) {
     let finish = Finish { setup, view: &view, busy: &busy };
     let devices = setup.audio.devices();
     *lock(&setup.mics) = devices;
+    let open_started = Instant::now();
     let mut capture = match setup.audio.open(setup.mic_device_id.as_deref()) {
         Ok(capture) => capture,
         Err(error) => {
@@ -528,16 +667,27 @@ fn run_take(
             return;
         }
     };
+    let mic_open_ms = open_started.elapsed().as_millis() as u64;
+    if cancelled.load(Ordering::SeqCst) {
+        drop(capture);
+        finish.done(|view| view.phase = DictationPhase::Idle);
+        let _ = opened.send(Ok(()));
+        return;
+    }
     let started = Instant::now();
     finish.update(|view| {
         *view = TakeView {
             phase: DictationPhase::Listening,
             last_result: view.last_result.take(),
-            will_paste: setup.origin.pastes(),
+            last_latency: view.last_latency.take(),
+            will_paste: (!setup.route_to_pad || setup.private_mode) && setup.origin.pastes(),
             ..TakeView::default()
         };
     });
     let _ = opened.send(Ok(()));
+    if let Some(cue) = &setup.on_alert_cue {
+        cue(crate::speech::AlertCue::DictationStart);
+    }
 
     let engine = &setup.engine;
     let final_dir = model_dir(&setup.models_dir, DEFAULT_STT_MODEL_ID);
@@ -556,13 +706,20 @@ fn run_take(
     let (mut seq, mut streamed) = (0u64, 0usize);
     let mut audio: Vec<f32> = Vec::new();
     let mut words = LiveWords::default();
+    let mut first_partial_ms: Option<u64> = None;
     let (mut last_emit, mut dirty) = (Instant::now(), false);
 
     let end = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            break End::Cancel;
+        }
         match control.recv_timeout(TICK) {
             Ok(Control::Stop) => break End::Stop,
             Ok(Control::Cancel) | Err(RecvTimeoutError::Disconnected) => break End::Cancel,
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            break End::Cancel;
         }
         if let Err(error) = capture.read(&mut audio) {
             break End::Fail(error.code());
@@ -597,6 +754,9 @@ fn run_take(
             Polled::Answer(result) if result["stale"] == true => session = None,
             Polled::Answer(result) => {
                 if let Some(text) = result["text"].as_str() {
+                    if first_partial_ms.is_none() && !text.trim().is_empty() {
+                        first_partial_ms = Some(started.elapsed().as_millis() as u64);
+                    }
                     dirty |= words.update(text, result["endpoint"] == true);
                 }
             }
@@ -635,6 +795,11 @@ fn run_take(
         }
     };
 
+    let end = if cancelled.load(Ordering::SeqCst) {
+        End::Cancel
+    } else {
+        end
+    };
     if matches!(end, End::Stop) {
         let _ = capture.read(&mut audio);
         audio.truncate(MAX_TAKE_SAMPLES);
@@ -651,45 +816,104 @@ fn run_take(
     match end {
         End::Cancel => finish.done(|view| view.phase = DictationPhase::Idle),
         End::Fail(code) => {
+            if cancelled.load(Ordering::SeqCst) {
+                finish.done(|view| view.phase = DictationPhase::Idle);
+                return;
+            }
             let live = words.latest().trim();
             let ending = if live.is_empty() {
                 Ending::Failed(code)
             } else {
-                save_take(setup, &audio, live.to_owned(), STREAMING_STT_MODEL_ID.to_owned(), false, Some(code))
+                let latency = build_take_latency(mic_open_ms, first_partial_ms, 0, 0, 0, false, false);
+                save_take(
+                    setup,
+                    &cancelled,
+                    &audio,
+                    live.to_owned(),
+                    STREAMING_STT_MODEL_ID.to_owned(),
+                    false,
+                    Some(code),
+                    TakeMeta::default(),
+                    Some(latency),
+                )
             };
-            finish.show_ending(ending);
+            finish.show_ending(ending, &cancelled);
         }
         End::Stop => {
+            if cancelled.load(Ordering::SeqCst) {
+                finish.done(|view| view.phase = DictationPhase::Idle);
+                return;
+            }
+            let stop_started = Instant::now();
             finish.update(|view| view.phase = DictationPhase::Transcribing);
-            let paste = match setup.origin {
-                Origin::Hotkey { target } if setup.origin.pastes() => Some(
-                    setup.correction_session.prepare(target, &setup.dictionary, &setup.notify),
-                ),
-                _ => None,
+            if let Some(cue) = &setup.on_alert_cue {
+                cue(crate::speech::AlertCue::DictationStop);
+            }
+            let paste = if setup.route_to_pad || setup.private_mode {
+                None
+            } else {
+                match setup.origin {
+                    Origin::Hotkey { target } if setup.origin.pastes() => Some(
+                        setup.correction_session.prepare(target, &setup.dictionary, &setup.notify),
+                    ),
+                    Origin::Pill { target } => Some(
+                        setup.correction_session.prepare_with_refocus(
+                            Some(target),
+                            true,
+                            &setup.dictionary,
+                            &setup.notify,
+                        ),
+                    ),
+                    _ => None,
+                }
             };
             // The final pass queues behind a warm still loading, so waiting
             // for it costs nothing, and the choice it brings serves this take.
             if let Some(reply) = warm.and_then(|reply| reply.recv().ok()) {
                 setup.calibration.settle(setup.provider, &setup.choice_key, warm_provider, reply.as_ref());
             }
+            if cancelled.load(Ordering::SeqCst) {
+                finish.done(|view| view.phase = DictationPhase::Idle);
+                return;
+            }
             let stopped = stopped.and_then(|reply| reply.recv_timeout(STREAM_STOP_WAIT).ok()).and_then(Result::ok);
+            if cancelled.load(Ordering::SeqCst) {
+                finish.done(|view| view.phase = DictationPhase::Idle);
+                return;
+            }
             let live = stopped
                 .as_ref()
                 .and_then(|result| result["text"].as_str())
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or(words.latest());
-            finish.show_ending(transcribe(setup, &final_dir, &audio, live, paste));
+            let timing = TimingInputs {
+                mic_open_ms,
+                first_partial_ms,
+                stop_started,
+            };
+            finish.show_ending(
+                transcribe(setup, &cancelled, &final_dir, &audio, live, paste, timing),
+                &cancelled,
+            );
         }
     }
+}
+
+struct TimingInputs {
+    mic_open_ms: u64,
+    first_partial_ms: Option<u64>,
+    stop_started: Instant,
 }
 
 /// How a stopped take ends.
 enum Ending {
     /// Nothing was said.
     Empty,
+    /// Cancelled during startup or transcription: neither pasted nor saved.
+    Cancelled,
     /// The take, in history; with the code of why the final pass failed when
-    /// it holds the live words instead.
-    Take(Take, Option<&'static str>),
+    /// it holds the live words instead, plus pure local latency diagnostics.
+    Take(Take, Option<&'static str>, Option<TakeLatency>),
     Failed(&'static str),
 }
 
@@ -697,14 +921,27 @@ enum Ending {
 /// live words are the take, never pasted (the streaming model writes
 /// capitals without punctuation); with none, the take fails. A blank final
 /// transcript also keeps any live words, while silence remains no take.
-fn transcribe(setup: &TakeSetup, final_dir: &str, audio: &[f32], live: &str,
-              paste: Option<crate::corrections::PreparedPaste>) -> Ending {
+fn transcribe(
+    setup: &TakeSetup,
+    cancelled: &AtomicBool,
+    final_dir: &str,
+    audio: &[f32],
+    live: &str,
+    paste: Option<crate::corrections::PreparedPaste>,
+    timing: TimingInputs,
+) -> Ending {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ending::Cancelled;
+    }
     if audio.is_empty() {
         return Ending::Empty;
     }
     let pcm16 = pcm16_base64(audio);
-    let attempt = || {
+    let mut asked_provider = setup.calibration.provider(setup.provider, &setup.choice_key);
+    let tx_started = Instant::now();
+    let mut attempt = || {
         let provider = setup.calibration.provider(setup.provider, &setup.choice_key);
+        asked_provider = provider;
         let reply = setup.engine.request(json!({
             "action": "transcribe",
             "modelDir": final_dir,
@@ -716,26 +953,148 @@ fn transcribe(setup: &TakeSetup, final_dir: &str, audio: &[f32], live: &str,
         setup.calibration.settle(setup.provider, &setup.choice_key, provider, reply.as_ref());
         reply
     };
-    let reply = attempt().or_else(|error| {
-        eprintln!("[mini] dictation: transcribe failed, trying once more: {}", error.code());
-        attempt()
-    });
-    let (text, model, inserted, kept_because) = match reply {
+    let reply = match attempt() {
+        Ok(val) => Ok(val),
+        Err(error) => {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ending::Cancelled;
+            }
+            eprintln!("[mini] dictation: transcribe failed, trying once more: {}", error.code());
+            attempt()
+        }
+    };
+    let transcribe_ms = tx_started.elapsed().as_millis() as u64;
+    if cancelled.load(Ordering::SeqCst) {
+        return Ending::Cancelled;
+    }
+    let (text, model, inserted, kept_because, meta, latency) = match reply {
         Ok(result) => {
             let text = result["text"].as_str().unwrap_or("").trim();
+            let routed_provider = result["routedProvider"]
+                .as_str()
+                .or_else(|| result["provider"].as_str());
+            let cpu_fallback = (matches!(asked_provider, EngineProvider::Directml | EngineProvider::Cuda)
+                || matches!(setup.provider, EngineProvider::Directml | EngineProvider::Cuda))
+                && routed_provider == Some("cpu");
             if text.is_empty() {
                 let live = live.trim();
                 return if live.is_empty() {
                     Ending::Empty
                 } else {
-                    save_take(setup, audio, live.to_owned(), STREAMING_STT_MODEL_ID.to_owned(), false, Some("transcribe_blank"))
+                    let latency = build_take_latency(
+                        timing.mic_open_ms,
+                        timing.first_partial_ms,
+                        transcribe_ms,
+                        0,
+                        timing.stop_started.elapsed().as_millis() as u64,
+                        false,
+                        cpu_fallback,
+                    );
+                    save_take(
+                        setup,
+                        cancelled,
+                        audio,
+                        live.to_owned(),
+                        STREAMING_STT_MODEL_ID.to_owned(),
+                        false,
+                        Some("transcribe_blank"),
+                        TakeMeta::default(),
+                        Some(latency),
+                    )
                 };
             }
-            let text = setup.dictionary.apply(text);
-            // Pasted before the history row is written, so the row says whether it landed.
-            let inserted = paste.is_some_and(|paste| paste.deliver(&text));
+            let raw_after_stt = text.to_owned();
+            // Lazy clipboard resolution: `paste::read_clipboard` is invoked ONLY
+            // if a matched `EntryKind::Snippet` actually contains `{{clipboard}}`
+            // AND Private Mode is off.
+            let dict_outcome = setup.dictionary.apply_with_meta_in_mode(
+                &raw_after_stt,
+                setup.private_mode,
+                paste::read_clipboard,
+            );
+            let formatted = format_lens::apply_lens(&dict_outcome.text, setup.voice_lens);
+            let allow_learning = !setup.private_mode
+                && should_learn_corrections(
+                    dict_outcome.snippet_triggered.as_deref(),
+                    setup.voice_lens,
+                );
+            let dict_modified =
+                dict_outcome.snippet_triggered.is_some() || dict_outcome.text != raw_after_stt;
+            let lens_modified =
+                setup.voice_lens != VoiceLens::Raw && formatted != dict_outcome.text;
+            let any_modified = dict_modified || lens_modified;
+
+            if cancelled.load(Ordering::SeqCst) {
+                return Ending::Cancelled;
+            }
+
+            // Smart voice routing (wake-word or Auto Jev): intercept Wingsuit commands
+            // BEFORE external paste so spoken commands execute cleanly without typing
+            // into the focused editor or flashing a misleading "Pasted" toast.
+            if !setup.route_to_pad && !setup.private_mode {
+                if let Some(route) = setup.on_wingsuit_route.as_ref() {
+                    if route(&formatted) {
+                        return Ending::Cancelled;
+                    }
+                }
+            }
+
+            let paste_started = Instant::now();
+            // Route to Catch Pad OR deliver externally — NEVER both.
+            // Private Mode NEVER writes to Catch Pad or arms correction learning.
+            let (inserted, routed_to_pad, pad_notice, paste_attempted) =
+                if setup.route_to_pad && !setup.private_mode {
+                    let pad_res = match setup.on_pad_append.as_ref() {
+                        Some(append) => append(&formatted),
+                        None => Ok(()),
+                    };
+                    match pad_res {
+                        Ok(()) => (false, Some(true), None, false),
+                        Err(_) => (false, Some(false), Some("note_too_large"), false),
+                    }
+                } else if setup.private_mode {
+                    let (delivered, attempted) = match setup.origin {
+                        Origin::Hotkey { target } if setup.origin.pastes() => {
+                            (paste::paste_take(target, &formatted), true)
+                        }
+                        Origin::Pill { target } => {
+                            let ok = paste::is_target_live(target)
+                                && paste::refocus_if_self_foreground(target)
+                                && paste::paste_take(Some(target), &formatted);
+                            (ok, true)
+                        }
+                        _ => (false, false),
+                    };
+                    (delivered, None, None, attempted)
+                } else {
+                    // Pasted before the history row is written, so the row says whether it landed.
+                    let attempted = paste.is_some();
+                    let delivered =
+                        paste.is_some_and(|p| p.deliver_with_learning(&formatted, allow_learning));
+                    (delivered, None, None, attempted)
+                };
+            let paste_ms = paste_started.elapsed().as_millis() as u64;
+            let total_ms = timing.stop_started.elapsed().as_millis() as u64;
+            let latency = build_take_latency(
+                timing.mic_open_ms,
+                timing.first_partial_ms,
+                transcribe_ms,
+                paste_ms,
+                total_ms,
+                paste_attempted && !inserted,
+                cpu_fallback,
+            );
+
+            let meta = TakeMeta {
+                raw_text: any_modified.then_some(raw_after_stt),
+                dictionary_text: any_modified.then_some(dict_outcome.text),
+                snippet_triggered: dict_outcome.snippet_triggered,
+                snippet_warning: dict_outcome.warning,
+                lens: Some(setup.voice_lens),
+                routed_to_pad,
+            };
             let model = result["model"].as_str().unwrap_or(DEFAULT_STT_MODEL_ID);
-            (text, model.to_string(), inserted, None)
+            (formatted, model.to_string(), inserted, pad_notice, meta, latency)
         }
         Err(error) => {
             eprintln!("[mini] dictation: transcribe failed: {}", error.code());
@@ -743,34 +1102,86 @@ fn transcribe(setup: &TakeSetup, final_dir: &str, audio: &[f32], live: &str,
             if live.is_empty() {
                 return Ending::Failed(error.code());
             }
-            (live.to_string(), STREAMING_STT_MODEL_ID.to_string(), false, Some(error.code()))
+            let latency = build_take_latency(
+                timing.mic_open_ms,
+                timing.first_partial_ms,
+                transcribe_ms,
+                0,
+                timing.stop_started.elapsed().as_millis() as u64,
+                false,
+                false,
+            );
+            (
+                live.to_string(),
+                STREAMING_STT_MODEL_ID.to_string(),
+                false,
+                Some(error.code()),
+                TakeMeta::default(),
+                latency,
+            )
         }
     };
-    save_take(setup, audio, text, model, inserted, kept_because)
+    save_take(setup, cancelled, audio, text, model, inserted, kept_because, meta, Some(latency))
 }
 
-fn save_take(setup: &TakeSetup, audio: &[f32], text: String, model: String, inserted: bool,
-             kept_because: Option<&'static str>) -> Ending {
+#[derive(Default)]
+struct TakeMeta {
+    raw_text: Option<String>,
+    dictionary_text: Option<String>,
+    snippet_triggered: Option<String>,
+    snippet_warning: Option<crate::dictionary::SnippetWarning>,
+    lens: Option<VoiceLens>,
+    routed_to_pad: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_take(
+    setup: &TakeSetup,
+    cancelled: &AtomicBool,
+    audio: &[f32],
+    text: String,
+    model: String,
+    inserted: bool,
+    kept_because: Option<&'static str>,
+    meta: TakeMeta,
+    latency: Option<TakeLatency>,
+) -> Ending {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ending::Cancelled;
+    }
     let at = SystemTime::now();
+    let epoch_ms = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let take = Take {
-        id: format!("take-{}", at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()),
+        id: format!("take-{epoch_ms}"),
         text,
-        at: time::OffsetDateTime::from(at)
-            .format(&time::format_description::well_known::Rfc3339)
+        at: automater_std::time::OffsetDateTime::from(at)
+            .format(&automater_std::time::format_description::well_known::Rfc3339)
             .unwrap_or_default(),
+        ts: Some(epoch_ms),
         engine: "local".into(),
         model,
         inserted,
         duration_ms: Some(audio.len() as u64 * 1_000 / u64::from(STT_SAMPLE_RATE)),
         kept: kept_because.map(|_| true),
+        raw_text: meta.raw_text,
+        dictionary_text: meta.dictionary_text,
+        snippet_triggered: meta.snippet_triggered,
+        snippet_warning: meta.snippet_warning,
+        lens: meta.lens,
+        routed_to_pad: meta.routed_to_pad,
     };
-    let notice = if setup.activity.append_take(setup.activity_generation, &take).is_err() {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ending::Cancelled;
+    }
+    let notice = if setup.private_mode {
+        kept_because
+    } else if setup.activity.append_take(setup.activity_generation, &take).is_err() {
         eprintln!("[mini] dictation: the take was not saved to history");
         Some("transcript_not_saved")
     } else {
         kept_because
     };
-    Ending::Take(take, notice)
+    Ending::Take(take, notice, latency)
 }
 
 fn model_dir(models_dir: &Path, model_id: &str) -> String {
@@ -961,6 +1372,9 @@ mod tests {
 
         fn history(&self) -> Vec<Value> {
             history::read_recent(&self.host.app_data_dir, 200)
+                .into_iter()
+                .filter_map(|v| crate::ipc_json::from_automater_value(&v).ok())
+                .collect()
         }
     }
 
@@ -1210,7 +1624,7 @@ mod tests {
         let env = [("FAKE_VOICE_LOW_MEMORY", "transcribe"), ("FAKE_VOICE_STOP_TEXT", "HELLO FROM THE STREAM")];
         let rig = Rig::new("kept", &env, FakeSource::new(), true);
         rig.host.dictionary.upsert(crate::dictionary::Edit {
-            id: None, spoken: "the stream".into(), preferred: "live recognition".into(),
+            id: None, spoken: "the stream".into(), preferred: "live recognition".into(), kind: None,
         }).expect("dictionary");
         assert_eq!(rig.start(), Ok(()));
         rig.wait_for("live words", |view| !view.live_text.is_empty());
@@ -1230,7 +1644,7 @@ mod tests {
     fn a_final_pass_that_fails_once_then_works_is_the_take() {
         let rig = Rig::new("retried", &[("FAKE_VOICE_LOW_MEMORY", "transcribe:1")], FakeSource::new(), true);
         rig.host.dictionary.upsert(crate::dictionary::Edit {
-            id: None, spoken: "fake voice worker".into(), preferred: "test engine".into(),
+            id: None, spoken: "fake voice worker".into(), preferred: "test engine".into(), kind: None,
         }).expect("dictionary");
         assert_eq!(rig.start(), Ok(()));
         rig.wait_for("live words", |view| !view.live_text.is_empty());
@@ -1728,5 +2142,352 @@ mod tests {
             accents.update(text, false);
         }
         assert_eq!(accents.shown, ("héllo".into(), "wörld 👋".into()));
+    }
+
+    #[test]
+    fn pill_origin_pastes_while_window_and_pad_origins_do_not() {
+        let target = paste::Target { window: 0x1234, process_id: 4_242 };
+        assert!(!Origin::Window.pastes());
+        assert!(!Origin::Pad.pastes());
+        assert!(Origin::Pill { target }.pastes());
+        assert!(should_learn_corrections(None, VoiceLens::Raw));
+        assert!(!should_learn_corrections(Some("my sig"), VoiceLens::Raw));
+        assert!(!should_learn_corrections(None, VoiceLens::Clean));
+    }
+
+    #[test]
+    fn take_applies_spoken_snippets_and_voice_lens_and_records_provenance_without_touching_clipboard() {
+        let (_, final_clip, writes, reads) = paste::mock_clipboard::with(Some("untouched"), false, || {
+            let rig = Rig::new(
+                "take-lens-snippet",
+                &[("FAKE_VOICE_TRANSCRIPT", "um my intro, the the build is ready")],
+                FakeSource::new(),
+                true,
+            );
+            rig.host
+                .dictionary
+                .upsert(crate::dictionary::Edit {
+                    id: None,
+                    spoken: "my intro".into(),
+                    preferred: "hi team".into(),
+                    kind: Some(crate::dictionary::EntryKind::Snippet),
+                })
+                .expect("snippet");
+            rig.host.settings.lock().expect("settings").voice_lens = VoiceLens::Clean;
+            take_once(&rig);
+
+            let take = rig.host.dictation.view().last_result.expect("result");
+            assert_eq!(take.text, "Hi team, the build is ready.");
+            assert_eq!(take.raw_text.as_deref(), Some("um my intro, the the build is ready"));
+            assert_eq!(take.dictionary_text.as_deref(), Some("um hi team, the the build is ready"));
+            assert_eq!(take.snippet_triggered.as_deref(), Some("my intro"));
+            assert_eq!(take.lens, Some(VoiceLens::Clean));
+            assert!(take.ts.is_some());
+
+            // Retroactive reformat switches to Bullets PRESERVING snippet expansion ("Hi team")
+            // and updates the on-disk ledger by take.id without writing to the clipboard!
+            rig.host.reformat_last_take(VoiceLens::Bullets, false).expect("reformat");
+            let reformatted = rig.host.dictation.view().last_result.expect("reformatted");
+            assert_eq!(reformatted.id, take.id);
+            assert_eq!(reformatted.lens, Some(VoiceLens::Bullets));
+            assert_eq!(reformatted.text, "- Hi team\n- The build is ready");
+            assert_eq!(reformatted.raw_text.as_deref(), Some("um my intro, the the build is ready"));
+            assert_eq!(
+                reformatted.dictionary_text.as_deref(),
+                Some("um hi team, the the build is ready")
+            );
+            assert_eq!(reformatted.snippet_triggered.as_deref(), Some("my intro"));
+            let ledger_reformatted = rig.host.activity.recent_takes(1);
+            assert_eq!(ledger_reformatted[0].text, "- Hi team\n- The build is ready");
+
+            // Undo snippet reverts text & dictionary_text back to raw_text, clears snippet_triggered,
+            // and updates the ledger cleanly.
+            rig.host.undo_last_snippet(false).expect("undo");
+            let undone = rig.host.dictation.view().last_result.expect("undone");
+            assert_eq!(undone.text, "um my intro, the the build is ready");
+            assert_eq!(undone.dictionary_text.as_deref(), Some("um my intro, the the build is ready"));
+            assert_eq!(undone.snippet_triggered, None);
+            assert_eq!(undone.lens, Some(VoiceLens::Raw));
+            let ledger_undone = rig.host.activity.recent_takes(1);
+            assert_eq!(ledger_undone[0].text, "um my intro, the the build is ready");
+            assert_eq!(ledger_undone[0].snippet_triggered, None);
+
+            // Second undo when snippet_triggered is None is a clean no-op (does not alter text).
+            rig.host.reformat_last_take(VoiceLens::Clean, false).expect("clean");
+            let cleaned_text = rig.host.dictation.view().last_result.unwrap().text;
+            rig.host.undo_last_snippet(false).expect("noop undo");
+            assert_eq!(rig.host.dictation.view().last_result.unwrap().text, cleaned_text);
+        });
+        assert_eq!(final_clip.as_deref(), Some("untouched"));
+        assert_eq!(writes, 0, "preview-first reformat/undo must never write clipboard");
+        assert_eq!(reads, 0, "non-clipboard snippet must never read clipboard");
+    }
+
+    #[test]
+    fn cancel_during_transcription_aborts_without_pasting_or_saving() {
+        // Delay warm/transcribe slightly so we can reliably cancel while in Transcribing phase.
+        let rig = Rig::new("cancel-transcribing", &[("FAKE_VOICE_WARM_MS", "500")], FakeSource::new(), true);
+        assert_eq!(rig.start(), Ok(()));
+        thread::sleep(Duration::from_millis(120));
+        rig.host.stop_take();
+        rig.wait_for("transcribing", |view| view.phase == DictationPhase::Transcribing);
+        rig.host.cancel_take();
+        let idle = rig.wait_for("idle after cancel", |view| view.phase == DictationPhase::Idle && !rig.host.dictation.is_busy());
+        assert!(idle.last_result.is_none());
+        assert!(rig.history().is_empty(), "cancelled transcription must never save to history");
+    }
+
+    #[test]
+    fn pad_capture_armed_suppresses_external_paste_and_appends_to_note_respecting_limit() {
+        let rig = Rig::new("pad-capture-routing", &[("FAKE_VOICE_TRANSCRIPT", "first catch pad idea")], FakeSource::new(), true);
+        rig.host.set_pad_capture_armed(true);
+        assert!(rig.host.snapshot().pad_capture_armed);
+
+        // Even with a Pill origin, pad_capture_armed suppresses paste and routes to Catch Pad!
+        let target = paste::Target { window: 0x1234, process_id: 4_242 };
+        let notified = Arc::clone(&rig.notified);
+        rig.host
+            .start_take_with_origin(
+                Arc::new(move || { notified.fetch_add(1, Ordering::SeqCst); }),
+                Origin::Pill { target },
+            )
+            .expect("start");
+        let listening = rig.host.dictation.view();
+        assert!(!listening.will_paste, "pad capture must report will_paste=false");
+        rig.wait_for("live", |v| !v.live_text.is_empty());
+        rig.host.stop_take();
+        let done = rig.wait_for("result", |v| v.phase == DictationPhase::Result);
+        let take = done.last_result.expect("take");
+        assert!(!take.inserted, "external paste must be suppressed");
+        assert_eq!(take.routed_to_pad, Some(true));
+        assert_eq!(rig.host.current_settings().note, "first catch pad idea");
+
+        // Second take appends with newline separator cleanly.
+        take_once(&rig);
+        assert_eq!(rig.host.current_settings().note, "first catch pad idea\nfirst catch pad idea");
+
+        // Exceeding MAX_NOTE_BYTES rejects cleanly without corrupting existing note.
+        let near_max = "x".repeat(crate::settings::MAX_NOTE_BYTES - 5);
+        rig.host
+            .set_settings(serde_json::from_value(json!({ "note": near_max })).unwrap())
+            .unwrap();
+        assert_eq!(rig.host.append_to_pad("overflowing text"), Err("note_too_large".into()));
+        assert_eq!(rig.host.current_settings().note.len(), crate::settings::MAX_NOTE_BYTES - 5);
+    }
+
+    #[test]
+    fn clearing_activity_wipes_in_memory_take_and_wingsuit_and_invalidates_inflight() {
+        let rig = Rig::new("clear-activity", &[], FakeSource::new(), true);
+        take_once(&rig);
+        assert!(rig.host.snapshot().last_result.is_some());
+        assert!(rig.host.snapshot().last_take_preview.is_some());
+
+        rig.host.purge_history().expect("purge");
+        let after_purge = rig.host.snapshot();
+        assert!(after_purge.last_result.is_none());
+        assert!(after_purge.last_take_preview.is_none());
+        assert!(after_purge.last_take_id.is_none());
+        assert!(after_purge.last_take_at.is_none());
+        assert!(after_purge.recent_takes.is_empty());
+
+        // Clearing all activity also clears Wingsuit recent tasks and undo depth.
+        rig.host.wingsuit.accept_disclosure().unwrap();
+        rig.host.wingsuit.set_mode(automater_wingsuit_core::ExecutionMode::Drive).unwrap();
+        let _ = rig.host.wingsuit.run_utterance("scroll down").unwrap();
+        assert!(!rig.host.snapshot().wingsuit.recent_tasks.is_empty());
+        assert_eq!(rig.host.snapshot().wingsuit.undo_depth, 1);
+
+        rig.host.clear_all_activity().expect("clear all");
+        let after_clear = rig.host.snapshot();
+        assert!(after_clear.last_result.is_none());
+        assert!(after_clear.wingsuit.recent_tasks.is_empty());
+        assert_eq!(after_clear.wingsuit.undo_depth, 0);
+
+        // An in-flight take whose activity_generation was invalidated by purge/clear
+        // must never repopulate `last_result` or on-disk history when it finishes.
+        assert_eq!(rig.start(), Ok(()));
+        rig.wait_for("live words", |view| !view.live_text.is_empty());
+        rig.host.purge_history().expect("purge in-flight");
+        rig.host.stop_take();
+        rig.wait_for("in-flight settled", |view| {
+            view.phase == DictationPhase::Idle && !rig.host.dictation.is_busy()
+        });
+        assert!(rig.host.snapshot().last_result.is_none());
+        assert!(rig.history().is_empty());
+    }
+
+    #[test]
+    fn private_mode_suppresses_disk_history_clipboard_reads_and_pad_writes() {
+        let (_, final_clip, writes, reads) =
+            paste::mock_clipboard::with(Some("super-secret-clipboard"), false, || {
+                let rig = Rig::new(
+                    "private-mode-suppression",
+                    &[("FAKE_VOICE_TRANSCRIPT", "check my link")],
+                    FakeSource::new(),
+                    true,
+                );
+                rig.host
+                    .dictionary
+                    .upsert(crate::dictionary::Edit {
+                        id: None,
+                        spoken: "my link".into(),
+                        preferred: "URL={{clipboard}}".into(),
+                        kind: Some(crate::dictionary::EntryKind::Snippet),
+                    })
+                    .expect("snippet");
+                rig.host.set_pad_capture_armed(true);
+                rig.host.set_private_mode(true);
+                assert!(rig.host.snapshot().private_mode);
+
+                take_once(&rig);
+
+                // In-memory result exists with PrivateMode warning, NOT persisted to disk ledger or Pad!
+                let snap = rig.host.snapshot();
+                let take = snap.last_result.expect("in-memory result");
+                assert_eq!(
+                    take.snippet_warning,
+                    Some(crate::dictionary::SnippetWarning::PrivateMode)
+                );
+                assert!(!take.text.contains("super-secret-clipboard"));
+                assert_eq!(take.routed_to_pad, None);
+                assert!(rig.history().is_empty(), "private take must NEVER write to disk ledger");
+                assert!(
+                    rig.host.current_settings().note.is_empty(),
+                    "private take must NEVER persist to Catch Pad settings.note"
+                );
+                assert!(
+                    snap.last_latency.is_some(),
+                    "pure local latency timings recorded in memory"
+                );
+                // Clearing activity wipes last_latency too.
+                rig.host.purge_history().expect("purge");
+                assert!(rig.host.snapshot().last_latency.is_none());
+            });
+        assert_eq!(final_clip.as_deref(), Some("super-secret-clipboard"));
+        assert_eq!(reads, 0, "private mode must NEVER read OS clipboard");
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn take_latency_records_local_timings_cold_model_and_hints_and_clears_on_purge() {
+        let cold = build_take_latency(12, Some(180), 2_600, 15, 2_700, false, false);
+        assert!(cold.cold_model);
+        assert_eq!(cold.hint.as_deref(), Some("Cold speech model warm-up"));
+
+        let fallback_paste = build_take_latency(10, Some(150), 300, 20, 340, true, false);
+        assert!(!fallback_paste.cold_model);
+        assert_eq!(fallback_paste.hint.as_deref(), Some("Paste fell back to clipboard"));
+
+        let cpu_fb = build_take_latency(10, None, 400, 5, 420, false, true);
+        assert!(!cpu_fb.cold_model);
+        assert_eq!(cpu_fb.hint.as_deref(), Some("CPU fallback active"));
+
+        let fast = build_take_latency(8, Some(110), 220, 4, 240, false, false);
+        assert!(!fast.cold_model);
+        assert_eq!(fast.hint, None);
+
+        // Live fake worker take populates MiniState.lastLatency and clears on clear_all_activity.
+        let rig = Rig::new("take-latency-e2e", &[], FakeSource::new(), true);
+        take_once(&rig);
+        let snap = rig.host.snapshot();
+        let latency = snap.last_latency.as_ref().expect("latency recorded");
+        assert!(latency.first_partial_ms.is_some());
+        let json = serde_json::to_value(&snap).expect("json");
+        assert!(json["lastLatency"]["micOpenMs"].is_u64());
+        assert!(json["lastLatency"]["transcribeMs"].is_u64());
+        assert!(json["lastLatency"]["totalMs"].is_u64());
+
+        rig.host.clear_all_activity().expect("clear");
+        assert!(rig.host.snapshot().last_latency.is_none());
+    }
+
+    #[test]
+    fn per_app_voice_profile_drives_effective_lens_during_dictation() {
+        let rig = Rig::new(
+            "per-app-lens-dictation",
+            &[("FAKE_VOICE_TRANSCRIPT", "first item, second item")],
+            FakeSource::new(),
+            true,
+        );
+        // Global lens is Raw; save Bullets profile specifically for `notion`.
+        rig.host.set_app_voice_profile("Notion.exe", Some(VoiceLens::Bullets)).expect("save profile");
+        rig.host.set_active_app_for_test(paste::classify_app("notion"));
+        assert_eq!(rig.host.effective_lens(), VoiceLens::Bullets);
+        assert_eq!(rig.host.snapshot().effective_lens, VoiceLens::Bullets);
+
+        take_once(&rig);
+        let take = rig.host.dictation.view().last_result.expect("take");
+        assert_eq!(take.lens, Some(VoiceLens::Bullets));
+        assert_eq!(take.text, "- First item\n- Second item");
+
+        // Clearing profile falls back cleanly to global settings.voice_lens (Raw).
+        rig.host.set_app_voice_profile("notion", None).expect("clear profile");
+        assert_eq!(rig.host.effective_lens(), VoiceLens::Raw);
+        assert_eq!(rig.host.snapshot().effective_lens, VoiceLens::Raw);
+    }
+
+    #[test]
+    fn dictation_lifecycle_plays_start_stop_and_error_alert_cues_when_enabled() {
+        use crate::speech::{tests::FakeSink, AlertCue, Speech, ALERT_CUE_RATE};
+
+        let mut rig = Rig::new("dictation-alert-cues", &[], FakeSource::new(), true);
+        let sink = Arc::new(FakeSink::default());
+        let speech_engine = Arc::new(Engine::start(crate::engine::EngineConfig {
+            locate: Box::new(|| None),
+            idle_stop: IDLE_STOP,
+            reply_timeout: REPLY_TIMEOUT,
+        }));
+        rig.host.speech = Arc::new(Speech::start(
+            speech_engine,
+            Arc::clone(&sink) as Arc<dyn crate::speech::AudioSink>,
+            rig.host.dictation.busy_flag(),
+        ));
+
+        take_once(&rig);
+        let played = sink.wait_for(2);
+        let start_sig = (
+            (ALERT_CUE_RATE as usize * AlertCue::DictationStart.duration_ms()) / 1_000,
+            ALERT_CUE_RATE,
+            AlertCue::DictationStart.volume(),
+        );
+        let stop_sig = (
+            (ALERT_CUE_RATE as usize * AlertCue::DictationStop.duration_ms()) / 1_000,
+            ALERT_CUE_RATE,
+            AlertCue::DictationStop.volume(),
+        );
+        assert_eq!(played[0], start_sig);
+        assert_eq!(played[1], stop_sig);
+
+        // When audioAlerts is disabled, taking dictation plays no additional cues.
+        rig.host
+            .set_settings(serde_json::from_value(json!({ "audioAlerts": false })).expect("patch"))
+            .expect("disable alerts");
+        take_once(&rig);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(sink.played().len(), 2);
+
+        // Re-enabled + missing models failure plays AlertCue::Error.
+        let mut fail_rig = Rig::new("dictation-alert-error", &[], FakeSource::new(), false);
+        let fail_sink = Arc::new(FakeSink::default());
+        let fail_engine = Arc::new(Engine::start(crate::engine::EngineConfig {
+            locate: Box::new(|| None),
+            idle_stop: IDLE_STOP,
+            reply_timeout: REPLY_TIMEOUT,
+        }));
+        fail_rig.host.speech = Arc::new(Speech::start(
+            fail_engine,
+            Arc::clone(&fail_sink) as Arc<dyn crate::speech::AudioSink>,
+            fail_rig.host.dictation.busy_flag(),
+        ));
+        assert_eq!(fail_rig.start(), Err("models_missing".into()));
+        let err_played = fail_sink.wait_for(1);
+        assert_eq!(
+            err_played,
+            [(
+                (ALERT_CUE_RATE as usize * AlertCue::Error.duration_ms()) / 1_000,
+                ALERT_CUE_RATE,
+                AlertCue::Error.volume(),
+            )]
+        );
     }
 }

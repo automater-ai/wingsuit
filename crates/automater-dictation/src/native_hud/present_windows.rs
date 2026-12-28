@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! UpdateLayeredWindow presenter — CPU present of premultiplied BGRA.
 //!
 //! Push-mode GDI: no swapchain, no device-lost states, immune to DWM

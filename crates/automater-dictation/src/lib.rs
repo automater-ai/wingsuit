@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Dictation building blocks with no Automater Core coupling, shared by
 //! Automater Lite (`apps/companion`) and Automater Mini (`apps/mini`).
 //!

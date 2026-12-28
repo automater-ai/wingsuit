@@ -2,7 +2,7 @@
 //! Minimal JSON-RPC 2.0 wire types and MCP protocol version negotiation for
 //! newline-delimited stdio framing.
 
-use serde_json::{json, Value};
+use automater_json::{json, Value};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -35,7 +35,7 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
 
 pub fn parse_line(line: &str) -> Result<RpcMessage, (Option<Value>, i64, &'static str)> {
     let parsed: Value =
-        serde_json::from_str(line).map_err(|_| (None, PARSE_ERROR, "Parse error"))?;
+        automater_json::from_str(line).map_err(|_| (None, PARSE_ERROR, "Parse error"))?;
     let Some(obj) = parsed.as_object() else {
         return Err((None, INVALID_REQUEST, "Invalid Request"));
     };
@@ -56,7 +56,7 @@ pub fn parse_line(line: &str) -> Result<RpcMessage, (Option<Value>, i64, &'stati
 }
 
 pub fn response_line(id: &Value, result: Value) -> String {
-    let mut s = serde_json::to_string(&json!({
+    let mut s = automater_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": result,
@@ -69,7 +69,7 @@ pub fn response_line(id: &Value, result: Value) -> String {
 }
 
 pub fn error_line(id: Option<&Value>, code: i64, message: &str) -> String {
-    let mut s = serde_json::to_string(&json!({
+    let mut s = automater_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id.cloned().unwrap_or(Value::Null),
         "error": {

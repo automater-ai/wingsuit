@@ -11,7 +11,7 @@
 //! everything else.
 
 use crate::state::Mic;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use automater_std::base64;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     Arc,
@@ -160,7 +160,7 @@ pub fn pcm16_le(samples: &[f32]) -> Vec<u8> {
 
 /// The worker's `pcm16` field: base64 of [`pcm16_le`].
 pub fn pcm16_base64(samples: &[f32]) -> String {
-    STANDARD.encode(pcm16_le(samples))
+    base64::encode_standard(pcm16_le(samples))
 }
 
 /// A lock-free single-producer, single-consumer ring of f32 samples (bit
@@ -467,6 +467,41 @@ pub(crate) mod tests {
             resampler.push(part, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn repeated_recorded_chunks_keep_a_bounded_carry_and_a_stable_ring() {
+        let mut resampler = Resampler::new(48_000);
+        let mut decoded = Vec::new();
+        let chunk: Vec<f32> = (0..480)
+            .map(|n| (n as f32 / 48.0).sin())
+            .collect();
+        let started = std::time::Instant::now();
+        for _ in 0..2_000 {
+            resampler.push(&chunk, &mut decoded);
+        }
+        let elapsed = started.elapsed();
+        let step = (48_000 / gcd(48_000, STT_SAMPLE_RATE)) as usize;
+        assert!(
+            resampler.carry.len() < step,
+            "carry grew to {} (step {step})",
+            resampler.carry.len()
+        );
+        assert_eq!(decoded.len(), 16_000 * 20);
+        assert!(elapsed < std::time::Duration::from_secs(2), "resample soak took {elapsed:?}");
+
+        let (writer, reader) = ring(16_000);
+        let mut window = [0.0f32; 480];
+        let dropped_at_start = reader.dropped();
+        for _ in 0..2_000 {
+            writer.push(chunk.iter().copied());
+            while reader.drain(&mut window) == window.len() {}
+        }
+        assert_eq!(
+            reader.dropped(),
+            dropped_at_start,
+            "a drained ring dropped samples across the soak"
+        );
     }
 
     #[test]

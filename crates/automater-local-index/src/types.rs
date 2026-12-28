@@ -2,11 +2,10 @@
 //! Public domain types, provider identifiers, and search/read contracts for
 //! `automater-local-index`.
 
-use serde::{Deserialize, Serialize};
+use automater_json::{JsonDeserialize, JsonSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use thiserror::Error;
 
 /// Default number of hits returned by `search`.
 pub const DEFAULT_LIMIT: usize = 8;
@@ -34,17 +33,17 @@ pub const MAX_QUERY_CHARS: usize = 512;
 pub const MAX_QUERY_TERMS: usize = 12;
 
 /// The five core local providers supported by `automater-local-index`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, JsonSerialize, JsonDeserialize)]
 pub enum ProviderId {
-    #[serde(rename = "claude-code")]
+    #[json(rename = "claude-code")]
     Claude,
-    #[serde(rename = "codex")]
+    #[json(rename = "codex")]
     Codex,
-    #[serde(rename = "gemini")]
+    #[json(rename = "gemini")]
     Gemini,
-    #[serde(rename = "grok")]
+    #[json(rename = "grok")]
     Grok,
-    #[serde(rename = "grok-bot")]
+    #[json(rename = "grok-bot")]
     GrokBot,
 }
 
@@ -97,8 +96,8 @@ impl fmt::Display for ProviderId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
@@ -122,8 +121,8 @@ impl Role {
 }
 
 /// Optional user configuration loaded from `config.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase", default)]
 pub struct IndexConfig {
     /// Restrict indexing to these providers when present and non-empty.
     pub providers: Option<Vec<ProviderId>>,
@@ -173,8 +172,8 @@ pub struct SourceFile {
     pub mtime_ms: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct IndexedMessage {
     pub ordinal: u32,
     pub role: Role,
@@ -182,8 +181,8 @@ pub struct IndexedMessage {
     pub at: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct ParsedSession {
     pub id: String,
     pub provider: ProviderId,
@@ -197,8 +196,8 @@ pub struct ParsedSession {
     pub messages: Vec<IndexedMessage>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub enum RelaxationStage {
     #[default]
     None,
@@ -230,16 +229,16 @@ pub struct SearchArgs {
     pub auto_refresh: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct SearchEvidence {
     pub ordinal: u32,
     pub match_text: String,
     pub reply: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct SearchHit {
     pub session_id: String,
     pub provider: ProviderId,
@@ -254,8 +253,8 @@ pub struct SearchHit {
     pub evidence: Option<SearchEvidence>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub returned_hits: usize,
@@ -267,8 +266,8 @@ pub struct SearchResult {
     pub discovery_incomplete: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub enum GetLevel {
     #[default]
     Excerpt,
@@ -310,8 +309,8 @@ impl GetArgs {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct GetResult {
     pub session_id: String,
     pub provider: ProviderId,
@@ -332,8 +331,8 @@ pub struct GetResult {
     pub next_cursor: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct RefreshReport {
     pub indexed: usize,
     pub skipped: usize,
@@ -342,8 +341,8 @@ pub struct RefreshReport {
     pub discovery_incomplete: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "camelCase")]
 pub struct IndexStatus {
     pub index_path: String,
     pub config_path: Option<String>,
@@ -355,16 +354,38 @@ pub struct IndexStatus {
     pub discovery_incomplete: bool,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum IndexError {
-    #[error("invalid_request: {0}")]
     InvalidRequest(String),
-    #[error("session_not_found: {0}")]
     SessionNotFound(String),
-    #[error("sqlite error ({code}): {message}")]
     Sqlite { code: i32, message: String },
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for IndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(msg) => write!(f, "invalid_request: {msg}"),
+            Self::SessionNotFound(msg) => write!(f, "session_not_found: {msg}"),
+            Self::Sqlite { code, message } => write!(f, "sqlite error ({code}): {message}"),
+            Self::Io(err) => write!(f, "io error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for IndexError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for IndexError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 impl IndexError {

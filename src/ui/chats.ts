@@ -15,7 +15,7 @@ export interface ChatsViewState {
   nextCursor: number | null;
   loading: boolean;
   detail: ChatSessionDetail | null;
-  detailLoading: boolean;
+  detailRequest: symbol | null;
 }
 
 export const CHAT_PROVIDERS: { id: ChatProviderFilter; shortLabel: string; label: string }[] = [
@@ -35,8 +35,34 @@ export function emptyChatsView(): ChatsViewState {
     nextCursor: null,
     loading: false,
     detail: null,
-    detailLoading: false,
+    detailRequest: null,
   };
+}
+
+// Back and tab changes retire the request, even when the user opens the same session again.
+export function beginChatDetail(chats: ChatsViewState, append: boolean) {
+  const request = Symbol();
+  chats.detailRequest = request;
+  if (!append) chats.detail = null;
+  return (result?: ChatSessionDetail): boolean => {
+    if (chats.detailRequest !== request) return false;
+    chats.detailRequest = null;
+    if (result && !append) {
+      chats.detail = result;
+    } else if (result && chats.detail?.sessionId === result.sessionId) {
+      const seen = new Set(chats.detail.messages.map((m) => m.ordinal));
+      chats.detail = {
+        ...result,
+        messages: [...chats.detail.messages, ...result.messages.filter((m) => !seen.has(m.ordinal))],
+      };
+    }
+    return true;
+  };
+}
+
+export function backToChats(chats: ChatsViewState): void {
+  chats.detailRequest = null;
+  chats.detail = null;
 }
 
 export function providerBadgeLabel(provider: ChatProviderId): string {
@@ -107,7 +133,7 @@ export function renderChats(
   now: number,
 ): string {
   if (chats.detail) {
-    return renderDetail(chats.detail, chats.detailLoading, now);
+    return renderDetail(chats.detail, chats.detailRequest !== null, now);
   }
 
   const total = summary?.totalSessions ?? chats.hits.length;
@@ -122,8 +148,9 @@ export function renderChats(
   }).join('');
 
   let listHtml: string;
-  if (chats.detailLoading) {
-    listHtml = '<p class="hint chats-empty">Opening conversation…</p>';
+  if (chats.detailRequest) {
+    listHtml = `<button type="button" class="link-button chat-back" data-action="chat-back">${icons.chevronLeft}<span>Chats</span></button>
+      <p class="hint chats-empty">Opening conversation…</p>`;
   } else if (chats.hits.length === 0) {
     if (indexing) {
       listHtml = '<p class="hint chats-empty">Scanning local sessions across Claude Code, Codex, Gemini CLI, Grok CLI and Grok Bot…</p>';

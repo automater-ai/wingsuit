@@ -5,32 +5,30 @@
 //! to the first Automater app that accepts, walking the same endpoint files
 //! in the same order: Lite, Desktop, Mini, then the legacy `tts.json`.
 //!
-//! It never opens a window, never prints, never fails the hook (exit 0
-//! whatever happens) and never leaves this computer: only loopback
-//! addresses are posted to. `AUTOMATER_TTS_DISABLE` turns it off.
+//! It never opens a window, never fails the hook (exit 0 whatever happens)
+//! and never leaves this computer: only loopback addresses are posted to.
+//! `AUTOMATER_TTS_DISABLE` turns the voice off.
+//!
+//! A `PermissionRequest` is a question instead: it goes to a running Mini
+//! (`answers`), and the person's answer there is printed for Claude, or with
+//! `hook codex` for Codex. That is all it ever prints. Without an answer it
+//! prints nothing, and the AI's own question decides.
 //!
 //! Not ported from the Python client: the PulseAudio, cloud and offline
 //! rungs, typed replies, `AUTOMATER_TTS_URL`, `AUTOMATER_TTS_META`, the WSL
 //! profile roots and its Windows dead-pid check.
 
-use crate::paths;
+use crate::{answers, hooks_installer, paths};
 use serde_json::{json, Map, Value};
 use std::{
     ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
-/// Probe order (the client's `ENDPOINT_FILES`).
-const ENDPOINT_FILES: [&str; 4] = [
-    "voice/endpoints/lite.json",
-    "voice/endpoints/desktop.json",
-    "voice/endpoints/mini.json",
-    "tts.json",
-];
 /// The client's `AUTOMATER_TTS_TIMEOUT` default, per endpoint.
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// A hook document is a few KiB; anything past this is not one.
@@ -42,16 +40,146 @@ const META_CAP: usize = 256;
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
+/// Seconds to wait where the AI keeps its own question open meanwhile: as
+/// long as that takes, but the hook ends by itself.
+pub const OPEN_HOLD: u64 = hooks_installer::CLAUDE_TIMEOUT - 60;
+/// Seconds to wait where it hides its question until the hook ends.
+pub const SHORT_HOLD: u64 = 30;
+/// How often a waiting hook looks whether its AI still runs.
+const PARENT_POLL: Duration = Duration::from_millis(500);
+
 /// The hook mode, from `main` before anything else starts. Always 0.
+/// `hook codex` is what Codex runs, for its questions only.
 pub fn run() -> i32 {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(STDIN_LIMIT).read_to_end(&mut input);
     let env = |key: &str| std::env::var_os(key);
-    if let Some(root) = config_root(&env) {
+    let codex = std::env::args_os().nth(2).is_some_and(|arg| arg == "codex");
+    let Some(root) = config_root(&env) else { return 0 };
+    let question = serde_json::from_slice::<Value>(&input).ok().filter(|hook| hook["hook_event_name"] == "PermissionRequest");
+    if let Some(question) = question {
+        ask(&question, codex, &root, &env);
+    } else if !codex {
         let pick = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|now| now.subsec_nanos() as usize).unwrap_or(0);
         announce(&input, &root, &env, pick);
     }
     0
+}
+
+/// Shows the AI's question in Mini and prints the person's answer. `None`
+/// (nothing printed) leaves the question to the AI.
+fn ask(hook: &Value, codex: bool, root: &Path, env: Env) -> Option<()> {
+    let hold = hold(hook, codex, env)?;
+    let parent_runs = parent_watch();
+    let project = env("CLAUDE_PROJECT_DIR").filter(|_| !codex).map(|dir| dir.to_string_lossy().into_owned());
+    let mut mini = answers::call(root, json!({
+        "agent": if codex { "codex" } else { "claude" },
+        "project": project,
+        // 0: as long as the AI's own question is open.
+        "hold": if hold == SHORT_HOLD { hold } else { 0 },
+        "document": hook,
+    }))?;
+    let answer = wait(&mut mini, Duration::from_secs(hold), &parent_runs)?;
+    let mut line = decision(hook, codex, &answer)?.to_string();
+    line.push('\n');
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(line.as_bytes()).and_then(|()| stdout.flush()).ok()?;
+    mini.write_all(b"{\"printed\":true}\n").ok()
+}
+
+/// How many seconds to wait for the person; `None` to leave Mini alone.
+fn hold(hook: &Value, codex: bool, env: Env) -> Option<u64> {
+    // Nobody is asked in this mode, so a hook would only hold it up.
+    if hook["permission_mode"] == "dontAsk" {
+        return None;
+    }
+    if codex {
+        return Some(SHORT_HOLD);
+    }
+    match env("CLAUDE_CODE_ENTRYPOINT")?.to_str()? {
+        // A terminal hides a background helper's question while a hook runs.
+        "cli" if hook["agent_id"].is_string() => Some(SHORT_HOLD),
+        "cli" | "claude-desktop" | "claude-vscode" => Some(OPEN_HOLD),
+        // `claude -p`, the SDK and whatever comes next: nobody sits there.
+        _ => None,
+    }
+}
+
+/// The answer from Mini; `None` when the time is up, Mini hangs up or the AI
+/// is gone.
+fn wait(mini: &mut TcpStream, hold: Duration, parent_runs: &dyn Fn() -> bool) -> Option<Value> {
+    let until = Instant::now() + hold;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || !parent_runs() {
+            return None;
+        }
+        mini.set_read_timeout(Some(left.min(PARENT_POLL))).ok()?;
+        match mini.peek(&mut [0u8; 1]) {
+            Ok(0) => return None,
+            Ok(_) => return answers::read_line(mini),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// What the AI reads. Only a plain yes allows, and Claude wants a plan or a
+/// question back with it (Codex takes nothing back).
+fn decision(hook: &Value, codex: bool, answer: &Value) -> Option<Value> {
+    let decision = if let Some(message) = answer["deny"].as_str() {
+        json!({ "behavior": "deny", "message": message })
+    } else {
+        let mut input = hook["tool_input"].as_object()?.clone();
+        let tool = hook["tool_name"].as_str().filter(|_| !codex);
+        if tool == Some("AskUserQuestion") {
+            input.insert("answers".into(), answer["answers"].as_object()?.clone().into());
+        } else if answer["allow"] != true {
+            return None;
+        }
+        match tool {
+            Some("AskUserQuestion" | "ExitPlanMode") => json!({ "behavior": "allow", "updatedInput": input }),
+            _ => json!({ "behavior": "allow" }),
+        }
+    };
+    Some(json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } }))
+}
+
+/// Whether the program that started this hook still runs. Claude leaves its
+/// hooks behind when it is killed; the system then hands them to another
+/// parent.
+#[cfg(unix)]
+fn parent_watch() -> impl Fn() -> bool {
+    let parent = std::os::unix::process::parent_id();
+    move || std::os::unix::process::parent_id() == parent
+}
+
+/// Whether the program that started this hook still runs; when the system
+/// cannot say, it counts as running and the time limit ends the wait.
+#[cfg(windows)]
+fn parent_watch() -> impl Fn() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::{
+            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+            Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        },
+    };
+    // SAFETY: the snapshot is closed here; the parent's handle stays open for
+    // the life of this short program, so its number cannot be given away.
+    let parent = unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok().and_then(|snapshot| {
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more && entry.th32ProcessID != std::process::id() {
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+            more.then(|| OpenProcess(PROCESS_SYNCHRONIZE, false, entry.th32ParentProcessID).ok()).flatten()
+        })
+    };
+    // SAFETY: the handle is the one opened above.
+    move || parent.is_none_or(|parent| unsafe { WaitForSingleObject(parent, 0) } != WAIT_OBJECT_0)
 }
 
 /// `AUTOMATER_VOICE_CONFIG_DIR`, else `<home>/.automater`.
@@ -159,7 +287,7 @@ fn payload(hook: &Value, line: &str, env: Env) -> Value {
 /// A uuid4, as the client sends, so receivers can dedupe across hops.
 fn request_id() -> String {
     let mut raw = [0u8; 16];
-    if getrandom::getrandom(&mut raw).is_err() {
+    if automater_std::rand::fill_bytes(&mut raw).is_err() {
         return String::new();
     }
     raw[6] = (raw[6] & 0x0f) | 0x40;
@@ -184,11 +312,13 @@ fn python_truthy(value: &Value) -> bool {
     }
 }
 
-/// `(url, token)` from each endpoint file in probe order, skipping the
-/// unreadable ones and repeated URLs.
+/// `(url, token)` from each endpoint file in probe order (ordered by
+/// `<root>/voice/receiver.json`), skipping unreadable ones and repeated URLs.
 pub(crate) fn endpoints(root: &Path) -> Vec<(String, String)> {
+    let pref = crate::speak::ReceiverPreference::parse(&crate::speak::read_receiver_preference(root))
+        .unwrap_or_default();
     let mut found: Vec<(String, String)> = Vec::new();
-    for file in ENDPOINT_FILES {
+    for file in pref.endpoint_files() {
         let Some(document) = fs::read(root.join(file)).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else {
             continue;
         };
@@ -448,6 +578,147 @@ mod tests {
         assert_eq!(loopback("http://192.0.2.1:45733"), None);
         assert_eq!(loopback("https://127.0.0.1:45733"), None);
         assert!(loopback("http://localhost:45733").is_some() && loopback("http://[::1]:45733").is_some());
+    }
+
+    #[test]
+    fn receiver_preference_reorders_endpoints_for_all_four_modes_and_falls_back() {
+        use crate::speak::{receiver_path, write_receiver_preference};
+        let scratch = Scratch::new("hook-receiver");
+        let root = scratch.0.join(".automater");
+        let (lite_url, _) = fake_app(202, r#"{"ok":true}"#);
+        let (desktop_url, _) = fake_app(202, r#"{"ok":true}"#);
+        let (mini_url, _) = fake_app(202, r#"{"ok":true}"#);
+        let (legacy_url, _) = fake_app(202, r#"{"ok":true}"#);
+        write_endpoint(&root, "voice/endpoints/lite.json", &lite_url, "lite-tok");
+        write_endpoint(&root, "voice/endpoints/desktop.json", &desktop_url, "desktop-tok");
+        write_endpoint(&root, "voice/endpoints/mini.json", &mini_url, "mini-tok");
+        write_endpoint(&root, "tts.json", &legacy_url, "legacy-tok");
+
+        let urls = || endpoints(&root).into_iter().map(|(url, _)| url).collect::<Vec<_>>();
+        let stop = hook(json!({ "hook_event_name": "Stop" }));
+        let env = env_of(&[]);
+
+        // Missing receiver.json -> auto: lite, desktop, mini, legacy
+        assert_eq!(urls(), vec![lite_url.clone(), desktop_url.clone(), mini_url.clone(), legacy_url.clone()]);
+        assert_eq!(announce(&stop, &root, &env, 0), Some(lite_url.clone()));
+
+        // "mini" -> mini, lite, desktop, legacy
+        write_receiver_preference(&root, "mini").expect("mini");
+        assert_eq!(urls(), vec![mini_url.clone(), lite_url.clone(), desktop_url.clone(), legacy_url.clone()]);
+        assert_eq!(announce(&stop, &root, &env, 0), Some(mini_url.clone()));
+
+        // "lite" -> lite, mini, desktop, legacy
+        write_receiver_preference(&root, "lite").expect("lite");
+        assert_eq!(urls(), vec![lite_url.clone(), mini_url.clone(), desktop_url.clone(), legacy_url.clone()]);
+        assert_eq!(announce(&stop, &root, &env, 0), Some(lite_url.clone()));
+
+        // "desktop" -> desktop, lite, mini, legacy
+        write_receiver_preference(&root, "desktop").expect("desktop");
+        assert_eq!(urls(), vec![desktop_url.clone(), lite_url.clone(), mini_url.clone(), legacy_url.clone()]);
+        assert_eq!(announce(&stop, &root, &env, 0), Some(desktop_url.clone()));
+
+        // "auto" -> lite, desktop, mini, legacy
+        write_receiver_preference(&root, "auto").expect("auto");
+        assert_eq!(urls(), vec![lite_url.clone(), desktop_url.clone(), mini_url.clone(), legacy_url.clone()]);
+
+        // Corrupt receiver.json -> falls back cleanly to auto
+        fs::write(receiver_path(&root), "{ corrupt").expect("corrupt");
+        assert_eq!(urls(), vec![lite_url, desktop_url, mini_url, legacy_url]);
+    }
+
+    fn asks(mode: &str, helper: bool) -> Value {
+        let mut hook = json!({
+            "hook_event_name": "PermissionRequest", "permission_mode": mode, "tool_name": "Bash", "tool_input": { "command": "ls" }
+        });
+        if helper {
+            hook["agent_id"] = "a69c".into();
+        }
+        hook
+    }
+
+    #[test]
+    fn a_question_waits_for_mini_only_where_somebody_sits() {
+        let held = |entry: &str, hook: &Value| hold(hook, false, &env_of(&[("CLAUDE_CODE_ENTRYPOINT", entry)]));
+        for entry in ["cli", "claude-desktop", "claude-vscode"] {
+            assert_eq!(held(entry, &asks("default", false)), Some(OPEN_HOLD), "{entry}");
+        }
+        // In a terminal Claude hides a helper's question while a hook runs.
+        assert_eq!(held("cli", &asks("default", true)), Some(SHORT_HOLD));
+        assert_eq!(held("claude-desktop", &asks("default", true)), Some(OPEN_HOLD));
+        // Codex hides every question.
+        assert_eq!(hold(&asks("default", false), true, &env_of(&[])), Some(SHORT_HOLD));
+
+        // Nobody can answer here, so waiting would only hold the run up.
+        for entry in ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "something-new", ""] {
+            assert_eq!(held(entry, &asks("default", false)), None, "{entry}");
+        }
+        assert_eq!(hold(&asks("default", false), false, &env_of(&[])), None);
+        assert_eq!(held("cli", &asks("dontAsk", false)), None);
+        assert_eq!(hold(&asks("dontAsk", false), true, &env_of(&[])), None);
+
+        // The hook ends by itself before the AI would call it failed.
+        assert!(SHORT_HOLD > 0 && SHORT_HOLD < crate::hooks_installer::CODEX_TIMEOUT);
+        assert!(OPEN_HOLD > SHORT_HOLD && OPEN_HOLD < crate::hooks_installer::CLAUDE_TIMEOUT);
+    }
+
+    #[test]
+    fn the_ai_gets_the_decision_in_the_shape_it_reads() {
+        let said = |hook: &Value, codex: bool, answer: Value| {
+            decision(hook, codex, &answer).map(|output| {
+                assert_eq!(output["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+                output["hookSpecificOutput"]["decision"].clone()
+            })
+        };
+        let command = asks("default", false);
+        for codex in [false, true] {
+            assert_eq!(said(&command, codex, json!({ "allow": true })), Some(json!({ "behavior": "allow" })));
+            assert_eq!(said(&command, codex, json!({ "deny": "No." })), Some(json!({ "behavior": "deny", "message": "No." })));
+            // Only a plain yes allows.
+            for other in [json!({}), json!({ "allow": false }), json!({ "allow": "true" }), json!({ "answers": {} }), json!(true), Value::Null] {
+                assert_eq!(said(&command, codex, other.clone()), None, "{other}");
+            }
+        }
+
+        // Claude wants a plan and a question back with the answer.
+        let mut plan = asks("plan", false);
+        plan["tool_name"] = "ExitPlanMode".into();
+        plan["tool_input"] = json!({ "plan": "1.", "planFilePath": "/p.md" });
+        assert_eq!(
+            said(&plan, false, json!({ "allow": true })),
+            Some(json!({ "behavior": "allow", "updatedInput": { "plan": "1.", "planFilePath": "/p.md" } }))
+        );
+        assert_eq!(said(&plan, false, json!({ "deny": "Shorter." })), Some(json!({ "behavior": "deny", "message": "Shorter." })));
+        let mut question = asks("default", false);
+        question["tool_name"] = "AskUserQuestion".into();
+        question["tool_input"] = json!({ "questions": [{ "question": "Which?" }] });
+        assert_eq!(
+            said(&question, false, json!({ "answers": { "Which?": "teal" } })),
+            Some(json!({ "behavior": "allow", "updatedInput": { "questions": [{ "question": "Which?" }], "answers": { "Which?": "teal" } } }))
+        );
+        assert_eq!(said(&question, false, json!({ "allow": true })), None, "a yes is no answer to it");
+    }
+
+    #[test]
+    fn the_wait_ends_with_the_answer_the_time_mini_or_the_ai() {
+        let mini = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let addr = mini.local_addr().expect("addr");
+        let connect = || {
+            let hook = TcpStream::connect(addr).expect("connect");
+            (hook, mini.accept().expect("accept").0)
+        };
+        let long = Duration::from_secs(60);
+        let started = Instant::now();
+
+        let (mut hook, mut at_mini) = connect();
+        at_mini.write_all(b"{\"allow\":true}\n").expect("answer");
+        assert_eq!(wait(&mut hook, long, &|| true), Some(json!({ "allow": true })));
+
+        let (mut hook, at_mini) = connect();
+        assert_eq!(wait(&mut hook, Duration::from_millis(100), &|| true), None, "time is up");
+        assert_eq!(wait(&mut hook, long, &|| false), None, "the AI is gone");
+        drop(at_mini);
+        assert_eq!(wait(&mut hook, long, &|| true), None, "Mini hung up");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

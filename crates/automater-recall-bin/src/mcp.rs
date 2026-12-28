@@ -10,9 +10,9 @@ use crate::protocol::{
 use crate::render::{render_get_result, render_search_result, render_status, RECALL_DATA_BANNER};
 use automater_local_index::{
     GetArgs, GetLevel, IndexError, LocalIndex, ProviderId, SearchArgs, DEFAULT_LIMIT,
-    DEFAULT_MAX_TOKENS, MAX_LIMIT, MAX_TOKENS,
+    DEFAULT_MAX_TOKENS, DEFAULT_REFRESH_BUDGET_MS, MAX_LIMIT, MAX_TOKENS,
 };
-use serde_json::{json, Map, Value};
+use automater_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 
 pub const SERVER_NAME: &str = "automater-recall";
@@ -74,7 +74,7 @@ impl ToolError {
         if let Some(hint) = &self.hint {
             obj.insert("hint".to_string(), json!(hint));
         }
-        let body = serde_json::to_string_pretty(&Value::Object(obj))
+        let body = automater_json::to_string_pretty(&Value::Object(obj))
             .unwrap_or_else(|_| "{\"error\":\"internal_error\"}".to_string());
         json!({
             "content": [{
@@ -95,8 +95,16 @@ fn bannered_ok(text: String) -> Value {
     })
 }
 
-fn tool_definitions() -> Value {
-    json!([
+/// Optional, argument-free snapshot supplied by an embedding application.
+/// The standalone server never registers or calls a host tool.
+pub struct SnapshotTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub read: fn() -> Value,
+}
+
+fn tool_definitions(snapshot: Option<&SnapshotTool>) -> Value {
+    let mut tools = json!([
         {
             "name": "automater_recall_search",
             "title": "Recall search",
@@ -224,7 +232,16 @@ fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(tool) = snapshot {
+        tools.as_array_mut().unwrap().push(json!({
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }));
+    }
+    tools
 }
 
 fn opt_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolError> {
@@ -267,7 +284,11 @@ fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ToolEr
     }
 }
 
-fn dispatch_tool_call(index: &mut LocalIndex, params: Option<&Value>) -> Value {
+fn dispatch_tool_call(
+    index: &mut LocalIndex,
+    params: Option<&Value>,
+    snapshot: Option<&SnapshotTool>,
+) -> Value {
     let Some(obj) = params.and_then(|v| v.as_object()) else {
         return ToolError::invalid("tools/call requires params object").to_tool_result();
     };
@@ -280,6 +301,17 @@ fn dispatch_tool_call(index: &mut LocalIndex, params: Option<&Value>) -> Value {
         Some(_) => return ToolError::invalid("arguments must be an object").to_tool_result(),
     };
 
+    if let Some(tool) = snapshot.filter(|tool| tool.name == name) {
+        if !args.is_empty() {
+            return ToolError::invalid("This tool takes no arguments").to_tool_result();
+        }
+        let data = (tool.read)();
+        return json!({
+            "content": [{ "type": "text", "text": data.to_string() }],
+            "structuredContent": data
+        });
+    }
+
     let result = match name {
         "automater_recall_search" => handle_search(index, &args),
         "automater_recall_get" => handle_get(index, &args),
@@ -287,10 +319,7 @@ fn dispatch_tool_call(index: &mut LocalIndex, params: Option<&Value>) -> Value {
         unknown => Err(ToolError::new(
             "unknown_tool",
             format!("Unknown tool: {unknown}"),
-            Some(
-                "Available tools: automater_recall_search, automater_recall_get, automater_status."
-                    .to_string(),
-            ),
+            Some("Use tools/list to see the available tools.".to_string()),
         )),
     };
 
@@ -399,9 +428,28 @@ fn handle_get(index: &mut LocalIndex, args: &Map<String, Value>) -> Result<Strin
     Ok(render_get_result(&res))
 }
 
+/// Budget for `automater_status` `refresh: true` and `status --refresh`.
+///
+/// The tool schema promises a budgeted incremental refresh. `None` is an
+/// unbounded scan: it holds the stdio loop, so a client that closes stdin
+/// during the refresh cannot be reaped until every transcript is parsed.
+/// `AUTOMATER_RECALL_REFRESH_BUDGET_MS` tightens or loosens that budget
+/// (clamped); the default matches search's on-demand budget.
+pub(crate) fn status_refresh_budget_ms() -> u64 {
+    const MIN_MS: u64 = 50;
+    const MAX_MS: u64 = 60_000;
+    std::env::var("AUTOMATER_RECALL_REFRESH_BUDGET_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(MIN_MS, MAX_MS))
+        .unwrap_or(DEFAULT_REFRESH_BUDGET_MS)
+}
+
 fn handle_status(index: &mut LocalIndex, args: &Map<String, Value>) -> Result<String, ToolError> {
     if opt_bool(args, "refresh")?.unwrap_or(false) {
-        let _ = index.refresh(None).map_err(ToolError::from_index)?;
+        let _ = index
+            .refresh(Some(status_refresh_budget_ms()))
+            .map_err(ToolError::from_index)?;
     }
     let status = index.status().map_err(ToolError::from_index)?;
     Ok(render_status(&status))
@@ -466,8 +514,17 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> std::io::Result<ReadLineOutc
 /// Run the MCP stdio loop until EOF on `reader`.
 pub fn run_stdio_with_io<R: BufRead, W: Write>(
     index: &mut LocalIndex,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()> {
+    run_stdio_with_snapshot(index, reader, writer, None)
+}
+
+pub(crate) fn run_stdio_with_snapshot<R: BufRead, W: Write>(
+    index: &mut LocalIndex,
     mut reader: R,
     mut writer: W,
+    snapshot: Option<&SnapshotTool>,
 ) -> std::io::Result<()> {
     loop {
         match read_bounded_line(&mut reader)? {
@@ -518,9 +575,9 @@ pub fn run_stdio_with_io<R: BufRead, W: Write>(
                         )
                     }
                     "ping" => response_line(&id, json!({})),
-                    "tools/list" => response_line(&id, json!({ "tools": tool_definitions() })),
+                    "tools/list" => response_line(&id, json!({ "tools": tool_definitions(snapshot) })),
                     "tools/call" => {
-                        let res = dispatch_tool_call(index, rpc.params.as_ref());
+                        let res = dispatch_tool_call(index, rpc.params.as_ref(), snapshot);
                         response_line(&id, res)
                     }
                     other => error_line(

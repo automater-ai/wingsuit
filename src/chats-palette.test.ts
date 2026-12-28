@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { BOARDS, FIXTURE_NOW } from './fixtures';
 import { renderApp, type View } from './ui/app';
-import { CHAT_PROVIDERS, emptyChatsView } from './ui/chats';
+import { backToChats, beginChatDetail, CHAT_PROVIDERS, emptyChatsView } from './ui/chats';
 import { emptyPaletteState, flattenPaletteItems, localSearchFallback } from './ui/palette';
 
 function makeView(overrides: Partial<View> = {}): View {
@@ -75,6 +75,38 @@ describe('Chats tab (Core 5 local transcripts)', () => {
     expect(detailHtml).toContain('&lt;img src=x onerror=y&gt;');
   });
 
+  it('allows Back during opening and ignores a late page of turns after Back', () => {
+    const chats = emptyChatsView();
+    const detail = BOARDS.ChatDetail.chats!.detail!;
+    const open = beginChatDetail(chats, false);
+    expect(renderApp(makeView({ chats }))).toContain('data-action="chat-back"');
+    backToChats(chats);
+    expect(open(detail)).toBe(false);
+    expect(chats.detail).toBeNull();
+
+    expect(beginChatDetail(chats, false)(detail)).toBe(true);
+    const more = beginChatDetail(chats, true);
+    backToChats(chats);
+    expect(chats.detailRequest).toBeNull();
+    expect(more(detail)).toBe(false);
+    expect(chats.detail).toBeNull();
+  });
+
+  it('keeps the latest chat request through out-of-order results and failures', () => {
+    const chats = emptyChatsView();
+    const detail = BOARDS.ChatDetail.chats!.detail!;
+    const older = beginChatDetail(chats, false);
+    const failing = beginChatDetail(chats, false);
+    const latest = beginChatDetail(chats, false);
+    expect(failing()).toBe(false);
+    expect(chats.detailRequest).not.toBeNull();
+    expect(latest(detail)).toBe(true);
+    expect(older({ ...detail, title: 'Old title' })).toBe(false);
+    expect(chats.detail).toBe(detail);
+    expect(beginChatDetail(chats, true)(detail)).toBe(true);
+    expect(chats.detail?.messages).toEqual(detail.messages);
+  });
+
   it('shows Load more turns button when a session is paginated', () => {
     const paged = {
       ...BOARDS.ChatDetail.chats!.detail!,
@@ -135,6 +167,7 @@ describe('Ctrl+K Search Everything palette', () => {
   it('exposes Recall MCP setup card on Agents tab and Search everything in Quick actions', () => {
     const agentsHtml = renderApp(makeView({ tab: 'agents', state: BOARDS.Agents.state }));
     expect(agentsHtml).toContain('Recall MCP');
+    expect(agentsHtml).toContain('read usage for up to six providers');
     expect(agentsHtml).toContain('data-action="recall-copy-mcp"');
     const quickHtml = renderApp(makeView({ tab: 'voice', quickOpen: true }));
     expect(quickHtml).toContain('Search everything (Ctrl+K)');

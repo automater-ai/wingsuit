@@ -11,8 +11,9 @@
 
 use crate::{
     dictation::Notify,
+    monitors,
     paste::Target,
-    settings::Settings,
+    settings::{Settings, WindowPosition},
     speak::NoticeKind,
     speech::Caption,
     state::{DictationPhase, MiniHost},
@@ -37,14 +38,21 @@ const FADE: Duration = Duration::from_millis(200);
 const SHOW_WAIT: Duration = Duration::from_millis(150);
 /// How often a running countdown is looked at.
 const TICK: Duration = Duration::from_millis(50);
-/// The window's fixed width (CSS px).
-const WIDTH: f64 = 400.0;
-/// Older renderers may report a multi-line transient strip.
-const MAX_COMPACT_HEIGHT: f64 = 320.0;
+/// Horizon Drift default compact bar width (CSS px).
+const WIDTH: f64 = 444.0;
+/// Horizon Drift Minimal Mode compact bar dimensions (CSS px).
+const MINIMAL_WIDTH: f64 = 352.0;
+const MINIMAL_HEIGHT: f64 = 32.0;
+/// Compact width bounds (CSS px).
+const MIN_COMPACT_WIDTH: f64 = 220.0;
+const MAX_COMPACT_WIDTH: f64 = 760.0;
+/// Compact height bounds (CSS px): 32px Minimal Mode ⇄ 54px Standard (Airy) ⇄ expanded floating sheets (<=680).
+const MIN_COMPACT_HEIGHT: f64 = 30.0;
+const MAX_COMPACT_HEIGHT: f64 = 720.0;
 /// The bar's gap below the top of the work area (CSS px).
 const TOP_GAP: f64 = 12.0;
-/// The compact height until the webview has measured one.
-const STRIP_HEIGHT: f64 = 56.0;
+/// Horizon Drift default compact strip height (CSS px).
+const STRIP_HEIGHT: f64 = 54.0;
 
 /// What the bar shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -126,6 +134,8 @@ pub trait BarWindow: Send + 'static {
     /// Shows the placed window without taking the focus.
     fn show_inactive(&self);
     fn set_height(&self, height: f64);
+    /// Resize the compact bar horizontally and vertically while keeping it anchored on-screen.
+    fn set_compact_size(&self, width: f64, height: f64);
     fn set_drawer_height(&mut self, height: f64);
     /// The normal window where it is: full size, not on top, focusable, focused.
     fn expand(&mut self);
@@ -156,20 +166,38 @@ pub struct Driver<W: BarWindow> {
     /// The window's position from before the bar moved it, put back the next
     /// time it hides (also after the bar made it the normal window).
     saved: Option<PhysicalPosition<i32>>,
+    /// The compact width the webview last requested (CSS px).
+    width: f64,
     /// The compact height the webview last measured (CSS px).
     height: f64,
     /// Placed but not shown yet: shown at the webview's first size, or then.
     unshown: Option<Instant>,
+    /// True after closing/fading to the system tray until explicitly summoned or woken,
+    /// preventing delayed WebView2 `pointerleave` / `drawer` resizes from resurrecting a hidden window.
+    hidden_to_tray: bool,
     /// What was last published, to the whole second.
     shown: Option<(Content, BarStage, bool, Option<u64>)>,
 }
 
 impl<W: BarWindow> Driver<W> {
     pub fn new(window: W, cell: BarCell) -> Self {
-        Self { window, cell, showing: None, resident: false, agent: None, saved: None, height: STRIP_HEIGHT, unshown: None, shown: None }
+        Self {
+            window,
+            cell,
+            showing: None,
+            resident: false,
+            agent: None,
+            saved: None,
+            width: WIDTH,
+            height: STRIP_HEIGHT,
+            unshown: None,
+            hidden_to_tray: false,
+            shown: None,
+        }
     }
 
     fn home(&mut self, phase: DictationPhase) {
+        self.hidden_to_tray = false;
         self.resident = true;
         self.saved = None;
         self.unshown = None;
@@ -206,8 +234,9 @@ impl<W: BarWindow> Driver<W> {
                 self.agent = None;
             }
             // The user's own window: left as it is.
-            None if self.window.is_visible() => {}
+            None if !self.hidden_to_tray && self.window.is_visible() => {}
             None => {
+                self.hidden_to_tray = false;
                 if self.saved.is_none() {
                     self.saved = self.window.position();
                 }
@@ -234,8 +263,9 @@ impl<W: BarWindow> Driver<W> {
         };
         match self.showing {
             Some((Content::Take, _)) => return,
-            None if self.window.is_visible() => return,
+            None if !self.hidden_to_tray && self.window.is_visible() => return,
             None => {
+                self.hidden_to_tray = false;
                 if self.saved.is_none() {
                     self.saved = self.window.position();
                 }
@@ -259,6 +289,17 @@ impl<W: BarWindow> Driver<W> {
     fn clear_agent(&mut self, generation: u64, now: Instant) {
         if self.agent.as_ref().is_some_and(|agent| agent.generation != generation) {
             self.dismiss(now);
+        }
+    }
+
+    /// Immediately clears any active spoken agent caption and returns a resident
+    /// bar from `'agent'` back to `'home'` (or hides a temporary strip).
+    pub fn stop_agent(&mut self, now: Instant) {
+        if matches!(self.showing, Some((Content::Agent, _))) {
+            self.dismiss(now);
+        } else if self.agent.is_some() {
+            self.agent = None;
+            self.publish(now);
         }
     }
 
@@ -297,6 +338,7 @@ impl<W: BarWindow> Driver<W> {
                 *stage = Stage::Done { ends: None };
             }
             Activity::Open => {
+                self.hidden_to_tray = false;
                 self.window.expand();
                 self.resident = false;
                 self.showing = None;
@@ -304,6 +346,7 @@ impl<W: BarWindow> Driver<W> {
                 self.unshown = None;
             }
             Activity::Menu if !self.resident => {
+                self.hidden_to_tray = false;
                 self.resident = true;
                 self.saved = None;
                 self.unshown = None;
@@ -326,9 +369,18 @@ impl<W: BarWindow> Driver<W> {
         self.publish(now);
     }
 
+    /// Summon Mini directly into its compact floating bar without ever
+    /// expanding the tall drawer. Works whether hidden, already compact, or
+    /// currently expanded into the drawer.
+    pub fn summon_compact(&mut self, phase: DictationPhase, activate: bool, now: Instant) {
+        self.home(phase);
+        self.window.show_home(activate);
+        self.publish(now);
+    }
+
     fn leave(&mut self, phase: DictationPhase, now: Instant) {
         // A delayed pointer exit must never reopen a hidden window or replace a newer notice.
-        if self.showing.is_none() && self.window.is_visible() {
+        if !self.hidden_to_tray && self.showing.is_none() && self.window.is_visible() {
             self.home(phase);
             self.window.show_home(false);
             self.publish(now);
@@ -337,6 +389,7 @@ impl<W: BarWindow> Driver<W> {
 
     /// The tray (or a second launch) asks for the window: a bar becomes the
     /// normal window in place. False when the bar is not showing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(&mut self, now: Instant) -> bool {
         if self.showing.is_none() {
             return false;
@@ -351,13 +404,28 @@ impl<W: BarWindow> Driver<W> {
         if self.showing.is_none() || !height.is_finite() {
             return;
         }
-        self.height = height.clamp(STRIP_HEIGHT, MAX_COMPACT_HEIGHT);
+        self.height = height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT);
         self.window.set_height(self.height);
         self.reveal();
     }
 
+    /// The webview requested an explicit Concept C compact width and height (CSS px).
+    pub fn resize_size(&mut self, width: f64, height: f64) {
+        if self.showing.is_none() || !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        self.width = width.clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH);
+        self.height = height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT);
+        self.window.set_compact_size(self.width, self.height);
+        self.reveal();
+    }
+
     fn resize_drawer(&mut self, height: f64) {
-        if height.is_finite() && self.showing.is_none() && self.window.is_visible() {
+        if height.is_finite()
+            && !self.hidden_to_tray
+            && self.showing.is_none()
+            && self.window.is_visible()
+        {
             self.window.set_drawer_height(height.max(STRIP_HEIGHT));
         }
     }
@@ -372,6 +440,7 @@ impl<W: BarWindow> Driver<W> {
     /// size and place the bar took from it put back.
     pub fn hide(&mut self, now: Instant) {
         let compact = self.showing.take().is_some();
+        self.hidden_to_tray = true;
         self.resident = false;
         self.agent = None;
         self.unshown = None;
@@ -398,6 +467,7 @@ impl<W: BarWindow> Driver<W> {
             Some(Stage::Done { ends: Some(ends) }) if now >= ends => self.fade(now),
             Some(Stage::Fading { hides, .. }) if now >= hides => {
                 self.showing = None;
+                self.hidden_to_tray = true;
                 self.agent = None;
                 self.unshown = None;
                 self.window.hide(true, self.saved.take());
@@ -456,16 +526,337 @@ fn top_centre(area_origin: PhysicalPosition<i32>, area_width: u32, scale: f64) -
     PhysicalPosition::new(area_origin.x + (area_width as i32 - width) / 2, area_origin.y + gap)
 }
 
+/// Clamps compact sheet height (CSS px) against the active monitor's logical
+/// work area minus top/bottom gaps so small high-DPI displays (e.g. 720p@200%)
+/// never push Controls off-screen.
+pub(crate) fn clamp_compact_height_to_work_area(
+    requested_height: f64,
+    work_area_physical_height: u32,
+    scale: f64,
+) -> f64 {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let logical_work_height = f64::from(work_area_physical_height) / safe_scale;
+    let max_fit = (logical_work_height - TOP_GAP * 2.0)
+        .floor()
+        .max(MIN_COMPACT_HEIGHT);
+    let upper = MAX_COMPACT_HEIGHT.min(max_fit);
+    requested_height.clamp(MIN_COMPACT_HEIGHT, upper)
+}
+
+/// Clamps compact sheet width (CSS px) against the active monitor's logical
+/// work area width.
+pub(crate) fn clamp_compact_width_to_work_area(
+    requested_width: f64,
+    work_area_physical_width: u32,
+    scale: f64,
+) -> f64 {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let logical_work_width = f64::from(work_area_physical_width) / safe_scale;
+    let max_fit = logical_work_width.floor().max(MIN_COMPACT_WIDTH);
+    let upper = MAX_COMPACT_WIDTH.min(max_fit);
+    requested_width.clamp(MIN_COMPACT_WIDTH, upper)
+}
+
+/// User's chosen desktop anchor (outer physical position + logical CSS size when placed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UserAnchor {
+    pub pos: PhysicalPosition<i32>,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl UserAnchor {
+    fn to_window_position(self) -> WindowPosition {
+        WindowPosition {
+            x: self.pos.x,
+            y: self.pos.y,
+            width: self.width.round().clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH) as u32,
+            height: self.height.round().clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT) as u32,
+        }
+    }
+}
+
+/// Lock-isolated position state shared between `Bar`, `TauriBar`, and `WindowEvent::Moved`.
+/// Kept strictly separate from `Bar::driver` so `WindowEvent::Moved` on the event-loop thread
+/// never locks `driver` or queries native windows.
+pub(crate) struct PositionTracker {
+    anchor: Option<UserAnchor>,
+    current_size: (f64, f64),
+    programmatic: Option<(PhysicalPosition<i32>, Instant)>,
+    save_seq: u64,
+    last_saved: Option<WindowPosition>,
+}
+
+impl PositionTracker {
+    pub(crate) fn new(initial_anchor: Option<UserAnchor>, initial_size: (f64, f64)) -> Self {
+        let last_saved = initial_anchor.map(UserAnchor::to_window_position);
+        Self {
+            anchor: initial_anchor,
+            current_size: initial_size,
+            programmatic: None,
+            save_seq: 0,
+            last_saved,
+        }
+    }
+
+    pub(crate) fn record_programmatic(&mut self, pos: PhysicalPosition<i32>, now: Instant) {
+        self.programmatic = Some((pos, now + Duration::from_millis(650)));
+    }
+
+    /// Processes a native `WindowEvent::Moved`. Ignores Windows minimized sentinel coordinates
+    /// (`-32000`) and matches against our own recent programmatic moves so only genuine user
+    /// drags update the persistent desktop anchor.
+    pub(crate) fn on_moved(&mut self, pos: PhysicalPosition<i32>, now: Instant) -> Option<u64> {
+        // Windows emits WM_MOVE(-32000, -32000) when minimizing/hiding windows.
+        if pos.x <= -30_000 || pos.y <= -30_000 {
+            return None;
+        }
+        if let Some((target, expires)) = self.programmatic {
+            if now <= expires && pos.x.abs_diff(target.x) <= 2 && pos.y.abs_diff(target.y) <= 2 {
+                self.programmatic = None;
+                return None;
+            }
+            if now > expires {
+                self.programmatic = None;
+            }
+        }
+        let next = UserAnchor { pos, width: self.current_size.0, height: self.current_size.1 };
+        if self.anchor.is_some_and(|prev| {
+            prev.pos == next.pos
+                && (prev.width - next.width).abs() < 0.5
+                && (prev.height - next.height).abs() < 0.5
+        }) {
+            return None;
+        }
+        self.anchor = Some(next);
+        self.save_seq = self.save_seq.wrapping_add(1);
+        Some(self.save_seq)
+    }
+
+    pub(crate) fn pending_save(&self) -> Option<WindowPosition> {
+        let wp = self.anchor?.to_window_position();
+        (self.last_saved != Some(wp)).then_some(wp)
+    }
+
+    pub(crate) fn mark_saved(&mut self, wp: WindowPosition) {
+        self.last_saved = Some(wp);
+    }
+}
+
+/// Computes the zero-drift outer physical position for resizing to `(new_w, new_h)` CSS px
+/// relative to the user's saved `anchor`:
+/// - Left-edge placement (within 40 CSS px of work area left) stays left-anchored.
+/// - Right-edge placement (within 40 CSS px of work area right) stays right-anchored.
+/// - Free interior placement stays centered around the anchor's exact horizontal midpoint,
+///   so even temporary edge clamping while wider returns to the exact pixel when collapsing.
+/// - Vertical lower-half placement stays bottom-anchored; upper-half stays top-anchored.
+pub(crate) fn anchored_resize_position(
+    anchor: UserAnchor,
+    new_w: f64,
+    new_h: f64,
+    area_origin: PhysicalPosition<i32>,
+    area_width: u32,
+    area_height: u32,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let anchor_pw = (anchor.width * safe_scale).round() as i32;
+    let new_pw = (new_w * safe_scale).round() as i32;
+    let anchor_ph = (anchor.height * safe_scale).round() as i32;
+    let new_ph = (new_h * safe_scale).round() as i32;
+
+    let edge_snap = (40.0 * safe_scale).round() as i32;
+    let area_right = area_origin.x + area_width as i32;
+    let dist_left = anchor.pos.x - area_origin.x;
+    let dist_right = area_right - (anchor.pos.x + anchor_pw);
+
+    let desired_x = if dist_left <= edge_snap {
+        anchor.pos.x
+    } else if dist_right <= edge_snap {
+        anchor.pos.x + anchor_pw - new_pw
+    } else {
+        (f64::from(anchor.pos.x) + (anchor.width - new_w) * safe_scale / 2.0).round() as i32
+    };
+    let max_x = area_origin.x + (area_width as i32 - new_pw).max(0);
+    let x = desired_x.clamp(area_origin.x, max_x);
+
+    let bar_mid_y = f64::from(anchor.pos.y) + f64::from(anchor_ph) / 2.0;
+    let area_mid_y = f64::from(area_origin.y) + f64::from(area_height) / 2.0;
+    let desired_y = if bar_mid_y >= area_mid_y {
+        anchor.pos.y + anchor_ph - new_ph
+    } else {
+        anchor.pos.y
+    };
+    let max_y = area_origin.y + (area_height as i32 - new_ph).max(0);
+    let y = desired_y.clamp(area_origin.y, max_y);
+
+    PhysicalPosition::new(x, y)
+}
+
+/// Validates and clamps a persisted `WindowPosition` against currently connected monitor
+/// work areas `(origin, width, height, scale)`, picking the monitor containing or closest
+/// to the saved midpoint so Mini restores accurately on multi-monitor rigs and never
+/// strands off-screen when a display is disconnected.
+pub(crate) fn clamp_saved_position(
+    saved: WindowPosition,
+    monitors: &[(PhysicalPosition<i32>, u32, u32, f64)],
+) -> Option<(PhysicalPosition<i32>, usize)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let best_idx = monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (origin, w, h, scale))| {
+            let safe_scale = if scale.is_finite() && *scale > 0.0 { *scale } else { 1.0 };
+            let pw = (f64::from(saved.width) * safe_scale).round() as i32;
+            let ph = (f64::from(saved.height) * safe_scale).round() as i32;
+            let cx = i64::from(saved.x) + i64::from(pw) / 2;
+            let cy = i64::from(saved.y) + i64::from(ph) / 2;
+            let min_x = i64::from(origin.x);
+            let max_x = i64::from(origin.x) + i64::from(*w);
+            let min_y = i64::from(origin.y);
+            let max_y = i64::from(origin.y) + i64::from(*h);
+            let dx = if cx < min_x { min_x - cx } else if cx > max_x { cx - max_x } else { 0 };
+            let dy = if cy < min_y { min_y - cy } else if cy > max_y { cy - max_y } else { 0 };
+            dx * dx + dy * dy
+        })
+        .map(|(idx, _)| idx)?;
+
+    let (origin, w, h, scale) = monitors[best_idx];
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let pw = (f64::from(saved.width) * safe_scale).round() as i32;
+    let ph = (f64::from(saved.height) * safe_scale).round() as i32;
+    let max_x = origin.x + (w as i32 - pw).max(0);
+    let max_y = origin.y + (h as i32 - ph).max(0);
+    Some((
+        PhysicalPosition::new(saved.x.clamp(origin.x, max_x), saved.y.clamp(origin.y, max_y)),
+        best_idx,
+    ))
+}
+
+/// Which horizontal edge stays anchored in place during a user side-edge drag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HorizontalAnchor {
+    /// Right handle dragged: left edge stays pinned.
+    Left,
+    /// Left handle dragged: right edge stays pinned.
+    Right,
+}
+
+impl HorizontalAnchor {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
+/// Computes the exact outer physical position and clamped logical `(width, height)` for an
+/// edge-anchored horizontal resize drag so the opposite edge never jitters or drifts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn horizontal_resize_rect(
+    current: PhysicalPosition<i32>,
+    old_w: f64,
+    requested_w: f64,
+    requested_h: f64,
+    anchor: HorizontalAnchor,
+    area_origin: PhysicalPosition<i32>,
+    area_width: u32,
+    area_height: u32,
+    scale: f64,
+) -> (PhysicalPosition<i32>, f64, f64) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let h = clamp_compact_height_to_work_area(requested_h, area_height, safe_scale);
+    let area_right = area_origin.x + area_width as i32;
+    let old_pw = (old_w * safe_scale).round() as i32;
+
+    let (x, w) = match anchor {
+        HorizontalAnchor::Left => {
+            let max_room = ((area_right - current.x).max(0) as f64 / safe_scale).floor();
+            let upper = clamp_compact_width_to_work_area(MAX_COMPACT_WIDTH, area_width, safe_scale)
+                .min(max_room.max(MIN_COMPACT_WIDTH));
+            let w = requested_w.clamp(MIN_COMPACT_WIDTH, upper.max(MIN_COMPACT_WIDTH));
+            let new_pw = (w * safe_scale).round() as i32;
+            let max_x = area_origin.x + (area_width as i32 - new_pw).max(0);
+            (current.x.clamp(area_origin.x, max_x), w)
+        }
+        HorizontalAnchor::Right => {
+            let right_edge = (current.x + old_pw).clamp(area_origin.x, area_right);
+            let max_room = ((right_edge - area_origin.x).max(0) as f64 / safe_scale).floor();
+            let upper = clamp_compact_width_to_work_area(MAX_COMPACT_WIDTH, area_width, safe_scale)
+                .min(max_room.max(MIN_COMPACT_WIDTH));
+            let w = requested_w.clamp(MIN_COMPACT_WIDTH, upper.max(MIN_COMPACT_WIDTH));
+            let new_pw = (w * safe_scale).round() as i32;
+            let max_x = area_origin.x + (area_width as i32 - new_pw).max(0);
+            let x = (right_edge - new_pw).clamp(area_origin.x, max_x);
+            (x, w)
+        }
+    };
+
+    let new_ph = (h * safe_scale).round() as i32;
+    let max_y = area_origin.y + (area_height as i32 - new_ph).max(0);
+    let y = current.y.clamp(area_origin.y, max_y);
+    (PhysicalPosition::new(x, y), w, h)
+}
+
+/// Computes the new outer physical position when the compact bar resizes from
+/// `(old_w, old_h)` to `(new_w, new_h)` CSS px at `scale`:
+/// - Keeps the pill centered around its horizontal midpoint (clamped to work area).
+/// - Anchors the bottom edge when the bar sits in the lower half of the monitor
+///   (so upward expansion never clips off the bottom), and the top edge otherwise.
+pub(crate) fn compact_resize_position(
+    current: PhysicalPosition<i32>,
+    old_w: f64,
+    old_h: f64,
+    new_w: f64,
+    new_h: f64,
+    area_origin: PhysicalPosition<i32>,
+    area_width: u32,
+    area_height: u32,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    let new_pw = (new_w * scale).round() as i32;
+    let old_ph = (old_h * scale).round() as i32;
+    let new_ph = (new_h * scale).round() as i32;
+
+    let desired_x = (f64::from(current.x) + (old_w - new_w) * scale / 2.0).round() as i32;
+    let max_x = area_origin.x + (area_width as i32 - new_pw).max(0);
+    let x = desired_x.clamp(area_origin.x, max_x);
+
+    let bar_mid_y = f64::from(current.y) + f64::from(old_ph) / 2.0;
+    let area_mid_y = f64::from(area_origin.y) + f64::from(area_height) / 2.0;
+    let desired_y = if bar_mid_y >= area_mid_y {
+        current.y + old_ph - new_ph
+    } else {
+        current.y
+    };
+    let max_y = area_origin.y + (area_height as i32 - new_ph).max(0);
+    let y = desired_y.clamp(area_origin.y, max_y);
+
+    PhysicalPosition::new(x, y)
+}
+
 /// The driver and its countdown, one per process. Never lock it on the
 /// event-loop thread: a window query inside waits for that thread.
 pub struct Bar {
     driver: Mutex<Driver<TauriBar>>,
     /// A ticker thread runs; read and written under `driver`'s lock only.
     ticking: AtomicBool,
+    /// Persistent desktop position tracker (separate lock, safe on event-loop thread).
+    tracker: Arc<Mutex<PositionTracker>>,
 }
 
 impl Bar {
-    pub fn new(window: WebviewWindow, cell: BarCell, start_hidden: bool) -> Self {
+    pub fn new(
+        window: WebviewWindow,
+        cell: BarCell,
+        start_hidden: bool,
+        saved_position: Option<WindowPosition>,
+        saved_bar_width: Option<u32>,
+        minimal_mode: bool,
+    ) -> Self {
         #[cfg(target_os = "linux")]
         {
             // GTK gives a non-resizable WebKit window a 200 px natural height.
@@ -473,13 +864,56 @@ impl Bar {
             let _ = window.set_resizable(true);
             size_window(&window, STRIP_HEIGHT);
         }
-        let window = TauriBar { window, off_taskbar: AtomicBool::new(false), expansion: None };
+        let monitors = collect_monitor_areas(&window);
+        let (default_w, default_h) = default_compact_size(minimal_mode);
+        let preferred_w = saved_bar_width
+            .map(|w| f64::from(w).clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH))
+            .unwrap_or(default_w);
+        let initial_anchor = saved_position.and_then(|saved| {
+            let effective_saved = WindowPosition {
+                width: saved_bar_width.unwrap_or(saved.width),
+                ..saved
+            };
+            let (clamped, _) = clamp_saved_position(effective_saved, &monitors)?;
+            Some(UserAnchor {
+                pos: clamped,
+                width: f64::from(effective_saved.width).clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH),
+                height: f64::from(saved.height).clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT),
+            })
+        });
+        let initial_size = initial_anchor
+            .map(|a| (a.width, a.height))
+            .unwrap_or((preferred_w, default_h));
+        let tracker = Arc::new(Mutex::new(PositionTracker::new(initial_anchor, initial_size)));
+        if let Some(anchor) = initial_anchor {
+            lock(&tracker).record_programmatic(anchor.pos, Instant::now());
+            size_window_wh(&window, anchor.width, anchor.height);
+            let _ = window.set_position(anchor.pos);
+            size_window_wh(&window, anchor.width, anchor.height);
+            let _ = window.set_position(anchor.pos);
+        } else if let Some((origin, area_w, _, scale)) = monitors.first().copied() {
+            let width_px = (initial_size.0 * scale).round() as i32;
+            let gap = (TOP_GAP * scale).round() as i32;
+            let at = PhysicalPosition::new(origin.x + (area_w as i32 - width_px) / 2, origin.y + gap);
+            lock(&tracker).record_programmatic(at, Instant::now());
+            size_window_wh(&window, initial_size.0, initial_size.1);
+            let _ = window.set_position(at);
+        }
+        let window = TauriBar {
+            window,
+            off_taskbar: AtomicBool::new(false),
+            expansion: None,
+            compact_size: Mutex::new(initial_size),
+            tracker: Arc::clone(&tracker),
+        };
         let mut driver = Driver::new(window, cell);
+        driver.width = initial_size.0;
+        driver.height = initial_size.1;
         if !start_hidden {
             driver.home(DictationPhase::Idle);
             driver.publish(Instant::now());
         }
-        Self { driver: Mutex::new(driver), ticking: AtomicBool::new(false) }
+        Self { driver: Mutex::new(driver), ticking: AtomicBool::new(false), tracker }
     }
 
     /// Runs `step`, then keeps a ticker going while something is under way.
@@ -577,6 +1011,12 @@ pub fn clear_agent(app: &AppHandle) {
     }
 }
 
+pub fn stop_agent(app: &AppHandle) {
+    if let Some(bar) = app.try_state::<Bar>() {
+        bar.with(app, |driver, now| driver.stop_agent(now));
+    }
+}
+
 /// `mini_bar_activity`.
 pub fn activity(app: &AppHandle, activity: Activity) {
     if let Some(bar) = app.try_state::<Bar>() {
@@ -591,7 +1031,7 @@ pub fn activity(app: &AppHandle, activity: Activity) {
     }
 }
 
-/// `mini_bar_size`.
+/// `mini_bar_size` (height-only or drawer resize).
 pub fn resize(app: &AppHandle, height: f64, drawer: bool) {
     if let Some(bar) = app.try_state::<Bar>() {
         bar.with(app, |driver, _| {
@@ -600,7 +1040,122 @@ pub fn resize(app: &AppHandle, height: f64, drawer: bool) {
     }
 }
 
+/// `mini_bar_size` with explicit Concept C compact width and height (CSS px).
+pub fn set_size(app: &AppHandle, width: f64, height: f64) {
+    if let Some(bar) = app.try_state::<Bar>() {
+        bar.with(app, |driver, _| driver.resize_size(width, height));
+    }
+}
+
+/// Edge-anchored live horizontal drag-resize (`anchor`: left edge pinned when dragging right handle,
+/// right edge pinned when dragging left handle). When `commit` is true, atomically saves the chosen
+/// bar width and updated desktop anchor to `settings.json`.
+pub fn horizontal_resize(
+    app: &AppHandle,
+    width: f64,
+    height: f64,
+    anchor: HorizontalAnchor,
+    commit: bool,
+) -> Option<(u32, Option<WindowPosition>)> {
+    let bar = app.try_state::<Bar>()?;
+    if !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let result = bar.with(app, |driver, now| {
+        let current = driver.window.position()?;
+        let monitor = monitors::of_window(&driver.window.window);
+        let old_w = lock(&driver.window.compact_size).0;
+        let (next_pos, clamped_w, clamped_h, scale) = match &monitor {
+            Some(display) => {
+                let area = display.work_area();
+                let scale = display.scale_factor();
+                let (pos, w, h) = horizontal_resize_rect(
+                    current,
+                    old_w,
+                    width,
+                    height,
+                    anchor,
+                    area.position,
+                    area.size.width,
+                    area.size.height,
+                    scale,
+                );
+                (pos, w, h, scale)
+            }
+            None => (
+                current,
+                width.clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH),
+                height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT),
+                1.0,
+            ),
+        };
+        driver.width = clamped_w;
+        driver.height = clamped_h;
+        *lock(&driver.window.compact_size) = (clamped_w, clamped_h);
+        let new_anchor = UserAnchor { pos: next_pos, width: clamped_w, height: clamped_h };
+        let wp = new_anchor.to_window_position();
+        {
+            let mut tracker = lock(&bar.tracker);
+            tracker.current_size = (clamped_w, clamped_h);
+            tracker.anchor = Some(new_anchor);
+            tracker.record_programmatic(next_pos, now);
+            if commit {
+                tracker.mark_saved(wp);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(raw_hwnd) = driver.window.window.hwnd() {
+                let hwnd_val = raw_hwnd.0 as isize;
+                let phys_w = (clamped_w * scale).round().max(1.0) as i32;
+                let phys_h = (clamped_h * scale).round().max(1.0) as i32;
+                let _ = driver.window.window.run_on_main_thread(move || {
+                    use windows::Win32::{
+                        Foundation::HWND,
+                        UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
+                    };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            HWND(hwnd_val as *mut _),
+                            None,
+                            next_pos.x,
+                            next_pos.y,
+                            phys_w,
+                            phys_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                });
+                return Some((clamped_w.round() as u32, Some(wp)));
+            }
+        }
+        let _ = scale;
+        size_window_wh(&driver.window.window, clamped_w, clamped_h);
+        if current != next_pos {
+            let _ = driver.window.window.set_position(next_pos);
+        }
+        Some((clamped_w.round() as u32, Some(wp)))
+    });
+    if commit {
+        if let Some((saved_w, saved_wp)) = result {
+            let _ = app.state::<MiniHost>().set_bar_width_and_position(Some(saved_w), saved_wp);
+        }
+    }
+    result
+}
+
+/// Summon Mini directly into its compact floating bar without ever expanding
+/// the tall drawer (used by Ctrl+Alt+W Wingsuit and Ctrl+Alt+K Search).
+pub fn summon_compact(app: &AppHandle, activate: bool) {
+    if let Some(bar) = app.try_state::<Bar>() {
+        let phase = app.state::<MiniHost>().dictation.view().phase;
+        bar.with(app, |driver, now| driver.summon_compact(phase, activate, now));
+        emit(app);
+    }
+}
+
 /// Tray Show reopens a hidden Mini as a strip, or expands a visible strip.
+#[allow(dead_code)]
 pub fn open(app: &AppHandle) -> bool {
     let opened = app.try_state::<Bar>().is_some_and(|bar| bar.with(app, |driver, now| {
         if driver.open(now) {
@@ -618,8 +1173,104 @@ pub fn open(app: &AppHandle) -> bool {
     opened
 }
 
+/// Records a native window move from `WindowEvent::Moved` on the main window.
+/// Lock-safe on the event-loop thread; debounces atomic settings persistence to disk.
+pub fn on_window_moved(app: &AppHandle, pos: PhysicalPosition<i32>) {
+    let Some(bar) = app.try_state::<Bar>() else { return };
+    let seq = lock(&bar.tracker).on_moved(pos, Instant::now());
+    let Some(seq) = seq else { return };
+    let app = app.clone();
+    let tracker = Arc::clone(&bar.tracker);
+    let _ = thread::Builder::new().name("mini-save-pos".into()).spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        let wp = {
+            let guard = lock(&tracker);
+            if guard.save_seq != seq {
+                return;
+            }
+            guard.pending_save()
+        };
+        if let Some(wp) = wp {
+            if app.state::<MiniHost>().set_window_position(Some(wp)).is_ok() {
+                lock(&tracker).mark_saved(wp);
+            }
+        }
+    });
+}
+
+/// Immediately flushes any pending user-dragged desktop position to `settings.json`.
+pub fn flush_saved_position(app: &AppHandle) {
+    let Some(bar) = app.try_state::<Bar>() else { return };
+    let wp = lock(&bar.tracker).pending_save();
+    if let Some(wp) = wp {
+        if app.state::<MiniHost>().set_window_position(Some(wp)).is_ok() {
+            lock(&bar.tracker).mark_saved(wp);
+        }
+    }
+}
+
+/// Default compact bar `(width, height)` in CSS px (`352 × 32` in Minimal Mode, `408 × 48` standard).
+pub(crate) fn default_compact_size(minimal_mode: bool) -> (f64, f64) {
+    if minimal_mode {
+        (MINIMAL_WIDTH, MINIMAL_HEIGHT)
+    } else {
+        (WIDTH, STRIP_HEIGHT)
+    }
+}
+
+/// Updates the remembered anchor width when the user changes `barWidth` via Settings.
+pub fn sync_saved_width(app: &AppHandle, width: Option<u32>, minimal_mode: bool) {
+    let Some(bar) = app.try_state::<Bar>() else { return };
+    let target_w = width
+        .map(|w| f64::from(w).clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH))
+        .unwrap_or_else(|| default_compact_size(minimal_mode).0);
+    let mut tracker = lock(&bar.tracker);
+    if let Some(anchor) = tracker.anchor.as_mut() {
+        anchor.width = target_w;
+    }
+    tracker.current_size.0 = target_w;
+}
+
+/// Clears any remembered desktop position and smoothly re-centers Mini at the
+/// top-center of the primary monitor (preserving any user-chosen bar width).
+pub fn reset_position(app: &AppHandle) -> Result<(), String> {
+    let settings = app.state::<MiniHost>().current_settings();
+    let (default_w, target_h) = default_compact_size(settings.minimal_mode);
+    let target_w = settings
+        .bar_width
+        .map(|w| f64::from(w).clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH))
+        .unwrap_or(default_w);
+    app.state::<MiniHost>().set_window_position(None)?;
+    if let Some(bar) = app.try_state::<Bar>() {
+        bar.with(app, |driver, now| {
+            driver.width = target_w;
+            driver.height = target_h;
+            *lock(&driver.window.compact_size) = (target_w, target_h);
+            let monitors = collect_monitor_areas(&driver.window.window);
+            let mut tracker = lock(&bar.tracker);
+            tracker.anchor = None;
+            tracker.last_saved = None;
+            tracker.current_size = (target_w, target_h);
+            if let Some((origin, area_w, _, scale)) = monitors.first().copied() {
+                let width_px = (target_w * scale).round() as i32;
+                let gap = (TOP_GAP * scale).round() as i32;
+                let at = PhysicalPosition::new(origin.x + (area_w as i32 - width_px) / 2, origin.y + gap);
+                tracker.record_programmatic(at, now);
+                drop(tracker);
+                size_window_wh(&driver.window.window, target_w, target_h);
+                let _ = driver.window.window.set_position(at);
+                size_window_wh(&driver.window.window, target_w, target_h);
+                let _ = driver.window.window.set_position(at);
+            }
+        });
+    }
+    emit(app);
+    Ok(())
+}
+
 /// Close: the window goes to the tray, with what the bar changed undone.
 pub fn hide(app: &AppHandle) {
+    flush_saved_position(app);
     match app.try_state::<Bar>() {
         Some(bar) => bar.with(app, |driver, now| driver.hide(now)),
         None => {
@@ -631,12 +1282,29 @@ pub fn hide(app: &AppHandle) {
     emit(app);
 }
 
+fn collect_monitor_areas(window: &WebviewWindow) -> Vec<(PhysicalPosition<i32>, u32, u32, f64)> {
+    let mut found = monitors::all(window.app_handle());
+    if found.is_empty() {
+        found.extend(monitors::primary(window.app_handle()));
+    }
+    found
+        .iter()
+        .map(|m| {
+            let area = m.work_area();
+            (area.position, area.size.width, area.size.height, m.scale_factor())
+        })
+        .collect()
+}
+
 /// Mini's main window as the bar.
 pub struct TauriBar {
     window: WebviewWindow,
     /// The bar took the window's taskbar button away.
     off_taskbar: AtomicBool,
     expansion: Option<ExpansionPosition>,
+    /// Last applied compact logical size `(width, height)` for midpoint-centered morphing.
+    compact_size: Mutex<(f64, f64)>,
+    tracker: Arc<Mutex<PositionTracker>>,
 }
 
 /// Saved only when an expanded panel had to move to fit the work area.
@@ -664,16 +1332,20 @@ impl TauriBar {
     }
 }
 
-fn size_window(window: &WebviewWindow, height: f64) {
+fn size_window_wh(window: &WebviewWindow, width: f64, height: f64) {
     #[cfg(target_os = "linux")]
     {
-        let width = Some(tauri::LogicalUnit(WIDTH).into());
-        let height = Some(tauri::LogicalUnit(height).into());
+        let width_unit = Some(tauri::LogicalUnit(width).into());
+        let height_unit = Some(tauri::LogicalUnit(height).into());
         let _ = window.set_size_constraints(tauri::WindowSizeConstraints {
-            min_width: width, max_width: width, min_height: height, max_height: height,
+            min_width: width_unit, max_width: width_unit, min_height: height_unit, max_height: height_unit,
         });
     }
-    let _ = window.set_size(LogicalSize::new(WIDTH, height));
+    let _ = window.set_size(LogicalSize::new(width, height));
+}
+
+fn size_window(window: &WebviewWindow, height: f64) {
+    size_window_wh(window, WIDTH, height);
 }
 
 impl BarWindow for TauriBar {
@@ -709,9 +1381,6 @@ impl BarWindow for TauriBar {
 
     fn place_compact(&self, front: Option<Target>, height: f64) {
         let window = &self.window;
-        let monitor = front_point(front)
-            .and_then(|(x, y)| window.monitor_from_point(x, y).ok().flatten())
-            .or_else(|| window.primary_monitor().ok().flatten());
         let _ = window.set_focusable(false);
         let _ = window.set_always_on_top(true);
         // Elsewhere a hint the window takes when shown; Windows drops a
@@ -719,14 +1388,66 @@ impl BarWindow for TauriBar {
         if !cfg!(windows) {
             self.skip_taskbar(true);
         }
-        size_window(window, height);
+        let saved_anchor = lock(&self.tracker).anchor;
+        if let Some(anchor) = saved_anchor {
+            let monitors = collect_monitor_areas(window);
+            let (width, height, at) = if let Some((clamped, idx)) =
+                clamp_saved_position(anchor.to_window_position(), &monitors)
+            {
+                let (origin, area_w, area_h, scale) = monitors[idx];
+                let w = clamp_compact_width_to_work_area(anchor.width, area_w, scale);
+                let h = clamp_compact_height_to_work_area(height, area_h, scale);
+                let effective = UserAnchor { pos: clamped, width: anchor.width, height: anchor.height };
+                let at = anchored_resize_position(effective, w, h, origin, area_w, area_h, scale);
+                (w, h, Some(at))
+            } else {
+                (
+                    anchor.width.clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH),
+                    height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT),
+                    Some(anchor.pos),
+                )
+            };
+            *lock(&self.compact_size) = (width, height);
+            {
+                let mut tracker = lock(&self.tracker);
+                tracker.current_size = (width, height);
+                if let Some(pos) = at {
+                    tracker.record_programmatic(pos, Instant::now());
+                }
+            }
+            size_window_wh(window, width, height);
+            if let Some(pos) = at {
+                let _ = window.set_position(pos);
+                size_window_wh(window, width, height);
+                let _ = window.set_position(pos);
+            }
+            return;
+        }
+        let monitor = front_point(front)
+            .and_then(|(x, y)| monitors::at_point(window.app_handle(), x, y))
+            .or_else(|| monitors::primary(window.app_handle()));
+        let (width, height) = match &monitor {
+            Some(display) => {
+                let area = display.work_area();
+                let scale = display.scale_factor();
+                (
+                    clamp_compact_width_to_work_area(WIDTH, area.size.width, scale),
+                    clamp_compact_height_to_work_area(height, area.size.height, scale),
+                )
+            }
+            None => (WIDTH, height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT)),
+        };
+        *lock(&self.compact_size) = (width, height);
+        lock(&self.tracker).current_size = (width, height);
+        size_window_wh(window, width, height);
         if let Some(monitor) = monitor {
             let area = monitor.work_area();
             let at = top_centre(area.position, area.size.width, monitor.scale_factor());
+            lock(&self.tracker).record_programmatic(at, Instant::now());
             // Twice: a move onto a monitor with another scale resizes the
             // window and can nudge it.
             let _ = window.set_position(at);
-            size_window(window, height);
+            size_window_wh(window, width, height);
             let _ = window.set_position(at);
         }
     }
@@ -740,7 +1461,129 @@ impl BarWindow for TauriBar {
     }
 
     fn set_height(&self, height: f64) {
-        size_window(&self.window, height);
+        let width = lock(&self.compact_size).0;
+        self.set_compact_size(width, height);
+    }
+
+    fn set_compact_size(&self, width: f64, height: f64) {
+        let window = &self.window;
+        let current = self.position();
+        let monitor = monitors::of_window(window);
+        let scale = monitor.as_ref().map(|d| d.scale_factor()).unwrap_or(1.0);
+        let (width, height) = match &monitor {
+            Some(display) => {
+                let area = display.work_area();
+                (
+                    clamp_compact_width_to_work_area(width, area.size.width, scale),
+                    clamp_compact_height_to_work_area(height, area.size.height, scale),
+                )
+            }
+            None => (
+                width.clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH),
+                height.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT),
+            ),
+        };
+        let (old_w, old_h) = {
+            let mut size = lock(&self.compact_size);
+            let prev = *size;
+            *size = (width, height);
+            prev
+        };
+        let anchor = {
+            let mut tracker = lock(&self.tracker);
+            tracker.current_size = (width, height);
+            if tracker.anchor.is_none() {
+                if let Some(pos) = current.filter(|p| p.x > -30_000 && p.y > -30_000) {
+                    tracker.anchor = Some(UserAnchor { pos, width: old_w, height: old_h });
+                }
+            }
+            tracker.anchor
+        };
+        let next_pos = match (anchor, current, monitor) {
+            (Some(anchor), _, Some(display)) => {
+                let area = display.work_area();
+                Some(anchored_resize_position(
+                    anchor,
+                    width,
+                    height,
+                    area.position,
+                    area.size.width,
+                    area.size.height,
+                    scale,
+                ))
+            }
+            (None, Some(pos), Some(display)) => {
+                let area = display.work_area();
+                Some(compact_resize_position(
+                    pos,
+                    old_w,
+                    old_h,
+                    width,
+                    height,
+                    area.position,
+                    area.size.width,
+                    area.size.height,
+                    scale,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(pos) = next_pos {
+            lock(&self.tracker).record_programmatic(pos, Instant::now());
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(raw_hwnd) = window.hwnd() {
+                let hwnd_val = raw_hwnd.0 as isize;
+                let phys_w = (width * scale).round().max(1.0) as i32;
+                let phys_h = (height * scale).round().max(1.0) as i32;
+                let _ = window.run_on_main_thread(move || {
+                    use windows::Win32::{
+                        Foundation::HWND,
+                        UI::WindowsAndMessaging::{
+                            SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+                        },
+                    };
+                    let (x, y, flags) = match next_pos {
+                        Some(pos) => (pos.x, pos.y, SWP_NOZORDER | SWP_NOACTIVATE),
+                        None => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+                    };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            HWND(hwnd_val as *mut _),
+                            None,
+                            x,
+                            y,
+                            phys_w,
+                            phys_h,
+                            flags,
+                        )
+                    };
+                });
+                return;
+            }
+        }
+        let growing = width > old_w || height > old_h;
+        if growing {
+            if let Some(pos) = next_pos {
+                if current != Some(pos) {
+                    let _ = window.set_position(pos);
+                }
+            }
+            size_window_wh(window, width, height);
+            if let Some(pos) = next_pos {
+                if self.position() != Some(pos) {
+                    let _ = window.set_position(pos);
+                }
+            }
+        } else {
+            size_window_wh(window, width, height);
+            if let Some(pos) = next_pos {
+                if current != Some(pos) {
+                    let _ = window.set_position(pos);
+                }
+            }
+        }
     }
 
     fn expand(&mut self) {
@@ -757,7 +1600,7 @@ impl BarWindow for TauriBar {
         let current = self.position();
         let anchor = self.take_strip_position().or(current);
         let window = &self.window;
-        let monitor = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten());
+        let monitor = monitors::of_window(window);
         let height = monitor.as_ref().map_or(height, |display| {
             height.min((f64::from(display.work_area().size.height) / display.scale_factor()).floor())
         });
@@ -781,8 +1624,31 @@ impl BarWindow for TauriBar {
 
     fn show_home(&mut self, activate: bool) {
         let position = self.take_strip_position();
-        size_window(&self.window, STRIP_HEIGHT);
+        let monitor = monitors::of_window(&self.window);
+        let (width, height) = {
+            let mut size = lock(&self.compact_size);
+            let (w, h) = *size;
+            let clamped = match &monitor {
+                Some(display) => {
+                    let area = display.work_area();
+                    let scale = display.scale_factor();
+                    (
+                        clamp_compact_width_to_work_area(w, area.size.width, scale),
+                        clamp_compact_height_to_work_area(h, area.size.height, scale),
+                    )
+                }
+                None => (
+                    w.clamp(MIN_COMPACT_WIDTH, MAX_COMPACT_WIDTH),
+                    h.clamp(MIN_COMPACT_HEIGHT, MAX_COMPACT_HEIGHT),
+                ),
+            };
+            *size = clamped;
+            clamped
+        };
+        size_window_wh(&self.window, width, height);
+        lock(&self.tracker).current_size = (width, height);
         if let Some(position) = position {
+            lock(&self.tracker).record_programmatic(position, Instant::now());
             let _ = self.window.set_position(position);
         }
         let _ = self.window.set_focusable(true);
@@ -796,23 +1662,42 @@ impl BarWindow for TauriBar {
     }
 
     fn hide(&mut self, compact: bool, position: Option<PhysicalPosition<i32>>) {
-        let position = position.or(self.take_strip_position());
+        let saved_anchor = lock(&self.tracker).anchor;
+        let position = saved_anchor
+            .map(|a| a.pos)
+            .or(position)
+            .or(self.take_strip_position());
+        let restore_size = saved_anchor.map(|a| (a.width, a.height)).unwrap_or((WIDTH, STRIP_HEIGHT));
         let window = &self.window;
         if compact {
-            // The button back while still shown, then gone with the window.
             self.skip_taskbar(false);
-            hide_inactive(window);
+        }
+        // CRITICAL (Windows `tao` invariant): Always call `window.hide()` BEFORE any style or
+        // flag updates (`set_always_on_top`, `set_focusable`), AND call `hide_inactive` as well.
+        // If `window.show()` ran earlier, `tao` holds `WindowFlags::VISIBLE = true`, and `tao`'s
+        // `apply_diff` calls `ShowWindow(SW_SHOW)` whenever ANY flag changes while `VISIBLE` is set!
+        let _ = window.hide();
+        hide_inactive(window);
+        if compact {
             let _ = window.set_always_on_top(false);
             let _ = window.set_focusable(true);
-        } else {
-            let _ = window.hide();
         }
-        size_window(window, STRIP_HEIGHT);
+        *lock(&self.compact_size) = restore_size;
+        {
+            let mut tracker = lock(&self.tracker);
+            tracker.current_size = restore_size;
+            if let Some(pos) = position {
+                tracker.record_programmatic(pos, Instant::now());
+            }
+        }
+        size_window_wh(window, restore_size.0, restore_size.1);
         if let Some(position) = position {
             let _ = window.set_position(position);
-            size_window(window, STRIP_HEIGHT);
+            size_window_wh(window, restore_size.0, restore_size.1);
             let _ = window.set_position(position);
         }
+        let _ = window.hide();
+        hide_inactive(window);
     }
 }
 
@@ -878,7 +1763,7 @@ mod tests {
 
     const NOTEPAD: Option<Target> = Some(Target { window: 0x1234, process_id: 4_242 });
     /// Placed over the app in front, then shown without the focus.
-    const UP: &str = "compact 56 over Some(4660) | show";
+    const UP: &str = "compact 54 over Some(4660) | show";
     /// Hidden with its size and place put back.
     const BACK: &str = "hide compact true at Some((300, 200))";
 
@@ -923,6 +1808,10 @@ mod tests {
 
         fn set_height(&self, height: f64) {
             self.record(format!("height {height}"));
+        }
+
+        fn set_compact_size(&self, width: f64, height: f64) {
+            self.record(format!("size {width}x{height}"));
         }
 
         fn set_drawer_height(&mut self, height: f64) {
@@ -1068,7 +1957,7 @@ mod tests {
         window.visible.store(false, Ordering::SeqCst);
         driver.caption(playing(), 0, NOTEPAD, now);
         driver.tick(now + SHOW_WAIT);
-        assert_eq!(window.log(), "compact 56 over Some(4660) | show");
+        assert_eq!(window.log(), "compact 54 over Some(4660) | show");
         let bar = shown(&cell).expect("bar");
         assert_eq!(bar.content, Content::Agent);
         let notice = bar.agent.expect("agent line");
@@ -1096,11 +1985,11 @@ mod tests {
         let (mut driver, cell) = driver(&window);
         let start = Instant::now();
         take(&mut driver, &[Listening, Transcribing], start);
-        assert_eq!(window.log(), "compact 56 over Some(4660)", "placed over the app in front, hidden");
+        assert_eq!(window.log(), "compact 54 over Some(4660)", "placed over the app in front, hidden");
         assert_eq!(shown(&cell), Some(BarState { content: Content::Take, stage: BarStage::Press, countdown: None, fading: false, agent: None }));
         // It shows once the webview has measured it, without the focus.
         driver.resize(236.0);
-        assert_eq!(window.log(), "compact 56 over Some(4660) | height 236 | show");
+        assert_eq!(window.log(), "compact 54 over Some(4660) | height 236 | show");
         driver.resize(250.0);
         assert!(!driver.running(), "nothing counts down while the take runs");
         // The next bar starts at the last height; a size while hidden is ignored.
@@ -1115,12 +2004,33 @@ mod tests {
     }
 
     #[test]
+    fn stop_agent_immediately_returns_resident_bar_from_agent_to_home() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+        driver.compact(Idle, now);
+        driver.caption(
+            Caption::Playing { text: "Reading summary aloud", duration_ms: 4000, kind: NoticeKind::Agent },
+            1,
+            None,
+            now,
+        );
+        assert_eq!(shown(&cell).unwrap().content, Content::Agent);
+        assert!(shown(&cell).unwrap().agent.is_some());
+
+        driver.stop_agent(now);
+        let state = shown(&cell).unwrap();
+        assert_eq!(state.content, Content::Home);
+        assert_eq!(state.agent, None);
+    }
+
+    #[test]
     fn the_bar_sits_12_px_below_the_top_of_the_work_area_in_its_middle_at_the_monitors_scale() {
-        assert_eq!(top_centre(PhysicalPosition::new(0, 0), 1920, 1.0), PhysicalPosition::new(760, 12));
+        assert_eq!(top_centre(PhysicalPosition::new(0, 0), 1920, 1.0), PhysicalPosition::new(738, 12));
         // A second monitor to the right at 150 %, its taskbar along the top.
-        assert_eq!(top_centre(PhysicalPosition::new(1920, 48), 2560, 1.5), PhysicalPosition::new(2900, 66));
+        assert_eq!(top_centre(PhysicalPosition::new(1920, 48), 2560, 1.5), PhysicalPosition::new(2867, 66));
         // One to the left of the primary monitor at 125 %.
-        assert_eq!(top_centre(PhysicalPosition::new(-1280, 0), 1280, 1.25), PhysicalPosition::new(-890, 15));
+        assert_eq!(top_centre(PhysicalPosition::new(-1280, 0), 1280, 1.25), PhysicalPosition::new(-918, 15));
     }
 
     #[test]
@@ -1197,7 +2107,7 @@ mod tests {
         // The tray's Show does the same while the bar is up, and nothing otherwise.
         take(&mut driver, &[Listening], start);
         assert!(driver.open(start));
-        assert!(window.log().ends_with("compact 56 over Some(4660) | expand"));
+        assert!(window.log().ends_with("compact 54 over Some(4660) | expand"));
         assert!(!driver.open(start));
     }
 
@@ -1295,5 +2205,292 @@ mod tests {
         window.visible.store(true, Ordering::SeqCst);
         driver.hide(start);
         assert_eq!(window.log(), format!("{UP} | {BACK} | hide compact false at None"));
+    }
+
+    #[test]
+    fn hide_to_tray_ignores_delayed_webview_leave_and_drawer_resize_until_summoned() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+        driver.summon_compact(Idle, true, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+
+        // User clicks top-right X to hide to tray: even if OS visibility query lags by a few ms
+        // while main-thread hide executes, delayed WebView2 `leave` or `resize_drawer` IPCs
+        // must NEVER flip Mini back open or resize it to the legacy 504px drawer!
+        driver.hide(now);
+        assert!(shown(&cell).is_none());
+        window.visible.store(true, Ordering::SeqCst);
+        driver.leave(Idle, now);
+        driver.resize_drawer(663.0);
+        assert!(shown(&cell).is_none());
+        assert_eq!(window.log(), "home | hide compact true at None");
+
+        // Summoning Mini via shortcut or tray cleanly wakes it back as the compact bar.
+        driver.summon_compact(Idle, true, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert_eq!(window.log(), "home | hide compact true at None | home");
+    }
+
+    #[test]
+    fn summon_compact_opens_or_collapses_without_ever_expanding_the_drawer() {
+        let window = FakeWindow::default();
+        let (mut driver, cell) = driver(&window);
+        let now = Instant::now();
+
+        // Hidden -> compact resident bar (no expand).
+        driver.summon_compact(Idle, true, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert_eq!(window.log(), "home");
+
+        // Already compact -> stays compact (no expand).
+        driver.summon_compact(Idle, true, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert_eq!(window.log(), "home | home");
+
+        // Expanded drawer -> collapses back to compact (no extra expand).
+        driver.open(now);
+        assert!(shown(&cell).is_none());
+        driver.summon_compact(Idle, true, now);
+        assert_eq!(shown(&cell).unwrap().content, Content::Home);
+        assert_eq!(window.log(), "home | home | expand | home");
+    }
+
+    #[test]
+    fn resize_size_clamps_width_and_height_and_ignores_when_in_drawer() {
+        let window = FakeWindow::default();
+        let (mut driver, _) = driver(&window);
+        let now = Instant::now();
+        driver.summon_compact(Idle, true, now);
+        driver.resize_size(120.0, 20.0);
+        driver.resize_size(352.0, 32.0);
+        driver.resize_size(384.0, 54.0);
+        driver.resize_size(900.0, 800.0);
+        driver.open(now);
+        driver.resize_size(264.0, 46.0);
+        assert_eq!(
+            window.log(),
+            "home | size 220x30 | size 352x32 | size 384x54 | size 760x720 | expand"
+        );
+    }
+
+    #[test]
+    fn horizon_drift_defaults_and_non_focus_stealing_auto_expand_up_to_560() {
+        assert_eq!(default_compact_size(false), (444.0, 54.0));
+        assert_eq!(default_compact_size(true), (352.0, 32.0));
+        let window = FakeWindow::default();
+        let (mut driver, _) = driver(&window);
+        let now = Instant::now();
+        // Auto-expand via resize_size on a compact bar never calls expand/focus.
+        driver.summon_compact(Idle, false, now);
+        driver.resize_size(408.0, 560.0);
+        assert_eq!(window.log(), "fold | size 408x560");
+    }
+
+    #[test]
+    fn compact_resize_position_preserves_horizontal_midpoint_and_anchors_bottom_edge_in_lower_half() {
+        let area_origin = PhysicalPosition::new(0, 0);
+        // Stealth pill (264x46) centered horizontally at top -> expands to 520x58.
+        let expanded_top = compact_resize_position(
+            PhysicalPosition::new(828, 12),
+            264.0,
+            46.0,
+            520.0,
+            58.0,
+            area_origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(expanded_top, PhysicalPosition::new(700, 12));
+
+        // Near right edge: clamps cleanly inside work area without clipping.
+        let clamped_right = compact_resize_position(
+            PhysicalPosition::new(1656, 12),
+            264.0,
+            46.0,
+            520.0,
+            58.0,
+            area_origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(clamped_right, PhysicalPosition::new(1400, 12));
+
+        // Near left edge: clamps to area_origin.x.
+        let clamped_left = compact_resize_position(
+            PhysicalPosition::new(20, 12),
+            264.0,
+            46.0,
+            520.0,
+            58.0,
+            area_origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(clamped_left, PhysicalPosition::new(0, 12));
+
+        // Lower half of screen: expanding search height keeps the bottom edge anchored!
+        let search_up = compact_resize_position(
+            PhysicalPosition::new(700, 960),
+            520.0,
+            58.0,
+            520.0,
+            260.0,
+            area_origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(search_up, PhysicalPosition::new(700, 758));
+        assert_eq!(search_up.y + 260, 960 + 58);
+
+        // Collapsing search back returns to exact original bottom-anchored y.
+        let search_down = compact_resize_position(
+            search_up,
+            520.0,
+            260.0,
+            520.0,
+            58.0,
+            area_origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(search_down, PhysicalPosition::new(700, 960));
+    }
+
+    #[test]
+    fn compact_height_clamps_to_work_area_on_small_high_dpi_displays() {
+        // 720p display at 200% scaling with 40px taskbar -> 680 physical px -> 340 logical px.
+        // Minus TOP_GAP * 2 (24px) => 316 logical px max height (Controls 435px stays on-screen).
+        assert_eq!(clamp_compact_height_to_work_area(435.0, 680, 2.0), 316.0);
+        // Full 1080p@100% allows expanded floating sheets up to MAX_COMPACT_HEIGHT (660).
+        assert_eq!(clamp_compact_height_to_work_area(435.0, 1040, 1.0), 435.0);
+        assert_eq!(clamp_compact_height_to_work_area(560.0, 1040, 1.0), 560.0);
+        assert_eq!(clamp_compact_height_to_work_area(760.0, 1040, 1.0), MAX_COMPACT_HEIGHT);
+        // Degenerate/tiny display never panics and floors at MIN_COMPACT_HEIGHT.
+        assert_eq!(clamp_compact_height_to_work_area(200.0, 40, 2.0), MIN_COMPACT_HEIGHT);
+        // Width clamping protects narrow logical monitors as well.
+        assert_eq!(clamp_compact_width_to_work_area(520.0, 800, 2.0), 400.0);
+    }
+
+    #[test]
+    fn anchored_resize_eliminates_edge_drift_on_hover_and_collapse() {
+        let origin = PhysicalPosition::new(0, 0);
+
+        // 1. User drags 286x50 stealth bar to left edge (x=12): widening grows right,
+        //    shrinking returns to EXACT x=12 (0px drift instead of walking +97px inward!).
+        let left_anchor = UserAnchor { pos: PhysicalPosition::new(12, 24), width: 286.0, height: 50.0 };
+        let left_wide = anchored_resize_position(left_anchor, 504.0, 50.0, origin, 1920, 1080, 1.0);
+        assert_eq!(left_wide, PhysicalPosition::new(12, 24));
+        let left_back = anchored_resize_position(left_anchor, 286.0, 50.0, origin, 1920, 1080, 1.0);
+        assert_eq!(left_back, left_anchor.pos);
+
+        // 2. User drags 286x50 stealth bar to right edge (x=1620, right=1906, 14px from edge):
+        //    widening grows left keeping right edge glued at 1906; collapsing returns to exact x=1620.
+        let right_anchor = UserAnchor { pos: PhysicalPosition::new(1620, 24), width: 286.0, height: 50.0 };
+        let right_wide = anchored_resize_position(right_anchor, 504.0, 50.0, origin, 1920, 1080, 1.0);
+        assert_eq!(right_wide, PhysicalPosition::new(1402, 24));
+        assert_eq!(right_wide.x + 504, right_anchor.pos.x + 286);
+        let right_back = anchored_resize_position(right_anchor, 286.0, 50.0, origin, 1920, 1080, 1.0);
+        assert_eq!(right_back, right_anchor.pos);
+
+        // 3. User places bar at x=60 (interior, >40px from edge): widening clamps to x=0,
+        //    collapsing computes from anchor and returns to EXACT x=60 (zero drift!).
+        let near_left = UserAnchor { pos: PhysicalPosition::new(60, 950), width: 286.0, height: 50.0 };
+        let clamped_open = anchored_resize_position(near_left, 504.0, 420.0, origin, 1920, 1080, 1.0);
+        assert_eq!(clamped_open, PhysicalPosition::new(0, 580));
+        let exact_return = anchored_resize_position(near_left, 286.0, 50.0, origin, 1920, 1080, 1.0);
+        assert_eq!(exact_return, near_left.pos);
+    }
+
+    #[test]
+    fn position_tracker_ignores_programmatic_moves_and_windows_minimized_sentinel() {
+        let now = Instant::now();
+        let mut tracker = PositionTracker::new(None, (286.0, 50.0));
+        // Ignore Windows WM_MOVE(-32000, -32000) minimized sentinel.
+        assert_eq!(tracker.on_moved(PhysicalPosition::new(-32000, -32000), now), None);
+        assert!(tracker.anchor.is_none());
+
+        // Ignore our own programmatic resize move.
+        tracker.record_programmatic(PhysicalPosition::new(708, 12), now);
+        assert_eq!(tracker.on_moved(PhysicalPosition::new(708, 12), now + Duration::from_millis(50)), None);
+        assert!(tracker.anchor.is_none());
+
+        // Capture genuine user drag and mark pending save.
+        let seq = tracker.on_moved(PhysicalPosition::new(1420, 910), now + Duration::from_millis(100));
+        assert_eq!(seq, Some(1));
+        let wp = tracker.pending_save().expect("saved pos");
+        assert_eq!(wp, WindowPosition { x: 1420, y: 910, width: 286, height: 50 });
+        tracker.mark_saved(wp);
+        assert_eq!(tracker.pending_save(), None);
+    }
+
+    #[test]
+    fn clamp_saved_position_keeps_secondary_monitor_and_recovers_disconnected_monitor() {
+        let dual = [
+            (PhysicalPosition::new(0, 0), 1920, 1080, 1.0),
+            (PhysicalPosition::new(-1920, 0), 1920, 1080, 1.0),
+        ];
+        let on_left = WindowPosition { x: -1600, y: 900, width: 286, height: 50 };
+        assert_eq!(clamp_saved_position(on_left, &dual), Some((PhysicalPosition::new(-1600, 900), 1)));
+
+        // If left monitor is unplugged, clamp cleanly onto primary monitor instead of stranding off-screen.
+        let single = [(PhysicalPosition::new(0, 0), 1920, 1080, 1.0)];
+        assert_eq!(clamp_saved_position(on_left, &single), Some((PhysicalPosition::new(0, 900), 0)));
+    }
+
+    #[test]
+    fn horizontal_resize_rect_pins_opposite_edge_and_clamps_to_work_area() {
+        let origin = PhysicalPosition::new(0, 0);
+        // Right-handle drag (Left edge anchored): x stays pinned at 500 while width grows 384 -> 520.
+        let (pos, w, h) = horizontal_resize_rect(
+            PhysicalPosition::new(500, 24),
+            384.0,
+            520.0,
+            48.0,
+            HorizontalAnchor::Left,
+            origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(pos, PhysicalPosition::new(500, 24));
+        assert_eq!(w, 520.0);
+        assert_eq!(h, 48.0);
+
+        // Left-handle drag (Right edge anchored at 500 + 384 = 884): growing to 500 moves x to 384.
+        let (pos_l, w_l, _) = horizontal_resize_rect(
+            PhysicalPosition::new(500, 24),
+            384.0,
+            500.0,
+            48.0,
+            HorizontalAnchor::Right,
+            origin,
+            1920,
+            1080,
+            1.0,
+        );
+        assert_eq!(pos_l, PhysicalPosition::new(384, 24));
+        assert_eq!(pos_l.x + w_l as i32, 884);
+
+        // HiDPI 1.5x left-handle drag near left monitor edge clamps cleanly to x=0 without shifting right edge.
+        let (pos_hidpi, w_hidpi, _) = horizontal_resize_rect(
+            PhysicalPosition::new(300, 24),
+            384.0,
+            760.0,
+            48.0,
+            HorizontalAnchor::Right,
+            origin,
+            2880,
+            1620,
+            1.5,
+        );
+        // Right edge is 300 + round(384 * 1.5) = 876 -> max logical room is floor(876 / 1.5) = 584.
+        assert_eq!(w_hidpi, 584.0);
+        assert_eq!(pos_hidpi.x, 0);
     }
 }

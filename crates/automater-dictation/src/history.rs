@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable dictation history — EVERY generation, append-only JSONL.
 //!
 //! The webview's localStorage "Recent dictation" list is a small session UI;
@@ -12,7 +13,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+#[cfg(test)]
+use automater_json::json;
+use automater_json::Value;
+use automater_std::err::{self as anyhow, Context, Result};
 
 const HISTORY_FILE: &str = "dictation-history.jsonl";
 const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
@@ -63,11 +67,11 @@ pub fn wipe_history(app_data_dir: &Path) -> Result<()> {
 
 /// Append one entry (any JSON object; caller owns the schema). Oversized
 /// entries are rejected rather than truncated so the file stays line-parseable.
-pub fn append_entry(app_data_dir: &Path, entry: &serde_json::Value) -> Result<()> {
+pub fn append_entry(app_data_dir: &Path, entry: &Value) -> Result<()> {
     if !entry.is_object() {
         anyhow::bail!("dictation history entries must be JSON objects");
     }
-    let line = serde_json::to_string(entry).context("serialize dictation history entry")?;
+    let line = automater_json::to_string(entry).context("serialize dictation history entry")?;
     if line.len() > MAX_ENTRY_BYTES {
         anyhow::bail!("dictation history entry exceeds {MAX_ENTRY_BYTES} bytes");
     }
@@ -99,13 +103,13 @@ pub fn append_entry(app_data_dir: &Path, entry: &serde_json::Value) -> Result<()
 }
 
 /// Newest-first tail of the history (malformed lines are skipped, not fatal).
-pub fn read_recent(app_data_dir: &Path, limit: usize) -> Vec<serde_json::Value> {
+pub fn read_recent(app_data_dir: &Path, limit: usize) -> Vec<Value> {
     let limit = limit.clamp(1, MAX_READ_LIMIT);
     let raw = fs::read_to_string(history_path(app_data_dir)).unwrap_or_default();
-    let mut entries: Vec<serde_json::Value> = raw
+    let mut entries: Vec<Value> = raw
         .lines()
         .rev()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| automater_json::from_str::<Value>(line).ok())
         .filter(|value| value.is_object())
         .take(limit)
         .collect();
@@ -117,7 +121,7 @@ pub fn read_recent(app_data_dir: &Path, limit: usize) -> Vec<serde_json::Value> 
             rotated
                 .lines()
                 .rev()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|line| automater_json::from_str::<Value>(line).ok())
                 .filter(|value| value.is_object())
                 .take(limit - entries.len()),
         );
@@ -145,11 +149,52 @@ mod tests {
         dir
     }
 
+    /// Linux procfs only. A missing `/proc` must fail the test, not look like
+    /// zero descriptors, and the count is this history file alone so parallel
+    /// tests cannot hide a leak or cause a false failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_appends_do_not_leak_file_descriptors() {
+        let dir = temp_dir();
+        let history = history_path(&dir);
+        let open_history_fds = || {
+            let entries =
+                fs::read_dir("/proc/self/fd").expect("linux procfs /proc/self/fd must be readable");
+            let mut pointing_at_history = 0usize;
+            for entry in entries {
+                let entry = entry.expect("read /proc/self/fd entry");
+                let Ok(target) = fs::read_link(entry.path()) else {
+                    // The fd can close between readdir and readlink.
+                    continue;
+                };
+                if target == history {
+                    pointing_at_history += 1;
+                }
+            }
+            pointing_at_history
+        };
+        assert_eq!(
+            open_history_fds(),
+            0,
+            "history file was already open before appends"
+        );
+        for index in 0..200 {
+            append_entry(&dir, &json!({ "n": index, "text": "soak chunk" })).expect("append");
+        }
+        let _ = read_recent(&dir, 20);
+        assert_eq!(
+            open_history_fds(),
+            0,
+            "dictation history left the temp history file open"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn append_then_read_returns_newest_first() {
         let dir = temp_dir();
         for index in 0..5 {
-            append_entry(&dir, &serde_json::json!({ "n": index })).expect("append");
+            append_entry(&dir, &json!({ "n": index })).expect("append");
         }
         let recent = read_recent(&dir, 3);
         assert_eq!(recent.len(), 3);
@@ -161,8 +206,8 @@ mod tests {
     #[test]
     fn rejects_non_objects_and_oversized_entries() {
         let dir = temp_dir();
-        assert!(append_entry(&dir, &serde_json::json!("nope")).is_err());
-        let huge = serde_json::json!({ "text": "x".repeat(MAX_ENTRY_BYTES) });
+        assert!(append_entry(&dir, &json!("nope")).is_err());
+        let huge = json!({ "text": "x".repeat(MAX_ENTRY_BYTES) });
         assert!(append_entry(&dir, &huge).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -170,7 +215,7 @@ mod tests {
     #[test]
     fn rotation_keeps_reading_older_entries() {
         let dir = temp_dir();
-        append_entry(&dir, &serde_json::json!({ "n": "old" })).expect("append");
+        append_entry(&dir, &json!({ "n": "old" })).expect("append");
         // Force rotation by making the live file oversized on disk.
         let path = history_path(&dir);
         let padding = "p".repeat((ROTATE_BYTES as usize) + 16);
@@ -179,7 +224,7 @@ mod tests {
             format!("{{\"n\":\"old\"}}\n{{\"pad\":\"{padding}\"}}\n"),
         )
         .expect("write oversized history");
-        append_entry(&dir, &serde_json::json!({ "n": "new" })).expect("append after rotate");
+        append_entry(&dir, &json!({ "n": "new" })).expect("append after rotate");
         let recent = read_recent(&dir, 5);
         assert_eq!(recent[0]["n"], "new");
         // The rotated file still contributes the old entry.
@@ -200,7 +245,7 @@ mod tests {
     #[test]
     fn wipe_removes_live_and_rotated_ledgers() {
         let dir = temp_dir();
-        append_entry(&dir, &serde_json::json!({ "n": 1 })).expect("append");
+        append_entry(&dir, &json!({ "n": 1 })).expect("append");
         let rotated = dir.join(format!("{HISTORY_FILE}.1"));
         fs::write(&rotated, "{\"n\":\"old\"}\n").expect("write rotated");
         wipe_history(&dir).expect("wipe");
@@ -222,7 +267,7 @@ mod tests {
             .write(true)
             .open(&rotated)
             .and_then(|file| file.set_modified(stale));
-        append_entry(&dir, &serde_json::json!({ "n": "new" })).expect("append");
+        append_entry(&dir, &json!({ "n": "new" })).expect("append");
         assert!(!rotated.exists());
         assert!(!read_recent(&dir, 5)
             .iter()

@@ -304,14 +304,16 @@ pub(crate) mod tests {
             stale_timeout_ms: Some(download::MODEL_DOWNLOAD_STALE_TIMEOUT_MS),
             partial_path: None,
         };
-        let raw = serde_json::to_vec(&lock).expect("lock");
+        let raw = automater_json::to_vec(&lock).expect("lock");
         fs::create_dir_all(path.parent().expect("parent")).expect("lock dir");
         fs::write(path, &raw).expect("lock");
         raw
     }
 
     fn now() -> String {
-        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).expect("now")
+        automater_std::time::OffsetDateTime::now_utc()
+            .format(&automater_std::time::format_description::well_known::Rfc3339)
+            .expect("now")
     }
 
     impl Fetch for FakeFetch {

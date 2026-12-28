@@ -1,0 +1,12 @@
+[package]
+name = "automater-overlay"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cross-platform native overlay state & rendering contracts for Automater Wingsuit: 8-state winged glider companion, 15-shape Guide ink layer with hit-testing, Answer cards, and anchored Confirmation Countdown Pill."
+publish = false
+
+[dependencies]
+automater-image = { workspace = true }
+automater-json = { workspace = true }
+automater-wingsuit-core = { path = "../automater-wingsuit-core" }

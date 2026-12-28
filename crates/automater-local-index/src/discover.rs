@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use walkdir::WalkDir;
+use automater_std::walk::WalkDir;
 
 const MAX_WALK_DEPTH: usize = 8;
 
@@ -384,12 +384,7 @@ pub fn discover(
 pub fn iso_from_millis(ms: i64) -> Option<String> {
     let secs = ms.div_euclid(1000);
     let nanos = (ms.rem_euclid(1000) as u32) * 1_000_000;
-    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
-        .ok()?
-        .replace_nanosecond(nanos)
-        .ok()?;
-    dt.format(&time::format_description::well_known::Rfc3339)
-        .ok()
+    automater_std::time::format_rfc3339_utc(secs, nanos).ok()
 }
 
 pub fn now_iso() -> String {

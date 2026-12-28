@@ -241,3 +241,278 @@ fn relaxes_query_and_supports_concurrent_wal_readers() {
     assert_eq!(relaxed.hits[0].provider, ProviderId::Claude);
     assert_ne!(relaxed.relaxed, RelaxationStage::None);
 }
+
+#[cfg(unix)]
+fn unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .expect("read unix metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn enforces_owner_only_permissions_on_index_dir_and_sqlite_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("perms");
+    let home = scratch.path().join("home");
+    seed_all_five_providers(&home);
+    let recall_dir = scratch.path().join("recall");
+    fs::create_dir_all(&recall_dir).expect("create recall dir");
+    fs::set_permissions(&recall_dir, fs::Permissions::from_mode(0o755))
+        .expect("seed permissive dir mode");
+    let db_path = recall_dir.join("index.db");
+
+    let env = IndexEnv::for_test_home(&home);
+    let mut index =
+        LocalIndex::open_with(&db_path, None, env, IndexConfig::default()).expect("open");
+    index.refresh(None).expect("refresh");
+
+    assert_eq!(
+        unix_mode(&recall_dir),
+        0o700,
+        "recall index directory must be tightened to 0700"
+    );
+    assert_eq!(
+        unix_mode(&db_path),
+        0o600,
+        "index.db must have 0600 permissions"
+    );
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    assert!(wal_path.exists(), "WAL file should exist while open");
+    for suffix in ["-wal", "-shm"] {
+        let sibling = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if sibling.exists() {
+            assert_eq!(
+                unix_mode(&sibling),
+                0o600,
+                "SQLite sibling {} must have 0600 permissions",
+                sibling.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn open_default_fails_closed_when_home_and_recall_env_are_unset() {
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>, bool, PathBuf);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+            if !self.1 {
+                let _ = fs::remove_dir_all(&self.2);
+            }
+        }
+    }
+
+    let keys = [
+        "AUTOMATER_RECALL_DIR",
+        "AUTOMATER_RECALL_HOME",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ];
+    let tmp_recall_dir = std::env::temp_dir().join("automater-recall");
+    let tmp_existed = tmp_recall_dir.exists();
+    let saved = keys
+        .iter()
+        .map(|&k| (k, std::env::var_os(k)))
+        .collect::<Vec<_>>();
+    let _guard = EnvRestore(saved, tmp_existed, tmp_recall_dir);
+
+    for key in keys {
+        std::env::remove_var(key);
+    }
+
+    let err = match LocalIndex::open_default() {
+        Ok(idx) => panic!(
+            "LocalIndex::open_default must fail closed instead of falling back to /tmp (opened {})",
+            idx.index_path()
+        ),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("AUTOMATER_RECALL_DIR")
+            || err.to_string().contains("cannot determine"),
+        "unexpected error for missing home/env: {err}"
+    );
+}
+
+#[test]
+fn index_env_path_helpers_fail_closed_when_home_and_recall_dir_are_unset() {
+    let env = IndexEnv::default();
+    for res in [
+        env.default_data_dir(),
+        env.default_index_path(),
+        env.default_config_path(),
+    ] {
+        let err = res.expect_err("unset IndexEnv must return Err without /tmp fallback");
+        assert_eq!(err.code(), "invalid_request");
+        assert!(
+            err.to_string().contains("cannot determine recall index data directory"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    let windows_env = IndexEnv {
+        is_windows: true,
+        ..IndexEnv::default()
+    };
+    assert!(
+        windows_env.default_data_dir().is_err(),
+        "Windows IndexEnv without LOCALAPPDATA, HOME or AUTOMATER_RECALL_DIR must return Err"
+    );
+
+    let with_home = IndexEnv::for_test_home("/tmp/example-recall-home");
+    assert_eq!(
+        with_home.default_data_dir().expect("home data dir"),
+        PathBuf::from("/tmp/example-recall-home/.automater-recall")
+    );
+    assert_eq!(
+        with_home.default_index_path().expect("home index path"),
+        PathBuf::from("/tmp/example-recall-home/.automater-recall/index.db")
+    );
+    assert_eq!(
+        with_home.default_config_path().expect("home config path"),
+        PathBuf::from("/tmp/example-recall-home/.automater-recall/config.json")
+    );
+
+    let mut with_override = IndexEnv::default();
+    with_override.set_var(
+        automater_local_index::paths::RECALL_DIR_ENV,
+        "/tmp/custom-recall-dir",
+    );
+    assert_eq!(
+        with_override.default_data_dir().expect("override data dir"),
+        PathBuf::from("/tmp/custom-recall-dir")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_sqlite_db_and_sidecars_before_opening() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let scratch = ScratchDir::new("symlink-db");
+    let home = scratch.path().join("home");
+    let real_dir = scratch.path().join("real");
+    let link_dir = scratch.path().join("recall");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&real_dir).expect("create real dir");
+    fs::create_dir_all(&link_dir).expect("create link dir");
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755))
+        .expect("seed traversable real dir");
+
+    let real_db = real_dir.join("real.db");
+    let real_wal = real_dir.join("real.db-wal");
+    fs::write(&real_db, b"").expect("create real db");
+    fs::write(&real_wal, b"wal-bytes").expect("create real wal");
+    fs::set_permissions(&real_db, fs::Permissions::from_mode(0o600))
+        .expect("set real db mode");
+    fs::set_permissions(&real_wal, fs::Permissions::from_mode(0o644))
+        .expect("seed permissive real wal");
+
+    let link_db = link_dir.join("index.db");
+    symlink(&real_db, &link_db).expect("symlink db");
+
+    let env = IndexEnv::for_test_home(&home);
+    let err = match LocalIndex::open_with(&link_db, None, env.clone(), IndexConfig::default()) {
+        Ok(_) => panic!("opening symlinked SQLite DB path must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), "invalid_request");
+    assert!(
+        err.to_string().contains("symlink"),
+        "unexpected error for symlinked DB: {err}"
+    );
+    assert_eq!(
+        unix_mode(&real_wal),
+        0o644,
+        "real WAL behind rejected symlink must not be mutated or opened"
+    );
+
+    // Also reject a regular DB with a symlinked -wal sidecar before opening.
+    let regular_dir = scratch.path().join("regular-recall");
+    fs::create_dir_all(&regular_dir).expect("create regular dir");
+    let regular_db = regular_dir.join("index.db");
+    let regular_wal_link = regular_dir.join("index.db-wal");
+    fs::write(&regular_db, b"").expect("create regular db");
+    symlink(&real_wal, &regular_wal_link).expect("symlink wal");
+
+    let wal_err = match LocalIndex::open_with(&regular_db, None, env, IndexConfig::default()) {
+        Ok(_) => panic!("opening DB with symlinked -wal sidecar must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(wal_err.code(), "invalid_request");
+    assert!(
+        wal_err.to_string().contains("symlink"),
+        "unexpected error for symlinked WAL: {wal_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recall_dir_override_never_chmods_existing_unrelated_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("unrelated-dir");
+    let shared_dir = scratch.path().join("shared-project");
+    fs::create_dir_all(&shared_dir).expect("create shared dir");
+    fs::write(shared_dir.join("collaborator-notes.txt"), "shared").expect("write marker");
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755))
+        .expect("seed 0755 shared dir");
+
+    let mut env = IndexEnv::for_test_home(scratch.path().join("home"));
+    env.set_var(
+        automater_local_index::paths::RECALL_DIR_ENV,
+        shared_dir.to_string_lossy().into_owned(),
+    );
+
+    let path_err = env
+        .default_data_dir()
+        .expect_err("existing unrelated AUTOMATER_RECALL_DIR must be rejected");
+    assert_eq!(path_err.code(), "invalid_request");
+    assert_eq!(
+        unix_mode(&shared_dir),
+        0o755,
+        "shared directory mode must remain 0755"
+    );
+
+    let direct_db = shared_dir.join("index.db");
+    let open_err = match LocalIndex::open_with(&direct_db, None, env, IndexConfig::default()) {
+        Ok(_) => panic!("opening index in unrelated non-empty directory must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(open_err.code(), "invalid_request");
+    assert_eq!(
+        unix_mode(&shared_dir),
+        0o755,
+        "shared directory mode must still remain 0755 after direct open refusal"
+    );
+    assert!(
+        !direct_db.exists(),
+        "index.db must not be created inside rejected unrelated directory"
+    );
+
+    // Newly created subdirectory under an existing 0755 parent gets 0700 without changing parent.
+    let app_recall_dir = shared_dir.join("recall-subdir");
+    let mut valid_env = IndexEnv::for_test_home(scratch.path().join("home"));
+    valid_env.set_var(
+        automater_local_index::paths::RECALL_DIR_ENV,
+        app_recall_dir.to_string_lossy().into_owned(),
+    );
+    let resolved_db = valid_env.default_index_path().expect("resolve subdir index");
+    let _index = LocalIndex::open_with(&resolved_db, None, valid_env, IndexConfig::default())
+        .expect("open in newly created Recall subdir");
+    assert_eq!(unix_mode(&app_recall_dir), 0o700);
+    assert_eq!(unix_mode(&shared_dir), 0o755);
+}

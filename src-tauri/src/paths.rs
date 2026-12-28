@@ -2,8 +2,7 @@
 //! Where Mini finds the state it shares with Automater Lite and Desktop
 //! (`dictation-owner.lock`, `voice-models.json`, download locks).
 //!
-//! The on-disk locations must stay identical to Lite's
-//! `resolve_shared_state_paths` (crates/automater-archive, `service.rs`):
+//! The on-disk locations must stay identical to Lite's shared-state path rule:
 //! writes go to `<home>/.automater/shared`; reads try that first, then the
 //! legacy per-OS `Automater/shared` data dir; `AUTOMATER_SHARED_STATE_DIR`
 //! replaces both. Only the directory rule is re-implemented here.
@@ -40,6 +39,19 @@ impl Os {
 /// The process environment, for [`resolve_shared_state_paths`].
 pub fn process_env(key: &str) -> Option<OsString> {
     std::env::var_os(key)
+}
+
+/// Tauri's app_data_dir without starting the GUI in a stdio client.
+pub fn mini_data_dir(os: Os, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = || user_home(os, &env);
+    let data = match os {
+        Os::Windows => non_empty_env_path(&env, "APPDATA")?,
+        Os::MacOs => home()?.join("Library/Application Support"),
+        Os::Other => non_empty_env_path(&env, "XDG_DATA_HOME")
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| home().map(|dir| dir.join(".local/share")))?,
+    };
+    data.is_absolute().then(|| data.join("ai.automater.mini"))
 }
 
 /// Lite's rule, with the OS and the environment passed in so tests never read
@@ -100,6 +112,11 @@ pub fn user_home(os: Os, env: &impl Fn(&str) -> Option<OsString>) -> Option<Path
         (Some(drive), Some(home_path)) => Some(PathBuf::from(drive).join(home_path)),
         _ => None,
     })
+}
+
+/// Where Codex keeps its files: `CODEX_HOME`, else `~/.codex`.
+pub fn codex_home(home: &Path, env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    non_empty_env_path(&env, "CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
 }
 
 fn resolve_legacy_shared_state_dir(
@@ -175,6 +192,14 @@ pub(crate) mod tests {
             .map(|(key, value)| (key.to_string(), value.as_os_str().to_owned()))
             .collect();
         move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn codex_is_where_its_own_variable_says_else_in_the_home() {
+        let (home, elsewhere) = (Path::new("/ann"), Path::new("/data/codex"));
+        assert_eq!(codex_home(home, env_of(&[("CODEX_HOME", elsewhere)])), elsewhere);
+        assert_eq!(codex_home(home, env_of(&[("CODEX_HOME", Path::new(""))])), home.join(".codex"));
+        assert_eq!(codex_home(home, env_of(&[])), home.join(".codex"));
     }
 
     #[test]

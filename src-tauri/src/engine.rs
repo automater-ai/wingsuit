@@ -242,6 +242,16 @@ impl Supervisor {
         if !request.is_object() {
             return Err(EngineError::Refused("a request is a JSON object".into()));
         }
+        // Only a missing or stopped Core permits standalone execution. An
+        // accepted request never falls through to a second local attempt.
+        if let Some(core) = automater_wingsuit_core::session::speech_link().map_err(EngineError::Refused)? {
+            if self.worker.is_some() { self.stop(); }
+            let body = automater_json::from_slice(&serde_json::to_vec(&request).map_err(|_| EngineError::Failed)?)
+                .map_err(|_| EngineError::Failed)?;
+            let result = core.speech(body).map_err(EngineError::Refused)?;
+            return serde_json::from_slice(&automater_json::to_vec(&result).map_err(|_| EngineError::Failed)?)
+                .map_err(|_| EngineError::Failed);
+        }
         for attempt in 0..2 {
             if self.worker.is_none() {
                 self.spawn()?;

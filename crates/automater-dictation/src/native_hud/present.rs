@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Present abstraction — the per-OS seam of the native HUD.
 //!
 //! The scene/raster core is OS-free; a `Present` impl owns the last mile of

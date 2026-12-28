@@ -6,7 +6,7 @@
 use crate::discover::iso_from_millis;
 use crate::providers::{file_stem, finalize_session, read_source_text, strip_scaffolding};
 use crate::types::{IndexedMessage, ParsedSession, ProviderId, Role, SourceFile};
-use serde_json::Value;
+use automater_json::Value;
 
 fn extract_text(content: &Value) -> Option<String> {
     match content {
@@ -48,6 +48,7 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
     let subagent = subagent_info(file);
     let mut session_id: Option<String> = None;
     let mut project_raw: Option<String> = None;
+    let mut explicit_title: Option<(u8, String)> = None;
     let mut messages = Vec::new();
 
     for line in raw.lines() {
@@ -55,11 +56,54 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(row) = automater_json::from_str::<Value>(trimmed) else {
             continue; // half-written trailing line or non-JSON line
         };
         if row.get("isMeta").and_then(Value::as_bool) == Some(true) {
             continue;
+        }
+        let row_type = row.get("type").and_then(Value::as_str).unwrap_or("");
+        match row_type {
+            "custom-title" => {
+                if let Some(t) = row
+                    .get("customTitle")
+                    .or_else(|| row.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    explicit_title = Some((3, t.to_string()));
+                }
+                continue;
+            }
+            "ai-title" => {
+                if explicit_title.as_ref().is_none_or(|(p, _)| *p <= 2) {
+                    if let Some(t) = row
+                        .get("aiTitle")
+                        .or_else(|| row.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        explicit_title = Some((2, t.to_string()));
+                    }
+                }
+                continue;
+            }
+            "summary" => {
+                if explicit_title.as_ref().is_none_or(|(p, _)| *p <= 1) {
+                    if let Some(t) = row
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        explicit_title = Some((1, t.to_string()));
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
         if session_id.is_none() {
             session_id = row
@@ -78,7 +122,6 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
                 .map(ToOwned::to_owned);
         }
 
-        let row_type = row.get("type").and_then(Value::as_str).unwrap_or("");
         let role = match row_type {
             "user" => Role::User,
             "assistant" => Role::Assistant,
@@ -115,7 +158,7 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
         ProviderId::Claude,
         native_id,
         project_raw,
-        None,
+        explicit_title.map(|(_, t)| t),
         is_subagent,
         messages,
         fallback_ts.clone(),

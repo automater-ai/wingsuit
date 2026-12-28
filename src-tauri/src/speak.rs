@@ -27,12 +27,14 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The port the Automater apps try first.
 pub const PREFERRED_PORT: u16 = 45733;
@@ -83,9 +85,101 @@ pub struct SpeakRequest {
 /// Queues a line, or answers why not (the decline's `reason`).
 pub type OnSpeak = Arc<dyn Fn(SpeakRequest) -> Result<(), &'static str> + Send + Sync>;
 
+/// Shared 4-option summary receiver preference stored in `~/.automater/voice/receiver.json`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiverPreference {
+    #[default]
+    Auto,
+    Mini,
+    Lite,
+    Desktop,
+}
+
+impl ReceiverPreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "mini" => Some(Self::Mini),
+            "lite" => Some(Self::Lite),
+            "desktop" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mini => "mini",
+            Self::Lite => "lite",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    /// Hook probe order for local voice endpoint files under `<automater_home>`.
+    pub fn endpoint_files(self) -> [&'static str; 4] {
+        match self {
+            Self::Mini => [
+                "voice/endpoints/mini.json",
+                "voice/endpoints/lite.json",
+                "voice/endpoints/desktop.json",
+                "tts.json",
+            ],
+            Self::Lite => [
+                "voice/endpoints/lite.json",
+                "voice/endpoints/mini.json",
+                "voice/endpoints/desktop.json",
+                "tts.json",
+            ],
+            Self::Desktop => [
+                "voice/endpoints/desktop.json",
+                "voice/endpoints/lite.json",
+                "voice/endpoints/mini.json",
+                "tts.json",
+            ],
+            Self::Auto => [
+                "voice/endpoints/lite.json",
+                "voice/endpoints/desktop.json",
+                "voice/endpoints/mini.json",
+                "tts.json",
+            ],
+        }
+    }
+}
+
 /// `~/.automater/voice/endpoints/mini.json`
 pub fn endpoint_path(automater_home: &Path) -> PathBuf {
     automater_home.join("voice").join("endpoints").join("mini.json")
+}
+
+/// `~/.automater/voice/receiver.json`
+pub fn receiver_path(automater_home: &Path) -> PathBuf {
+    automater_home.join("voice").join("receiver.json")
+}
+
+/// Reads the preferred summary receiver from `<root>/voice/receiver.json`,
+/// defaulting cleanly to `"auto"` when missing, unreadable, or corrupt.
+pub fn read_receiver_preference(root: &Path) -> String {
+    fs::read(receiver_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .and_then(|document| document["preferred"].as_str().and_then(ReceiverPreference::parse))
+        .unwrap_or_default()
+        .as_str()
+        .to_string()
+}
+
+/// Atomically writes `{"version":1,"preferred":...}` to `<root>/voice/receiver.json`.
+pub fn write_receiver_preference(root: &Path, pref: &str) -> Result<(), String> {
+    let parsed = ReceiverPreference::parse(pref)
+        .ok_or_else(|| "invalid_summary_receiver".to_string())?;
+    let document = json!({
+        "version": 1,
+        "preferred": parsed.as_str(),
+    });
+    write_endpoint_file(&receiver_path(root), &document)
+        .map_err(|error| format!("receiver_not_saved: {error}"))
 }
 
 /// A running endpoint. Stopping it (or dropping it) closes the port and
@@ -267,12 +361,14 @@ fn decline(reason: &str, request_id: &str) -> Value {
     })
 }
 
-/// `Bearer <token>`, compared in constant time.
+/// `Bearer <token>`
 fn bearer_matches(header: Option<&str>, token: &str) -> bool {
-    let Some(presented) = header.and_then(|value| value.strip_prefix("Bearer ")) else {
-        return false;
-    };
-    let (presented, expected) = (presented.trim().as_bytes(), token.as_bytes());
+    header.and_then(|value| value.strip_prefix("Bearer ")).is_some_and(|presented| same_token(presented.trim(), token))
+}
+
+/// Compared in constant time.
+pub(crate) fn same_token(presented: &str, token: &str) -> bool {
+    let (presented, expected) = (presented.as_bytes(), token.as_bytes());
     presented.len() == expected.len()
         && presented.iter().zip(expected).fold(0u8, |differ, (a, b)| differ | (a ^ b)) == 0
 }
@@ -347,9 +443,9 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> io::Resu
     stream.flush()
 }
 
-pub(crate) fn random_hex(bytes: usize) -> Result<String, getrandom::Error> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String, automater_std::rand::Error> {
     let mut raw = vec![0u8; bytes];
-    getrandom::getrandom(&mut raw)?;
+    automater_std::rand::fill_bytes(&mut raw)?;
     Ok(raw.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -362,18 +458,19 @@ fn endpoint_document(port: u16, token: &str) -> Value {
         "token": token,
         "pid": std::process::id(),
         "deviceId": "",
-        "updatedAt": time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
+        "updatedAt": automater_std::time::OffsetDateTime::now_utc()
+            .format(&automater_std::time::format_description::well_known::Rfc3339)
             .unwrap_or_default(),
     })
 }
 
 /// Temp file (readable by the user only on unix), then rename.
-fn write_endpoint_file(path: &Path, document: &Value) -> io::Result<()> {
+pub(crate) fn write_endpoint_file(path: &Path, document: &Value) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -391,7 +488,7 @@ fn write_endpoint_file(path: &Path, document: &Value) -> io::Result<()> {
 }
 
 /// Removes the endpoint file only while it still holds this run's token.
-fn remove_if_ours(path: &Path, token: &str) {
+pub(crate) fn remove_if_ours(path: &Path, token: &str) {
     let ours = fs::read(path)
         .ok()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
@@ -609,6 +706,48 @@ pub(crate) mod tests {
             }
             assert!(Instant::now() < deadline, "the endpoint never came back");
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn receiver_preference_reads_writes_atomically_and_falls_back_on_missing_or_corrupt() {
+        let scratch = Scratch::new("speak-receiver");
+        let root = &scratch.0;
+        assert_eq!(receiver_path(root), root.join("voice").join("receiver.json"));
+        // Missing file -> "auto"
+        assert_eq!(read_receiver_preference(root), "auto");
+
+        // All 4 valid preferences round-trip atomically with exact schema.
+        for (input, expected) in [
+            ("mini", "mini"),
+            ("LITE", "lite"),
+            (" desktop ", "desktop"),
+            ("auto", "auto"),
+        ] {
+            assert_eq!(write_receiver_preference(root, input), Ok(()));
+            assert_eq!(read_receiver_preference(root), expected);
+            let doc: Value = serde_json::from_slice(&fs::read(receiver_path(root)).expect("receiver file")).expect("json");
+            assert_eq!(doc, json!({ "version": 1, "preferred": expected }));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(receiver_path(root)).expect("meta").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            let receiver = receiver_path(root);
+            let dir = receiver.parent().expect("dir");
+            assert_eq!(fs::read_dir(dir).expect("dir").count(), 1, "no leftover temp file");
+        }
+
+        // Invalid write is refused and leaves the existing file untouched.
+        assert_eq!(write_receiver_preference(root, "mini"), Ok(()));
+        assert_eq!(write_receiver_preference(root, "cloud"), Err("invalid_summary_receiver".into()));
+        assert_eq!(read_receiver_preference(root), "mini");
+
+        // Corrupt JSON / non-object / unknown preferred value all fall back cleanly to "auto".
+        for raw in ["{ torn", "[]", r#"{"version":1,"preferred":"bogus"}"#, r#"{"version":1}"#] {
+            fs::write(receiver_path(root), raw).expect("write corrupt");
+            assert_eq!(read_receiver_preference(root), "auto", "{raw}");
         }
     }
 }

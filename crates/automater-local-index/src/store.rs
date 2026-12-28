@@ -7,7 +7,7 @@ use crate::mask::mask_secrets;
 use crate::paths::{load_config, IndexEnv};
 use crate::providers::parse_source;
 use crate::query::{build_fts_match, parse_query, snippet_window};
-use crate::sqlite::{Connection, SqlValue};
+use crate::sqlite::{harden_sqlite_permissions, CheckpointMode, Connection, SqlValue};
 use crate::types::{
     GetArgs, GetLevel, GetResult, IndexConfig, IndexError, IndexStatus, IndexedMessage,
     ParsedSession, ProviderId, RefreshReport, RelaxationStage, Result, Role, SearchArgs,
@@ -77,6 +77,35 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 ";
 
+/// A second connection sitting in a deferred read transaction that has
+/// touched `meta`. Drop rolls it back.
+///
+/// The read mark blocks `wal_checkpoint(TRUNCATE)` from restarting the log.
+/// Truncation is zero-wait: a busy snapshot returns `SQLITE_BUSY` immediately
+/// instead of holding the checkpoint lock for SQLite's busy timeout. Tests
+/// hold one of these across a budgeted refresh and a concurrent full index.
+pub struct MetaReadSnapshot {
+    conn: Connection,
+}
+
+impl MetaReadSnapshot {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        // Deferred, then a read: this takes a WAL read mark without a reserved
+        // lock, so the writer can still commit. TRUNCATE sees the mark and
+        // returns immediately instead of waiting it out.
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        let _ = conn.query_one_text("SELECT value FROM meta LIMIT 1", &[])?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for MetaReadSnapshot {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch("ROLLBACK;");
+    }
+}
+
 /// Local read-only-source transcript index backed by one WAL SQLite FTS5 file.
 pub struct LocalIndex {
     conn: Connection,
@@ -95,8 +124,8 @@ impl LocalIndex {
     /// `%LOCALAPPDATA%\automater-recall\index.db`).
     pub fn open_default() -> Result<Self> {
         let env = IndexEnv::from_process();
-        let index_path = env.default_index_path();
-        let config_path = env.default_config_path();
+        let index_path = env.default_index_path()?;
+        let config_path = env.default_config_path()?;
         let config = load_config(&config_path);
         Self::open_with(&index_path, Some(&config_path), env, config)
     }
@@ -111,6 +140,7 @@ impl LocalIndex {
     ) -> Result<Self> {
         let conn = Connection::open(index_path)?;
         init_schema(&conn)?;
+        harden_sqlite_permissions(index_path)?;
         Ok(Self {
             conn,
             index_path: index_path.display().to_string(),
@@ -148,6 +178,12 @@ impl LocalIndex {
     /// files within `budget_ms` (`None` = unbounded full refresh).
     pub fn refresh(&mut self, budget_ms: Option<u64>) -> Result<RefreshReport> {
         let started = Instant::now();
+        // Budgeted MCP `status(refresh=true)` shares this database with a full
+        // `index`. Cap SQLite's busy handler at the time still allowed for
+        // this call so `BEGIN IMMEDIATE` cannot sit for the 5s default while
+        // another connection holds the write lock. The guard restores the
+        // default on every exit, including `?` and panic.
+        let _write_bound = budget_ms.map(|ms| self.conn.bound_write_waits(Duration::from_millis(ms)));
         let total_deadline = budget_ms.map(|ms| started + Duration::from_millis(ms));
         let discovery_deadline = budget_ms.map(|ms| {
             let disc_ms = (ms / 3).max(DISCOVERY_FLOOR_MS).min(ms);
@@ -243,6 +279,21 @@ impl LocalIndex {
             }
             Ok(())
         })?;
+
+        // A long-lived connection otherwise keeps the ingest in the WAL until
+        // the default 1000-page autocheckpoint. TRUNCATE is zero-wait: if a
+        // reader still holds a snapshot it returns immediately and leaves the
+        // log for a later pass, instead of pinning the checkpoint lock for
+        // the 5s busy timeout (that lock stalls other connections'
+        // `BEGIN IMMEDIATE`). Budgeted refreshes stay on PASSIVE, which never
+        // invokes the busy handler at all.
+        let mode = if budget_ms.is_none() {
+            CheckpointMode::Truncate
+        } else {
+            CheckpointMode::Passive
+        };
+        let _ = self.conn.wal_checkpoint(mode);
+        drop(_write_bound);
 
         self.last_refresh_at = Some(Instant::now());
         self.last_incomplete = incomplete.clone();
@@ -533,6 +584,17 @@ impl LocalIndex {
             incomplete_count: persisted_incomplete.unwrap_or(self.last_incomplete_count),
             discovery_incomplete: persisted_discovery.unwrap_or(self.last_discovery_incomplete),
         })
+    }
+
+    /// Paths stored in `files`, in index order. Callers use this to prove a
+    /// refresh indexed the seeded fixture and nothing outside it.
+    pub fn indexed_source_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files ORDER BY path")?;
+        let mut paths = Vec::new();
+        while stmt.step_row()? {
+            paths.push(stmt.col_text(0));
+        }
+        Ok(paths)
     }
 
     fn load_file_states(&self) -> Result<HashMap<String, (i64, i64)>> {
@@ -896,7 +958,7 @@ fn validate_iso(raw: &str, field: &str) -> Result<()> {
         return Ok(());
     }
     // Accept full RFC3339 or YYYY-MM-DD date prefix.
-    if time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339).is_ok() {
+    if automater_std::time::is_valid_rfc3339(trimmed) {
         return Ok(());
     }
     let valid_date = trimmed.len() == 10

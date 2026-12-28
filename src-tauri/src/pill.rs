@@ -299,11 +299,18 @@ mod tests {
                 id: "take-1".into(),
                 text: text.into(),
                 at: "2026-11-11T10:00:00Z".into(),
+                ts: None,
                 engine: "local".into(),
                 model: "parakeet-tdt-0.6b-v3".into(),
                 inserted,
                 duration_ms: None,
                 kept: None,
+                raw_text: None,
+                dictionary_text: None,
+                snippet_triggered: None,
+                snippet_warning: None,
+                lens: None,
+                routed_to_pad: None,
             }),
             ..TakeView::default()
         }

@@ -10,7 +10,11 @@ archive() {
   local file=$1 url=$2 sha=$3
   curl --fail --silent --show-error --location --max-time 90 "$url" --output "$scratch/$file"
   local actual
-  actual=$(shasum -a 256 "$scratch/$file")
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$scratch/$file")
+  else
+    actual=$(shasum -a 256 "$scratch/$file")
+  fi
   test "${actual%% *}" = "$sha"
 }
 espeak=ed530aa113046142eb5115cf2fc9157854d0ffe1

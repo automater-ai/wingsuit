@@ -9,7 +9,7 @@ use crate::providers::{
     file_stem, finalize_session, read_bounded_file, read_source_text, strip_scaffolding,
 };
 use crate::types::{IndexedMessage, ParsedSession, ProviderId, Role, SourceFile};
-use serde_json::Value;
+use automater_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -98,7 +98,7 @@ fn read_json_sidecar(dir: &Path, names: &[&str]) -> Option<Value> {
     for name in names {
         let path = dir.join(name);
         if let Some(raw) = read_bounded_file(&path, SIDECAR_MAX_BYTES) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(v) = automater_json::from_str::<Value>(&raw) {
                 return Some(v);
             }
         }
@@ -228,9 +228,9 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
     }
 
     // Parse chat_history as either JSON array or JSONL.
-    let entries: Vec<Value> = if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+    let entries: Vec<Value> = if let Ok(Value::Array(arr)) = automater_json::from_str::<Value>(&raw) {
         arr
-    } else if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
+    } else if let Ok(Value::Object(obj)) = automater_json::from_str::<Value>(&raw) {
         obj.get("messages")
             .or_else(|| obj.get("entries"))
             .and_then(Value::as_array)
@@ -238,7 +238,7 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
             .unwrap_or_default()
     } else {
         raw.lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .filter_map(|line| automater_json::from_str::<Value>(line.trim()).ok())
             .collect()
     };
 

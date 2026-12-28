@@ -6,20 +6,29 @@
 use crate::discover::iso_from_millis;
 use crate::providers::{file_stem, finalize_session, read_source_text, strip_scaffolding};
 use crate::types::{IndexedMessage, ParsedSession, ProviderId, Role, SourceFile};
-use regex::Regex;
-use serde_json::Value;
-use std::sync::OnceLock;
+use automater_json::Value;
 
 fn id_from_filename(stem: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$").expect("codex regex")
-    });
-    re.captures(stem)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| stem.to_string())
+    // Matches `^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$`
+    let b = stem.as_bytes();
+    if b.len() > 28
+        && b.starts_with(b"rollout-")
+        && b[8..12].iter().all(u8::is_ascii_digit)
+        && b[12] == b'-'
+        && b[13..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'-'
+        && b[16..18].iter().all(u8::is_ascii_digit)
+        && b[18] == b'T'
+        && b[19..21].iter().all(u8::is_ascii_digit)
+        && b[21] == b'-'
+        && b[22..24].iter().all(u8::is_ascii_digit)
+        && b[24] == b'-'
+        && b[25..27].iter().all(u8::is_ascii_digit)
+        && b[27] == b'-'
+    {
+        return stem[28..].to_string();
+    }
+    stem.to_string()
 }
 
 fn extract_parts(content: &Value) -> Option<String> {
@@ -60,7 +69,7 @@ pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(row) = automater_json::from_str::<Value>(trimmed) else {
             continue;
         };
         let row_type = row.get("type").and_then(Value::as_str).unwrap_or("");

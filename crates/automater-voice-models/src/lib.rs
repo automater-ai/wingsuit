@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Voice model data shared by Automater apps: the shared `voice-models.json`
 //! pointer, the default models directory and the model catalog (pure data),
 //! plus the [`download`] installer every host drives with its own identity.
 
 pub mod download;
 
-use serde::{Deserialize, Serialize};
+use automater_json::{JsonDeserialize, JsonSerialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,8 +23,8 @@ pub const KOKORO_TTS_MODEL_ID: &str = "kokoro-multi-lang-v1_0";
 /// pasted text. HF repo `csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17`.
 pub const STREAMING_STT_MODEL_ID: &str = "streaming-zipformer-en-20m";
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, JsonDeserialize, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 struct VoiceModelsPointerFile {
     version: u8,
     models_dir: String,
@@ -41,7 +42,7 @@ pub fn resolve_models_dir(pointer_path: &Path, default_models_dir: &Path) -> Pat
 }
 
 fn read_pointer(path: &Path) -> Option<VoiceModelsPointerFile> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    automater_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 /// Point every app at `models_dir`: writes the version 1 pointer
@@ -59,7 +60,7 @@ pub fn write_pointer(pointer_path: &Path, models_dir: &Path) -> std::io::Result<
         version: 1,
         models_dir: models_dir.to_string(),
     };
-    let bytes = serde_json::to_vec_pretty(&pointer)?;
+    let bytes = automater_json::to_vec_pretty(&pointer)?;
     if let Some(parent) = pointer_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -116,8 +117,8 @@ pub fn resolve_default_voice_models_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("voice-models")
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelCatalogCapabilities {
     pub streaming: bool,
     pub partial_transcripts: Option<bool>,
@@ -127,13 +128,13 @@ pub struct VoiceModelCatalogCapabilities {
     pub timestamps: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelCatalogFile {
     pub name: String,
     pub url: String,
     /// Upstream object. Used only after `url` fails. The pin still has to match.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[json(skip_serializing_if = "Option::is_none")]
     pub fallback_url: Option<String>,
     pub sha256: String,
     pub size_bytes: u64,
@@ -145,14 +146,14 @@ pub struct VoiceModelCatalogFile {
 /// a directory tree. Per-file entries are impractical for bundles like Kokoro,
 /// whose `espeak-ng-data/` alone is hundreds of files with no published
 /// per-file hashes — the tarball's single sha256 covers the whole tree.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelCatalogArchive {
     /// File name the artifact is staged under inside the models dir.
     pub name: String,
     pub url: String,
     /// Upstream object. Used only after `url` fails. The pin still has to match.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[json(skip_serializing_if = "Option::is_none")]
     pub fallback_url: Option<String>,
     pub sha256: String,
     pub size_bytes: u64,
@@ -168,8 +169,8 @@ pub struct VoiceModelCatalogArchive {
     pub required_dirs: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelCatalogEntry {
     pub id: String,
     pub label: String,
@@ -429,7 +430,7 @@ mod tests {
         let redirected = dir.join("redirected-models");
         fs::write(
             &pointer,
-            serde_json::json!({"version": 1, "modelsDir": redirected.to_string_lossy()})
+            automater_json::json!({"version": 1, "modelsDir": redirected.to_string_lossy()})
                 .to_string(),
         )
         .expect("write pointer");
@@ -463,9 +464,9 @@ mod tests {
         write_pointer(&pointer, &first).expect("write pointer");
         write_pointer(&pointer, &chosen).expect("rewrite pointer");
         assert_eq!(resolve_models_dir(&pointer, &dir.join("default-models")), chosen);
-        let raw: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&pointer).expect("read pointer")).expect("pointer json");
-        assert_eq!(raw, serde_json::json!({"version": 1, "modelsDir": chosen.to_string_lossy()}));
+        let raw: automater_json::Value =
+            automater_json::from_str(&fs::read_to_string(&pointer).expect("read pointer")).expect("pointer json");
+        assert_eq!(raw, automater_json::json!({"version": 1, "modelsDir": chosen.to_string_lossy()}));
         let leftovers: Vec<_> = fs::read_dir(pointer.parent().unwrap())
             .expect("list shared dir")
             .flatten()

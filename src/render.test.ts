@@ -31,10 +31,11 @@ function text(html: string): string {
 }
 
 const KEY_COPY: Record<BoardName, string[]> = {
-  StripHome: ['Dictation', 'Menu'],
-  StripUsage: ['Claude', '42%', 'Codex', '78%', 'Menu'],
-  StripAgent: ['Agent speaking', 'The payment tests passed.'],
-  StripNeedsYou: ['Needs you', 'Allow the requested operation?'],
+  StripHome: ['payments-api', 'Allow cargo test?'],
+  StripV13: ['payments-api', 'Approve'],
+  StripUsage: ['payments-api', 'Allow cargo test?'],
+  StripAgent: ['The payment tests passed.'],
+  StripNeedsYou: ['Allow the requested operation?'],
   Main: [
     'Dictation',
     'Ready',
@@ -53,16 +54,11 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Stop pastes the take where your cursor is. Cancel throws it away.',
   ],
   BarPress: [
-    'Listening',
-    '0:03',
     'open the settings file and change the default',
-    'Stop',
   ],
   BarDone: [
-    'Pasted',
+    'Pasted 13 words',
     'Copy',
-    'open the settings file and change the default model to the small one',
-    '5',
   ],
   VoiceResult: [
     'Pasted',
@@ -107,7 +103,7 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Agents talk back',
     'af_heart',
     'Test speak',
-    'Add voice to Claude Code',
+    'Voice and answers for Claude Code',
     'shop-frontend',
     '3 hooks added',
     'Add a project folder',
@@ -169,7 +165,7 @@ const KEY_COPY: Record<BoardName, string[]> = {
   ],
   SettingsUsage: [
     'Usage',
-    'Show in the strip and footer (2 max)',
+    'Show in the strip and footer (up to 6)',
     'Claude Code',
     'Codex',
     'Kimi Code',
@@ -201,6 +197,23 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Open folder',
     'Why did the Stripe webhook retry loop time out in CI?',
     'Raised the webhook timeout to 15 seconds',
+  ],
+  Wingsuit: [
+    'Wingsuit',
+    'Tap to talk',
+    'Guide',
+    'Control',
+    'Your AI Sessions',
+    'payments-api',
+    'Allow cargo test?',
+    'Recent actions',
+    'scroll down',
+  ],
+  WingsuitFirstRun: [
+    'Wingsuit',
+    'What leaves your computer',
+    'Try Offline Demo',
+    'Got it — continue',
   ],
   SearchPalette: [
     'Chats',
@@ -295,16 +308,25 @@ describe('the navigation style', () => {
 });
 
 describe('the bar', () => {
-  it('leaves a native drag surface next to the live words and independent controls', () => {
+  it('leaves a native drag surface next to the live words and dictation controls', () => {
+    // Default V18 Telescoping Pill layout keeps permanent color-matched ringless hero A
     const html = render('BarPress');
-    expect(html).toContain('class="window-grip" data-tauri-drag-region');
-    expect(html).toContain('class="strip-copy" data-tauri-drag-region');
-    expect(html).toContain('data-action="dictation-stop"');
-    expect(html).toContain('data-action="dictation-cancel"');
+    expect(html).toContain('class="v13-brand is-hero-a is-rose"');
+    expect(html).toContain('class="v13-center is-dictate" data-tauri-drag-region');
+    expect(html).toContain('aria-label="Stop dictation"');
     expect(html).not.toMatch(/<button[^>]+data-tauri-drag-region/);
     expect(text(html)).not.toContain('Last takes');
     expect(html).not.toContain('class="countdown"');
     expect(html).not.toContain('class="status');
+
+    // Legacy Hybrid layout still preserves drag surface + Stop/Cancel controls
+    const hybridHtml = render('BarPress', {
+      state: { ...BOARDS.BarPress.state, settings: { ...BOARDS.BarPress.state.settings, barLayout: 'hybrid' } },
+    });
+    expect(hybridHtml).toContain('class="hd-brand is-dictate"');
+    expect(hybridHtml).toContain('class="hd-center is-dictate" data-tauri-drag-region');
+    expect(hybridHtml).toContain('class="hd-act-btn is-stop"');
+    expect(hybridHtml).toContain('data-action="dictation-cancel"');
   });
 
   it('keeps the latest words visible whatever tab the window was left on', () => {
@@ -313,12 +335,13 @@ describe('the bar', () => {
     expect(text(html)).not.toContain('Windows pill');
   });
 
-  it('adds only the newest take, with the countdown at the right of its row', () => {
+  it('shows Voice Done confirmation with word count, Copy pill, and 2px azure drain rail', () => {
     const html = render('BarDone');
     expect(text(html)).not.toContain(BOARDS.BarDone.history[1].text);
-    expect(html).toContain(`data-action="copy" data-take="${BOARDS.BarDone.state.lastResult!.id}"`);
+    expect(html).toContain('Pasted 13 words');
+    expect(html).toContain(`data-action="copy-last-take" data-take="${BOARDS.BarDone.state.lastResult!.id}"`);
     expect(html).not.toContain('class="takes-head"');
-    expect(html).toContain('<span class="countdown-digit">5</span>');
+    expect(html).toContain('class="hd-drain-rail"');
   });
 
   it('drains the ring from where the host clock is, with the whole seconds left inside', () => {
@@ -330,19 +353,18 @@ describe('the bar', () => {
     expect(ring).toContain('aria-hidden="true"');
   });
 
-  it('drops the ring once stopped and fades the whole bar out', () => {
+  it('drops the drain rail once stopped and fades the whole bar out', () => {
     const bar = BOARDS.BarDone.state.bar!;
     const stopped = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null } } });
-    expect(stopped).not.toContain('class="countdown"');
+    expect(stopped).not.toContain('class="hd-drain-rail"');
     expect(text(stopped)).toContain('Copy');
     const fading = render('BarDone', { state: { ...BOARDS.BarDone.state, bar: { ...bar, countdown: null, fading: true } } });
     expect(fading.startsWith('<div class="mini is-bar is-fading">')).toBe(true);
   });
 
-  it('says why a failed take or a refused press stopped, on the card', () => {
+  it('says why a failed take or a refused press stopped, on the strip', () => {
     const state = { ...BOARDS.BarDone.state, phase: 'error' as const, lastResult: null, errorMessage: 'mic_unavailable' };
     const shown = text(render('BarDone', { state }));
-    expect(shown).toContain('Needs you');
     expect(shown).toContain('No microphone found.');
     expect(shown).not.toContain('Pasted');
   });
@@ -436,6 +458,8 @@ describe('error copy', () => {
       voice_missing: 'The voice is not downloaded yet.',
       invalid_voice: 'That voice cannot be used.',
       hooks_not_installed: "Mini could not change that project's settings.",
+      answers_port_unavailable: 'Mini could not open its local port for answers. Restart Mini to try again.',
+      codex_hooks_not_changed: "That worked for Claude Code, but Mini could not change Codex's hook file.",
     };
     for (const [code, sentence] of Object.entries(copy)) expect(errorSentence(code)).toBe(sentence);
     expect(errorSentence('folder_not_chosen')).toBe('');
@@ -462,6 +486,21 @@ describe('error copy', () => {
     expect(shown).toContain('Error');
     expect(shown).toContain('The speech engine stopped. Try again.');
     expect(shown).not.toContain('engine_failed');
+  });
+
+  it('says what to allow on a Mac within the one line that fits', () => {
+    const sentence = errorSentence('wingsuit_needs_accessibility');
+    expect(sentence.slice(0, 46)).toBe('Allow Mini in Privacy & Security > Accessibili');
+    expect(sentence).toContain('System Settings');
+  });
+
+  it('says what to do about the app you picked within the one line that fits', () => {
+    expect(errorSentence('wingsuit_app_out_of_reach').slice(0, 46)).toContain('Bring the app you picked to the front');
+    expect(errorSentence('wingsuit_app_target_unavailable').slice(0, 46)).toContain('The app you picked is closed or hidden.');
+  });
+
+  it('calls a stopped order stopped', () => {
+    expect(errorSentence('wingsuit_stopped')).toBe('Stopped.');
   });
 
   it('names low memory instead of blaming the engine', () => {
@@ -609,9 +648,9 @@ describe('agents tab', () => {
   it('lists a project with all three hooks and one with fewer, each with Remove', () => {
     const html = withTalkBack({
       projects: [
-        { path: 'D:\\code\\shop-frontend', name: 'shop-frontend', hooksInstalled: 3 },
-        { path: '/work/api', name: 'api', hooksInstalled: 1 },
-        { path: '/work/web', name: 'web', hooksInstalled: 2 },
+        { path: 'D:\\code\\shop-frontend', name: 'shop-frontend', hooksInstalled: 3, answersOn: false },
+        { path: '/work/api', name: 'api', hooksInstalled: 1, answersOn: false },
+        { path: '/work/web', name: 'web', hooksInstalled: 2, answersOn: false },
       ],
     });
     const shown = text(html);
@@ -634,7 +673,7 @@ describe('agents tab', () => {
   });
 
   it('escapes a project name and path', () => {
-    const html = withTalkBack({ projects: [{ path: '/x/"><b>', name: '<b>bold</b>', hooksInstalled: 3 }] });
+    const html = withTalkBack({ projects: [{ path: '/x/"><b>', name: '<b>bold</b>', hooksInstalled: 3, answersOn: false }] });
     expect(html).not.toContain('<b>');
     expect(html).toContain('data-path="/x/&quot;&gt;&lt;b&gt;"');
   });
@@ -717,19 +756,26 @@ describe('voice activity', () => {
     expect(html).toContain('Clear activity');
   });
 
-  it('renders the agent bar as one escaped line without dictation controls', () => {
+  it('renders the agent bar as one escaped line with speaker icon and dismiss button', () => {
     const state = { ...BOARDS.History.state, bar: {
       content: 'agent' as const, stage: 'done' as const, countdown: null, fading: false,
       agent: { text: '<script>agent</script>', durationMs: 2100 },
     } };
+    // Default Option A v13 renders clickable amber speaker left morph (v13-talkback-stop)
     const html = render('History', { state });
-    expect(html).toContain('class="strip-speaker"');
-    expect(html).toContain('class="strip-caption"');
-    expect(html).toContain('animation-duration:2100ms');
+    expect(html).toContain('class="v13-brand is-amber is-speaker"');
+    expect(html).toContain('data-action="v13-talkback-stop"');
     expect(html).toContain('&lt;script&gt;agent&lt;/script&gt;');
-    expect(text(html)).toContain('Agent');
+    expect(html).not.toContain('<script>agent</script>');
     expect(html).not.toContain('role="tab"');
     expect(html).not.toContain('Clear activity');
+
+    // Legacy Hybrid layout preserves inline speaker icon and bar-agent-dismiss
+    const hybridHtml = render('History', {
+      state: { ...state, settings: { ...state.settings, barLayout: 'hybrid' } },
+    });
+    expect(hybridHtml).toContain('class="hd-speaker-icon"');
+    expect(hybridHtml).toContain('data-action="bar-agent-dismiss"');
   });
 });
 

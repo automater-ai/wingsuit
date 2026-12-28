@@ -169,7 +169,7 @@ function firstRun(state: MiniState): string {
     <div class="models">${models.files.map(modelRow).join('')}</div>
     <div class="folder-row">
       ${icons.folder(16)}
-      <span>Automater Lite uses the same folder, so nothing downloads twice.</span>
+      <span>${state.official ? 'Automater Lite uses the same folder, so nothing downloads twice.' : 'Shared voice-models folder so nothing downloads twice.'}</span>
       ${action}
     </div>
   </div>`;

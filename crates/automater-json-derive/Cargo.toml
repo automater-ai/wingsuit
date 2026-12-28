@@ -1,0 +1,12 @@
+[package]
+name = "automater-json-derive"
+license = "MIT"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency proc-macro derives for automater-json"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]

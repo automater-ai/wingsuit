@@ -6,13 +6,16 @@
 use crate::usage::{self, UsageProviderId};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 const SETTINGS_FILE: &str = "settings.json";
-const MAX_NOTE_BYTES: usize = 64 * 1024;
+pub const MAX_NOTE_BYTES: usize = 64 * 1024;
+pub const MAX_APP_VOICE_PROFILES: usize = 64;
+pub const MAX_APP_PROFILE_KEY_LEN: usize = 64;
 /// Not Ctrl+Alt+Space: on Windows Claude desktop's quick entry registers
 /// that, and macOS switches input sources with Ctrl+Option+Space.
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+Space";
@@ -85,6 +88,142 @@ pub enum Accent {
     Steel,
 }
 
+/// Active local Voice Format Lens applied to spoken takes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceLens {
+    #[default]
+    Raw,
+    Clean,
+    Bullets,
+    Email,
+    Code,
+}
+
+/// Horizon Drift surface & accent palette preset (`satin-mist` default | `matte-charcoal` | `lite-blue` | `deep-navy`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorStyle {
+    #[default]
+    SatinMist,
+    MatteCharcoal,
+    LiteBlue,
+    DeepNavy,
+}
+
+/// Floating strip & card corner rounding intensity (`subtle` 15px vs `pronounced` 24px pill).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CornerStyle {
+    #[default]
+    Subtle,
+    Pronounced,
+}
+
+/// Frameless top sub-navigation style inside the expanded drawer (`soft-wash` default | `underline` | `minimal-dot`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubnavStyle {
+    #[default]
+    SoftWash,
+    Underline,
+    MinimalDot,
+}
+
+/// Resting top-left pill style when no specific mode is active (`small-icons` default | `color-bars`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdlePillStyle {
+    #[default]
+    SmallIcons,
+    ColorBars,
+}
+
+/// Overall vertical & typography spacing density (`compact` | `balanced` | `airy` default).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DensityStyle {
+    Compact,
+    Balanced,
+    #[default]
+    Airy,
+}
+
+/// Secondary dropdown text size scale (`small` 1.0x | `medium` 1.1x default | `large` 1.2x).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FontSizeStyle {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+/// Floating bar navigation layout preset selectable in Settings -> General.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarLayout {
+    #[default]
+    AmbientDock,
+    AccordionPill,
+    TriIcon,
+    DualCapsule,
+    JevOmni,
+    CommandPills,
+    LogoBoss,
+    Hybrid,
+}
+
+/// Which mode the master global hotkey launches when pressed.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultHotkeyAction {
+    Search,
+    Control,
+    #[default]
+    Dictate,
+}
+
+/// How dictation voice takes decide whether to paste text or invoke Wingsuit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SmartVoiceRouting {
+    Off,
+    #[default]
+    WakeWord,
+    AutoJev,
+}
+
+/// User horizontal bar width clamp bounds (logical CSS px).
+pub const MIN_USER_BAR_WIDTH: u32 = 260;
+pub const MAX_USER_BAR_WIDTH: u32 = 760;
+
+pub fn clamp_user_bar_width(width: u32) -> u32 {
+    width.clamp(MIN_USER_BAR_WIDTH, MAX_USER_BAR_WIDTH)
+}
+
+/// Remembered outer desktop position (physical pixels) for Mini's floating bar,
+/// persisted whenever the user drags Mini so restarts, tray wakes, and resizes
+/// always return to the exact spot the user chose.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPosition {
+    pub x: i32,
+    pub y: i32,
+    #[serde(default = "default_window_width")]
+    pub width: u32,
+    #[serde(default = "default_window_height")]
+    pub height: u32,
+}
+
+fn default_window_width() -> u32 {
+    444
+}
+
+fn default_window_height() -> u32 {
+    54
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -96,6 +235,10 @@ pub struct Settings {
     pub navigation_style: NavigationStyle,
     pub hotkey: String,
     pub hotkey_mode: HotkeyMode,
+    /// When true, Mini always takes precedence for dictation & Wingsuit shortcuts
+    /// over Automater Lite/Desktop across restarts and writes `shortcut-owner.json`
+    /// (`preferred: "mini"`) so Lite leaves the shortcut alone. Default false.
+    pub always_own_shortcut: bool,
     pub mic_device_id: Option<String>,
     pub models_dir: Option<String>,
     pub engine_provider: EngineProvider,
@@ -111,16 +254,80 @@ pub struct Settings {
     /// An older file, or a colour Mini does not know, reads as Mint.
     #[serde(default, deserialize_with = "stored_choice")]
     pub accent: Accent,
+    /// Horizon Drift surface palette (`matte-charcoal` | `lite-blue` | `deep-navy`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub color_style: ColorStyle,
+    /// Strip & card corner roundness (`subtle` 15px vs `pronounced` 24px pill).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub corner_style: CornerStyle,
+    /// Frameless top sub-navigation style inside the expanded drawer (`soft-wash` | `underline` | `minimal-dot`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub subnav_style: SubnavStyle,
+    /// Resting top-left pill style when no specific mode is active (`small-icons` default | `color-bars`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub idle_pill_style: IdlePillStyle,
+    /// Vertical & typography spacing density (`compact` | `balanced` | `airy` default).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub density: DensityStyle,
+    /// Secondary dropdown text size scale (`small` | `medium` default | `large`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub font_size: FontSizeStyle,
+    /// Floating bar navigation layout preset (`ambient-dock` | `tri-icon` | `dual-capsule` | `jev-omni` | `command-pills` | `logo-boss` | `hybrid`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub bar_layout: BarLayout,
+    /// One-time V13 migration flag: older settings files lacking this flag (or false)
+    /// migrate once to `BarLayout::AmbientDock` on load.
+    #[serde(default)]
+    pub bar_layout_v13_migrated: bool,
+    /// Which mode the master global hotkey launches (`search` | `control` | `dictate`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub default_hotkey_action: DefaultHotkeyAction,
+    /// How spoken dictation routes between pasting text and dispatching Wingsuit (`off` | `wake-word` | `auto-jev`).
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub smart_voice_routing: SmartVoiceRouting,
+    /// User-saved horizontal bar width in CSS px (`None` uses 408 standard / 352 minimal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_width: Option<u32>,
+    /// Optional stealth look: removes the bar border and fades the idle pill
+    /// into the background until hovered. Default off (normal crisp view).
+    pub less_prominent: bool,
+    /// Compact single-line 32px Windows 11 titlebar bar with scrolling alerts/readouts. Default off.
+    pub minimal_mode: bool,
+    /// Hide the standalone Automater Lite showcase portal chip on the bar. Default off.
+    pub hide_lite_preview: bool,
+    /// Active local Voice Format Lens applied to spoken takes. Default 'raw'.
+    #[serde(default, deserialize_with = "stored_choice")]
+    pub voice_lens: VoiceLens,
+    /// Passively adapt the pill chip & suggested lens from the foreground app process name. Default on.
+    pub app_context_enabled: bool,
+    /// Explicitly saved per-application Voice Format Lens overrides (lowercase process stem -> lens).
+    #[serde(default, deserialize_with = "app_voice_profiles_de")]
+    pub app_voice_profiles: BTreeMap<String, VoiceLens>,
+    /// Opt-in BYOK TypeSafe Jev (jev-1.16.0) decision router, Control veto gate, and Watchtower filter. Default off; auto-activates when a TypeSafe key is added.
+    pub jev_enabled: bool,
+    /// Set when the user explicitly toggles Jev off while a key is present, so restart auto-activation respects their override.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub jev_manually_disabled: bool,
     /// Agents talk back: the local speak endpoint runs while this is on.
     pub talk_back_enabled: bool,
     /// One of the Kokoro voice ids (`state::KOKORO_VOICE_IDS`).
     pub talk_back_voice: String,
     /// Project folders whose Claude Code hooks Mini wrote, in the order added.
     pub talk_back_projects: Vec<String>,
+    /// Shared summary receiver preference (`auto` | `mini` | `lite` | `desktop`),
+    /// synced with `~/.automater/voice/receiver.json`.
+    pub summary_receiver: String,
+    /// Subtle synthesized audio earcons for dictation, Watchtower, Wingsuit, and summaries. Default on.
+    pub audio_alerts: bool,
+    /// Automatically expand the floating Working sheet when agents need attention or run. Default on.
+    pub auto_expand_working: bool,
     pub note: String,
-    /// Up to two providers whose plan usage Mini shows. Empty until the user picks.
+    /// Up to six providers whose plan usage Mini shows. Empty until the user picks.
     #[serde(default, deserialize_with = "usage_providers")]
     pub usage_providers: Vec<UsageProviderId>,
+    /// Last user-dragged desktop position for Mini's floating bar (physical px).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_position: Option<WindowPosition>,
 }
 
 impl Default for Settings {
@@ -130,6 +337,7 @@ impl Default for Settings {
             navigation_style: NavigationStyle::Labels,
             hotkey: DEFAULT_HOTKEY.to_string(),
             hotkey_mode: HotkeyMode::Hold,
+            always_own_shortcut: false,
             mic_device_id: None,
             models_dir: None,
             engine_provider: EngineProvider::Auto,
@@ -140,11 +348,34 @@ impl Default for Settings {
             correction_learning: true,
             follow_core_look: false,
             accent: Accent::Mint,
+            color_style: ColorStyle::SatinMist,
+            corner_style: CornerStyle::Subtle,
+            subnav_style: SubnavStyle::SoftWash,
+            idle_pill_style: IdlePillStyle::SmallIcons,
+            density: DensityStyle::Airy,
+            font_size: FontSizeStyle::Medium,
+            bar_layout: BarLayout::AmbientDock,
+            bar_layout_v13_migrated: true,
+            default_hotkey_action: DefaultHotkeyAction::Dictate,
+            smart_voice_routing: SmartVoiceRouting::WakeWord,
+            bar_width: None,
+            less_prominent: false,
+            minimal_mode: false,
+            hide_lite_preview: false,
+            voice_lens: VoiceLens::Raw,
+            app_context_enabled: true,
+            app_voice_profiles: BTreeMap::new(),
+            jev_enabled: false,
+            jev_manually_disabled: false,
             talk_back_enabled: false,
             talk_back_voice: DEFAULT_VOICE.to_string(),
             talk_back_projects: Vec::new(),
+            summary_receiver: crate::speak::ReceiverPreference::Auto.as_str().to_string(),
+            audio_alerts: true,
+            auto_expand_working: true,
             note: String::new(),
             usage_providers: Vec::new(),
+            window_position: None,
         }
     }
 }
@@ -160,6 +391,7 @@ pub struct SettingsPatch {
     pub navigation_style: Option<NavigationStyle>,
     pub hotkey: Option<String>,
     pub hotkey_mode: Option<HotkeyMode>,
+    pub always_own_shortcut: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     pub mic_device_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
@@ -172,7 +404,33 @@ pub struct SettingsPatch {
     pub correction_learning: Option<bool>,
     pub follow_core_look: Option<bool>,
     pub accent: Option<Accent>,
+    pub color_style: Option<ColorStyle>,
+    pub corner_style: Option<CornerStyle>,
+    pub subnav_style: Option<SubnavStyle>,
+    pub idle_pill_style: Option<IdlePillStyle>,
+    pub density: Option<DensityStyle>,
+    pub font_size: Option<FontSizeStyle>,
+    pub bar_layout: Option<BarLayout>,
+    pub default_hotkey_action: Option<DefaultHotkeyAction>,
+    pub smart_voice_routing: Option<SmartVoiceRouting>,
+    #[serde(default, deserialize_with = "present")]
+    pub bar_width: Option<Option<u32>>,
+    pub less_prominent: Option<bool>,
+    pub minimal_mode: Option<bool>,
+    pub hide_lite_preview: Option<bool>,
+    pub voice_lens: Option<VoiceLens>,
+    pub app_context_enabled: Option<bool>,
+    pub app_voice_profiles: Option<BTreeMap<String, VoiceLens>>,
+    pub jev_enabled: Option<bool>,
+    pub summary_receiver: Option<String>,
+    pub audio_alerts: Option<bool>,
+    pub auto_expand_working: Option<bool>,
     pub usage_providers: Option<Vec<UsageProviderId>>,
+}
+
+/// Helper for `skip_serializing_if` on internal boolean flags.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A present key, `null` included, becomes `Some(..)`.
@@ -203,11 +461,58 @@ pub fn load(path: &Path) -> Settings {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    if !settings.bar_layout_v13_migrated {
+        settings.bar_layout = BarLayout::AmbientDock;
+        if settings.bar_width.is_some_and(|w| w < default_window_width()) {
+            settings.bar_width = None;
+        }
+        settings.bar_layout_v13_migrated = true;
+    }
     if !voice_is_valid(&settings.talk_back_voice) {
         settings.talk_back_voice = DEFAULT_VOICE.to_string();
     }
+    settings.summary_receiver = crate::speak::ReceiverPreference::parse(&settings.summary_receiver)
+        .unwrap_or_default()
+        .as_str()
+        .to_string();
     settings.usage_providers = usage::sanitize_usage_providers(settings.usage_providers);
+    settings.bar_width = settings.bar_width.map(clamp_user_bar_width);
     settings
+}
+
+/// Normalizes a foreground process name to a bounded lowercase app-profile key
+/// (`<= 64` chars, non-empty, `.exe` suffix stripped, no control characters).
+pub fn normalize_app_profile_key(process: &str) -> Option<String> {
+    let trimmed = process.trim().to_ascii_lowercase();
+    let key = trimmed.strip_suffix(".exe").unwrap_or(&trimmed).trim();
+    if key.is_empty()
+        || key.len() > MAX_APP_PROFILE_KEY_LEN
+        || key.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+fn app_voice_profiles_de<'de, D>(deserializer: D) -> Result<BTreeMap<String, VoiceLens>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer).unwrap_or_default();
+    let mut sanitized = BTreeMap::new();
+    for (k, v) in raw {
+        if sanitized.len() >= MAX_APP_VOICE_PROFILES {
+            break;
+        }
+        let Some(key) = normalize_app_profile_key(&k) else {
+            continue;
+        };
+        let Ok(lens) = serde_json::from_value::<VoiceLens>(v) else {
+            continue;
+        };
+        sanitized.insert(key, lens);
+    }
+    Ok(sanitized)
 }
 
 fn usage_providers<'de, D>(deserializer: D) -> Result<Vec<UsageProviderId>, D::Error>
@@ -272,10 +577,16 @@ pub fn apply(current: &Settings, patch: SettingsPatch) -> Result<Settings, Strin
         if !hotkey_is_valid(hotkey) {
             return Err("invalid_hotkey".to_string());
         }
+        if is_reserved_summon_hotkey(hotkey) {
+            return Err("hotkey_reserved".to_string());
+        }
         next.hotkey = hotkey.to_string();
     }
     if let Some(mode) = patch.hotkey_mode {
         next.hotkey_mode = mode;
+    }
+    if let Some(always) = patch.always_own_shortcut {
+        next.always_own_shortcut = always;
     }
     if let Some(mic) = patch.mic_device_id {
         if mic.as_deref().is_some_and(|id| id.is_empty() || id.len() > 512) {
@@ -309,6 +620,78 @@ pub fn apply(current: &Settings, patch: SettingsPatch) -> Result<Settings, Strin
     }
     if let Some(accent) = patch.accent {
         next.accent = accent;
+    }
+    if let Some(color_style) = patch.color_style {
+        next.color_style = color_style;
+    }
+    if let Some(corner_style) = patch.corner_style {
+        next.corner_style = corner_style;
+    }
+    if let Some(subnav_style) = patch.subnav_style {
+        next.subnav_style = subnav_style;
+    }
+    if let Some(idle_pill_style) = patch.idle_pill_style {
+        next.idle_pill_style = idle_pill_style;
+    }
+    if let Some(density) = patch.density {
+        next.density = density;
+    }
+    if let Some(font_size) = patch.font_size {
+        next.font_size = font_size;
+    }
+    if let Some(bar_layout) = patch.bar_layout {
+        next.bar_layout = bar_layout;
+    }
+    if let Some(action) = patch.default_hotkey_action {
+        next.default_hotkey_action = action;
+    }
+    if let Some(smart_voice_routing) = patch.smart_voice_routing {
+        next.smart_voice_routing = smart_voice_routing;
+    }
+    if let Some(bar_width) = patch.bar_width {
+        next.bar_width = bar_width.map(clamp_user_bar_width);
+    }
+    if let Some(enabled) = patch.less_prominent {
+        next.less_prominent = enabled;
+    }
+    if let Some(enabled) = patch.minimal_mode {
+        next.minimal_mode = enabled;
+    }
+    if let Some(hide) = patch.hide_lite_preview {
+        next.hide_lite_preview = hide;
+    }
+    if let Some(lens) = patch.voice_lens {
+        next.voice_lens = lens;
+    }
+    if let Some(enabled) = patch.app_context_enabled {
+        next.app_context_enabled = enabled;
+    }
+    if let Some(profiles) = patch.app_voice_profiles {
+        let mut sanitized = BTreeMap::new();
+        for (raw_key, lens) in profiles {
+            let key = normalize_app_profile_key(&raw_key)
+                .ok_or_else(|| "invalid_app_voice_profile".to_string())?;
+            if !sanitized.contains_key(&key) && sanitized.len() >= MAX_APP_VOICE_PROFILES {
+                return Err("too_many_app_voice_profiles".into());
+            }
+            sanitized.insert(key, lens);
+        }
+        next.app_voice_profiles = sanitized;
+    }
+    if let Some(enabled) = patch.jev_enabled {
+        next.jev_enabled = enabled;
+        next.jev_manually_disabled = !enabled;
+    }
+    if let Some(receiver) = patch.summary_receiver {
+        let parsed = crate::speak::ReceiverPreference::parse(&receiver)
+            .ok_or_else(|| "invalid_summary_receiver".to_string())?;
+        next.summary_receiver = parsed.as_str().to_string();
+    }
+    if let Some(enabled) = patch.audio_alerts {
+        next.audio_alerts = enabled;
+    }
+    if let Some(enabled) = patch.auto_expand_working {
+        next.auto_expand_working = enabled;
     }
     if let Some(note) = patch.note {
         if note.len() > MAX_NOTE_BYTES {
@@ -354,6 +737,41 @@ fn hotkey_is_valid(hotkey: &str) -> bool {
         }
         None => real_modifier && modifiers.len() >= 2,
     }
+}
+
+/// Rejects binding the dictation hotkey to Mini's four reserved global summon
+/// chords (`Ctrl+Alt+W`, `Ctrl+Alt+K`, `Ctrl+Alt+N`, `Ctrl+Alt+V`).
+pub fn is_reserved_summon_hotkey(hotkey: &str) -> bool {
+    let parts: Vec<String> = hotkey
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let (mut ctrl, mut alt, mut other_mod) = (false, false, false);
+    let mut key: Option<&str> = None;
+    for part in &parts {
+        match part.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" | "super" | "win" | "meta" | "cmd" | "command" => other_mod = true,
+            other => {
+                if key.is_some() {
+                    return false;
+                }
+                key = Some(other);
+            }
+        }
+    }
+    if !ctrl || !alt || other_mod {
+        return false;
+    }
+    matches!(
+        key,
+        Some("w" | "keyw" | "k" | "keyk" | "n" | "keyn" | "v" | "keyv")
+    )
 }
 
 #[cfg(test)]
@@ -408,10 +826,33 @@ mod tests {
         assert_eq!(json["talkBackProjects"], serde_json::json!([]));
         assert_eq!(json["usageProviders"], serde_json::json!([]));
         assert!(settings.usage_providers.is_empty());
+        assert!(!settings.minimal_mode);
+        assert_eq!(json["minimalMode"], false);
+        assert!(!settings.hide_lite_preview);
+        assert_eq!(settings.voice_lens, VoiceLens::Raw);
+        assert!(settings.app_context_enabled);
+        assert_eq!(json["hideLitePreview"], false);
+        assert_eq!(json["voiceLens"], "raw");
+        assert_eq!(json["appContextEnabled"], true);
+        assert_eq!(settings.summary_receiver, "auto");
+        assert!(settings.audio_alerts);
+        assert!(settings.auto_expand_working);
+        assert_eq!(json["summaryReceiver"], "auto");
+        assert_eq!(json["audioAlerts"], true);
+        assert_eq!(json["autoExpandWorking"], true);
+        assert_eq!(settings.bar_layout, BarLayout::AmbientDock);
+        assert!(settings.bar_layout_v13_migrated);
+        assert_eq!(settings.default_hotkey_action, DefaultHotkeyAction::Dictate);
+        assert_eq!(json["barLayout"], "ambient-dock");
+        assert_eq!(json["barLayoutV13Migrated"], true);
+        assert_eq!(json["defaultHotkeyAction"], "dictate");
+        assert_eq!(settings.density, DensityStyle::Airy);
+        assert_eq!(json["density"], "airy");
+        assert_eq!(default_window_width(), 444);
     }
 
     #[test]
-    fn usage_providers_of_three_are_cut_to_two_on_load() {
+    fn usage_providers_over_six_are_cut_to_six_on_load() {
         let scratch = Scratch::new("settings-usage");
         let path = settings_path(&scratch.0);
         fs::write(
@@ -425,15 +866,41 @@ mod tests {
                 "hudEnabled": false,
                 "autostart": false,
                 "updateChannel": "stable",
-                "usageProviders": ["claude", "codex", "kimi", "claude"]
+                "usageProviders": ["claude", "codex", "kimi", "claude", "grok", "grok-bot", "antigravity", "zai"]
             })
             .to_string(),
         )
         .expect("write");
         let settings = load(&path);
-        assert_eq!(settings.usage_providers, vec![UsageProviderId::Claude, UsageProviderId::Codex]);
-        let next = apply(&settings, patch(serde_json::json!({ "usageProviders": ["kimi", "zai", "claude"] }))).unwrap();
-        assert_eq!(next.usage_providers, vec![UsageProviderId::Kimi, UsageProviderId::Zai]);
+        assert_eq!(
+            settings.usage_providers,
+            vec![
+                UsageProviderId::Claude,
+                UsageProviderId::Codex,
+                UsageProviderId::Kimi,
+                UsageProviderId::Grok,
+                UsageProviderId::GrokBot,
+                UsageProviderId::Antigravity,
+            ]
+        );
+        let next = apply(
+            &settings,
+            patch(serde_json::json!({
+                "usageProviders": ["kimi", "zai", "claude", "codex", "grok", "grok-bot", "antigravity"]
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            next.usage_providers,
+            vec![
+                UsageProviderId::Kimi,
+                UsageProviderId::Zai,
+                UsageProviderId::Claude,
+                UsageProviderId::Codex,
+                UsageProviderId::Grok,
+                UsageProviderId::GrokBot,
+            ]
+        );
     }
 
     #[test]
@@ -680,5 +1147,365 @@ mod tests {
         save(&path, &blue).expect("save");
         assert_eq!(load(&path).accent, Accent::Blue);
         assert!(serde_json::from_value::<SettingsPatch>(serde_json::json!({ "accent": "chartreuse" })).is_err());
+    }
+
+    #[test]
+    fn less_prominent_defaults_off_and_persists_when_toggled() {
+        assert!(!Settings::default().less_prominent);
+        assert_eq!(serde_json::to_value(Settings::default()).expect("json")["lessProminent"], false);
+        let scratch = Scratch::new("settings-less-prominent");
+        let path = settings_path(&scratch.0);
+        // Existing files without the key default to false (normal crisp view).
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert!(!loaded.less_prominent);
+        let enabled = apply(&loaded, patch(serde_json::json!({ "lessProminent": true }))).expect("apply");
+        assert!(enabled.less_prominent);
+        save(&path, &enabled).expect("save");
+        assert!(load(&path).less_prominent);
+    }
+
+    #[test]
+    fn voice_lens_lite_preview_and_app_context_default_fallback_and_persist() {
+        let scratch = Scratch::new("settings-cohesive-additions");
+        let path = settings_path(&scratch.0);
+        // Older file missing the new keys loads defaults (appContextEnabled: true, voiceLens: raw).
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert!(!loaded.hide_lite_preview);
+        assert_eq!(loaded.voice_lens, VoiceLens::Raw);
+        assert!(loaded.app_context_enabled);
+
+        // Unknown stored voiceLens falls back cleanly without disturbing other keys.
+        fs::write(&path, serde_json::json!({ "voiceLens": "future", "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.voice_lens, VoiceLens::Raw);
+        assert_eq!(loaded.note, "kept");
+
+        let updated = apply(
+            &loaded,
+            patch(serde_json::json!({
+                "hideLitePreview": true,
+                "voiceLens": "bullets",
+                "appContextEnabled": false
+            })),
+        )
+        .expect("apply");
+        assert!(updated.hide_lite_preview);
+        assert_eq!(updated.voice_lens, VoiceLens::Bullets);
+        assert!(!updated.app_context_enabled);
+        save(&path, &updated).expect("save");
+        let back = load(&path);
+        assert_eq!(back, updated);
+        assert!(serde_json::from_value::<SettingsPatch>(serde_json::json!({ "voiceLens": "unknown" })).is_err());
+    }
+
+    #[test]
+    fn reserved_summon_chords_are_rejected_as_dictation_hotkeys() {
+        let current = Settings::default();
+        for reserved in [
+            "Ctrl+Alt+W",
+            "Ctrl+Alt+K",
+            "Ctrl+Alt+N",
+            "Ctrl+Alt+V",
+            "alt+control+v",
+            "Control+Option+W",
+            "ctrl+alt+KeyK",
+        ] {
+            assert_eq!(
+                apply(&current, patch(serde_json::json!({ "hotkey": reserved }))),
+                Err("hotkey_reserved".to_string()),
+                "{reserved}"
+            );
+        }
+        for allowed in ["Ctrl+Alt+Shift+W", "Ctrl+Shift+K", "Alt+F9", "Ctrl+Alt+Space"] {
+            assert!(
+                apply(&current, patch(serde_json::json!({ "hotkey": allowed }))).is_ok(),
+                "{allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_voice_profiles_and_jev_enabled_default_validate_and_persist() {
+        let defaults = Settings::default();
+        assert!(defaults.app_voice_profiles.is_empty());
+        assert!(!defaults.jev_enabled);
+        let json = serde_json::to_value(&defaults).expect("json");
+        assert_eq!(json["appVoiceProfiles"], serde_json::json!({}));
+        assert_eq!(json["jevEnabled"], false);
+
+        let scratch = Scratch::new("settings-profiles-jev");
+        let path = settings_path(&scratch.0);
+        // Older file missing keys loads defaults cleanly.
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert!(loaded.app_voice_profiles.is_empty());
+        assert!(!loaded.jev_enabled);
+
+        // Corrupt/unknown entries on disk are skipped leniently without breaking load.
+        fs::write(
+            &path,
+            serde_json::json!({
+                "appVoiceProfiles": {
+                    "  Code.EXE ": "code",
+                    "": "clean",
+                    "slack": "unknown_future_lens"
+                },
+                "jevEnabled": true
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.app_voice_profiles.get("code"), Some(&VoiceLens::Code));
+        assert_eq!(loaded.app_voice_profiles.len(), 1);
+        assert!(loaded.jev_enabled);
+
+        // Patch normalizes keys, persists, and enforces 64-profile & key length limits.
+        let updated = apply(
+            &Settings::default(),
+            patch(serde_json::json!({
+                "appVoiceProfiles": { " Slack.exe ": "clean", "OUTLOOK": "email" },
+                "jevEnabled": true
+            })),
+        )
+        .expect("apply");
+        assert_eq!(updated.app_voice_profiles.get("slack"), Some(&VoiceLens::Clean));
+        assert_eq!(updated.app_voice_profiles.get("outlook"), Some(&VoiceLens::Email));
+        assert!(updated.jev_enabled);
+        save(&path, &updated).expect("save");
+        assert_eq!(load(&path), updated);
+
+        // Empty or >64-char keys rejected by patch.
+        assert_eq!(
+            apply(&Settings::default(), patch(serde_json::json!({ "appVoiceProfiles": { "   ": "raw" } }))),
+            Err("invalid_app_voice_profile".into())
+        );
+        let overlong = "a".repeat(MAX_APP_PROFILE_KEY_LEN + 1);
+        assert_eq!(
+            apply(&Settings::default(), patch(serde_json::json!({ "appVoiceProfiles": { overlong: "raw" } }))),
+            Err("invalid_app_voice_profile".into())
+        );
+
+        // >64 distinct profiles rejected by patch.
+        let mut too_many = serde_json::Map::new();
+        for i in 0..=MAX_APP_VOICE_PROFILES {
+            too_many.insert(format!("app-{i}"), serde_json::json!("clean"));
+        }
+        assert_eq!(
+            apply(&Settings::default(), patch(serde_json::json!({ "appVoiceProfiles": too_many }))),
+            Err("too_many_app_voice_profiles".into())
+        );
+    }
+
+    #[test]
+    fn summary_receiver_audio_alerts_and_auto_expand_working_default_validate_and_persist() {
+        let scratch = Scratch::new("settings-horizon-drift");
+        let path = settings_path(&scratch.0);
+
+        // Older file missing keys loads Horizon Drift defaults cleanly.
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.summary_receiver, "auto");
+        assert!(loaded.audio_alerts);
+        assert!(loaded.auto_expand_working);
+        assert_eq!(loaded.note, "kept");
+
+        // Corrupt/unknown summaryReceiver on disk falls back to "auto" without disturbing other keys.
+        fs::write(
+            &path,
+            serde_json::json!({ "summaryReceiver": "spaceship", "audioAlerts": false, "note": "kept" }).to_string(),
+        )
+        .expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.summary_receiver, "auto");
+        assert!(!loaded.audio_alerts);
+        assert!(loaded.auto_expand_working);
+        assert_eq!(loaded.note, "kept");
+
+        // All 4 valid receiver options normalize and round-trip; invalid option is rejected.
+        for (raw, expected) in [("mini", "mini"), ("LITE", "lite"), (" desktop ", "desktop"), ("auto", "auto")] {
+            let updated = apply(
+                &Settings::default(),
+                patch(serde_json::json!({
+                    "summaryReceiver": raw,
+                    "audioAlerts": false,
+                    "autoExpandWorking": false
+                })),
+            )
+            .expect("apply");
+            assert_eq!(updated.summary_receiver, expected);
+            assert!(!updated.audio_alerts);
+            assert!(!updated.auto_expand_working);
+            save(&path, &updated).expect("save");
+            assert_eq!(load(&path), updated);
+        }
+        assert_eq!(
+            apply(&Settings::default(), patch(serde_json::json!({ "summaryReceiver": "unknown" }))),
+            Err("invalid_summary_receiver".into())
+        );
+    }
+
+    #[test]
+    fn color_style_corner_style_and_bar_width_default_clamp_and_persist() {
+        let scratch = Scratch::new("settings-appearance-width");
+        let path = settings_path(&scratch.0);
+
+        // Older file missing appearance/width keys defaults cleanly.
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.color_style, ColorStyle::SatinMist);
+        assert_eq!(loaded.corner_style, CornerStyle::Subtle);
+        assert_eq!(loaded.subnav_style, SubnavStyle::SoftWash);
+        assert_eq!(loaded.idle_pill_style, IdlePillStyle::SmallIcons);
+        assert_eq!(loaded.density, DensityStyle::Airy);
+        assert_eq!(loaded.font_size, FontSizeStyle::Medium);
+        assert_eq!(loaded.bar_width, None);
+
+        // Unknown enum choices and out-of-range bar widths recover independently.
+        fs::write(
+            &path,
+            serde_json::json!({
+                "colorStyle": "neon-magenta",
+                "cornerStyle": "octagonal",
+                "subnavStyle": "beveled-3d",
+                "idlePillStyle": "rainbow-orb",
+                "density": "ultra-wide",
+                "fontSize": "giant",
+                "barWidth": 1200,
+                "note": "kept"
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.color_style, ColorStyle::SatinMist);
+        assert_eq!(loaded.corner_style, CornerStyle::Subtle);
+        assert_eq!(loaded.subnav_style, SubnavStyle::SoftWash);
+        assert_eq!(loaded.idle_pill_style, IdlePillStyle::SmallIcons);
+        assert_eq!(loaded.density, DensityStyle::Airy);
+        assert_eq!(loaded.font_size, FontSizeStyle::Medium);
+        assert_eq!(loaded.bar_width, Some(MAX_USER_BAR_WIDTH));
+
+        // All 4 color styles, both corner styles, all 3 sub-nav styles, both idle pill styles, all 3 densities, all 3 font sizes, custom width, and null reset round-trip cleanly.
+        for (color, corner, subnav, idle_pill, density, font_size, raw_w, exp_w) in [
+            ("satin-mist", "subtle", "soft-wash", "small-icons", "airy", "medium", None, None),
+            ("lite-blue", "pronounced", "underline", "color-bars", "balanced", "large", Some(480u32), Some(480u32)),
+            ("deep-navy", "subtle", "minimal-dot", "small-icons", "compact", "small", Some(120u32), Some(MIN_USER_BAR_WIDTH)),
+            ("matte-charcoal", "subtle", "soft-wash", "color-bars", "airy", "medium", None, None),
+        ] {
+            let updated = apply(
+                &Settings::default(),
+                patch(serde_json::json!({
+                    "colorStyle": color,
+                    "cornerStyle": corner,
+                    "subnavStyle": subnav,
+                    "idlePillStyle": idle_pill,
+                    "density": density,
+                    "fontSize": font_size,
+                    "barWidth": raw_w
+                })),
+            )
+            .expect("apply");
+            assert_eq!(updated.bar_width, exp_w);
+            save(&path, &updated).expect("save");
+            assert_eq!(load(&path), updated);
+        }
+    }
+
+    #[test]
+    fn bar_layout_and_smart_voice_routing_default_recover_and_persist() {
+        let scratch = Scratch::new("settings-bar-layout-routing");
+        let path = settings_path(&scratch.0);
+
+        // Older files missing new keys default cleanly.
+        fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.bar_layout, BarLayout::AmbientDock);
+        assert!(loaded.bar_layout_v13_migrated);
+        assert_eq!(loaded.smart_voice_routing, SmartVoiceRouting::WakeWord);
+        assert_eq!(loaded.default_hotkey_action, DefaultHotkeyAction::Dictate);
+
+        // Legacy settings file with pre-V13 barLayout and missing/false migration flag
+        // migrates once to AmbientDock while preserving other keys.
+        for legacy_json in [
+            serde_json::json!({ "barLayout": "hybrid", "note": "kept" }),
+            serde_json::json!({ "barLayout": "tri-icon", "barLayoutV13Migrated": false, "note": "kept" }),
+        ] {
+            fs::write(&path, legacy_json.to_string()).expect("write legacy");
+            let migrated = load(&path);
+            assert_eq!(migrated.bar_layout, BarLayout::AmbientDock);
+            assert!(migrated.bar_layout_v13_migrated);
+            assert_eq!(migrated.note, "kept");
+        }
+
+        // SettingsPatch strictly refuses barLayoutV13Migrated (deny_unknown_fields).
+        assert!(
+            serde_json::from_value::<SettingsPatch>(serde_json::json!({ "barLayoutV13Migrated": false })).is_err()
+        );
+
+        // Unknown values recover independently without breaking other settings.
+        fs::write(
+            &path,
+            serde_json::json!({
+                "barLayout": "floating-hologram",
+                "barLayoutV13Migrated": true,
+                "defaultHotkeyAction": "teleport",
+                "smartVoiceRouting": "telepathy",
+                "note": "kept"
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let loaded = load(&path);
+        assert_eq!(loaded.bar_layout, BarLayout::AmbientDock);
+        assert_eq!(loaded.default_hotkey_action, DefaultHotkeyAction::Dictate);
+        assert_eq!(loaded.smart_voice_routing, SmartVoiceRouting::WakeWord);
+        assert_eq!(loaded.note, "kept");
+
+        // All 8 bar layouts, all 3 default hotkey actions, and all 3 voice routing modes round-trip cleanly.
+        let layouts = [
+            ("ambient-dock", BarLayout::AmbientDock),
+            ("accordion-pill", BarLayout::AccordionPill),
+            ("tri-icon", BarLayout::TriIcon),
+            ("dual-capsule", BarLayout::DualCapsule),
+            ("jev-omni", BarLayout::JevOmni),
+            ("command-pills", BarLayout::CommandPills),
+            ("logo-boss", BarLayout::LogoBoss),
+            ("hybrid", BarLayout::Hybrid),
+        ];
+        let actions = [
+            ("search", DefaultHotkeyAction::Search),
+            ("control", DefaultHotkeyAction::Control),
+            ("dictate", DefaultHotkeyAction::Dictate),
+        ];
+        let routings = [
+            ("off", SmartVoiceRouting::Off),
+            ("wake-word", SmartVoiceRouting::WakeWord),
+            ("auto-jev", SmartVoiceRouting::AutoJev),
+        ];
+        for (idx, (layout_str, expected_layout)) in layouts.iter().enumerate() {
+            let (action_str, expected_action) = actions[idx % actions.len()];
+            let (routing_str, expected_routing) = routings[idx % routings.len()];
+            let updated = apply(
+                &Settings::default(),
+                patch(serde_json::json!({
+                    "barLayout": layout_str,
+                    "defaultHotkeyAction": action_str,
+                    "smartVoiceRouting": routing_str,
+                })),
+            )
+            .expect("apply");
+            assert_eq!(updated.bar_layout, *expected_layout);
+            assert_eq!(updated.default_hotkey_action, expected_action);
+            assert_eq!(updated.smart_voice_routing, expected_routing);
+            assert!(updated.bar_layout_v13_migrated);
+            save(&path, &updated).expect("save");
+            assert_eq!(load(&path), updated);
+        }
+        assert!(
+            serde_json::from_value::<SettingsPatch>(serde_json::json!({ "defaultHotkeyAction": "invalid" })).is_err()
+        );
     }
 }

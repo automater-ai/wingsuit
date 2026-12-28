@@ -14,7 +14,7 @@ pub mod types;
 
 pub use mask::mask_secrets;
 pub use paths::{default_config_path, default_index_path, load_config, IndexEnv};
-pub use store::LocalIndex;
+pub use store::{LocalIndex, MetaReadSnapshot};
 pub use types::{
     GetArgs, GetLevel, GetResult, IndexConfig, IndexError, IndexStatus, IndexedMessage,
     ParsedSession, ProviderId, RefreshReport, RelaxationStage, Result, Role, SearchArgs,

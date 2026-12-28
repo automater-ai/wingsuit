@@ -38,6 +38,8 @@ export const PALETTE_SCOPES: { id: SearchScope; label: string }[] = [
 ];
 
 export const DEFAULT_PALETTE_ACTIONS: PaletteAction[] = [
+  { id: 'tab-wingsuit', label: 'Open Wingsuit', hint: 'Desktop AI, Boss Watchtower & Guide mode', keywords: 'wingsuit screen desktop control boss guide' },
+  { id: 'wingsuit-guide', label: 'Wingsuit Guide mode', hint: 'Explain & draw visually without clicking', keywords: 'guide draw circle arrow teach help' },
   { id: 'start-dictation', label: 'Start dictation', hint: 'Record voice in Mini', keywords: 'mic record speak voice dictate' },
   { id: 'tab-chats', label: 'Open Chats', hint: 'Browse Claude, Codex, Gemini, Grok & Grok Bot sessions', keywords: 'conversations transcripts history recall' },
   { id: 'refresh-chats', label: 'Refresh chat index', hint: 'Scan local folders for new sessions', keywords: 'sync reindex scan recall chats' },
@@ -45,7 +47,7 @@ export const DEFAULT_PALETTE_ACTIONS: PaletteAction[] = [
   { id: 'dictionary-open', label: 'Open Dictionary', hint: 'Manage custom dictation spellings', keywords: 'words spelling replacements' },
   { id: 'tab-history', label: 'Open Activity', hint: 'Recent dictations and agent speech', keywords: 'history takes activity spoken' },
   { id: 'tab-agents', label: 'Open Agents', hint: 'Talk-back voice and Claude Code hooks', keywords: 'tts voice kokoro hooks talk back' },
-  { id: 'settings-usage', label: 'Plan usage rings', hint: 'Configure footer usage providers (2 max)', keywords: 'usage limits rings quota claude codex' },
+  { id: 'settings-usage', label: 'Plan usage rings', hint: 'Configure footer usage providers (up to 6)', keywords: 'usage limits rings quota claude codex' },
   { id: 'tab-settings', label: 'Open Settings', hint: 'Hotkey, microphone, models, appearance', keywords: 'preferences config hotkey mic models' },
 ];
 

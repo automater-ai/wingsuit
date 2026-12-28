@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pure scene layout + paint for the native HUD. No OS calls — everything
 //! here is unit-testable. Geometry is LOGICAL units scaled at draw time.
 //!
@@ -221,32 +222,32 @@ pub(crate) struct ActionLayout {
     pub rects: [(i32, i32, i32, i32); 3],
 }
 
-fn set_paint(paint: &mut tiny_skia::Paint<'_>, c: Rgba) {
+fn set_paint(paint: &mut automater_image::canvas::Paint<'_>, c: Rgba) {
     paint.set_color_rgba8(c.0, c.1, c.2, c.3);
     paint.anti_alias = true;
 }
 
-fn capsule_path(left: f32, top: f32, right: f32, bottom: f32) -> Option<tiny_skia::Path> {
+fn capsule_path(left: f32, top: f32, right: f32, bottom: f32) -> Option<automater_image::canvas::Path> {
     let h = bottom - top;
     let r = (h / 2.0).min((right - left) / 2.0);
     if r <= 0.0 {
         return None;
     }
-    let mut pb = tiny_skia::PathBuilder::new();
+    let mut pb = automater_image::canvas::PathBuilder::new();
     pb.push_circle(left + r, top + h / 2.0, r);
     pb.push_circle(right - r, top + h / 2.0, r);
-    tiny_skia::Rect::from_ltrb(left + r, top, right - r, bottom).map(|rect| pb.push_rect(rect));
+    automater_image::canvas::Rect::from_ltrb(left + r, top, right - r, bottom).map(|rect| pb.push_rect(rect));
     pb.finish()
 }
 
-fn fill(pixmap: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, color: Rgba) {
-    let mut paint = tiny_skia::Paint::default();
+fn fill(pixmap: &mut automater_image::canvas::Pixmap, path: &automater_image::canvas::Path, color: Rgba) {
+    let mut paint = automater_image::canvas::Paint::default();
     set_paint(&mut paint, color);
     pixmap.fill_path(
         path,
         &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
+        automater_image::canvas::FillRule::Winding,
+        automater_image::canvas::Transform::identity(),
         None,
     );
 }
@@ -255,7 +256,7 @@ fn fill(pixmap: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, color: Rgba) {
 /// horizontal-only and collapses a tall-narrow rect to one dot — caught by
 /// the 2026-08-27 preview render.
 fn fill_vbar(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut automater_image::canvas::Pixmap,
     cx: f32,
     top: f32,
     bottom: f32,
@@ -266,13 +267,13 @@ fn fill_vbar(
     if r <= 0.0 || bottom <= top {
         return;
     }
-    let mut pb = tiny_skia::PathBuilder::new();
+    let mut pb = automater_image::canvas::PathBuilder::new();
     if bottom - top <= width {
         pb.push_circle(cx, (top + bottom) / 2.0, r);
     } else {
         pb.push_circle(cx, top + r, r);
         pb.push_circle(cx, bottom - r, r);
-        if let Some(rect) = tiny_skia::Rect::from_ltrb(cx - r, top + r, cx + r, bottom - r) {
+        if let Some(rect) = automater_image::canvas::Rect::from_ltrb(cx - r, top + r, cx + r, bottom - r) {
             pb.push_rect(rect);
         }
     }
@@ -284,41 +285,41 @@ fn fill_vbar(
 /// Horizontal bg→transparent gradient over the leading edge of overflowing
 /// tail text.
 fn fade_left_edge(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut automater_image::canvas::Pixmap,
     x: f32,
     top: f32,
     bottom: f32,
     width: f32,
     bg: Rgba,
 ) {
-    let Some(gradient) = tiny_skia::LinearGradient::new(
-        tiny_skia::Point::from_xy(x, top),
-        tiny_skia::Point::from_xy(x + width, top),
+    let Some(gradient) = automater_image::canvas::LinearGradient::new(
+        automater_image::canvas::Point::from_xy(x, top),
+        automater_image::canvas::Point::from_xy(x + width, top),
         vec![
-            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(bg.0, bg.1, bg.2, 255)),
-            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(bg.0, bg.1, bg.2, 0)),
+            automater_image::canvas::GradientStop::new(0.0, automater_image::canvas::Color::from_rgba8(bg.0, bg.1, bg.2, 255)),
+            automater_image::canvas::GradientStop::new(1.0, automater_image::canvas::Color::from_rgba8(bg.0, bg.1, bg.2, 0)),
         ],
-        tiny_skia::SpreadMode::Pad,
-        tiny_skia::Transform::identity(),
+        automater_image::canvas::SpreadMode::Pad,
+        automater_image::canvas::Transform::identity(),
     ) else {
         return;
     };
-    let Some(rect) = tiny_skia::Rect::from_ltrb(x, top, x + width, bottom) else {
+    let Some(rect) = automater_image::canvas::Rect::from_ltrb(x, top, x + width, bottom) else {
         return;
     };
-    let mut pb = tiny_skia::PathBuilder::new();
+    let mut pb = automater_image::canvas::PathBuilder::new();
     pb.push_rect(rect);
     let Some(path) = pb.finish() else { return };
-    let paint = tiny_skia::Paint {
+    let paint = automater_image::canvas::Paint {
         shader: gradient,
         anti_alias: false,
-        ..tiny_skia::Paint::default()
+        ..automater_image::canvas::Paint::default()
     };
     pixmap.fill_path(
         &path,
         &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
+        automater_image::canvas::FillRule::Winding,
+        automater_image::canvas::Transform::identity(),
         None,
     );
 }
@@ -327,14 +328,14 @@ fn fade_left_edge(
 /// physical-sized (window = action strip on top + capsule body at the
 /// bottom). Returns None only if geometry failed (frame unusable).
 pub(crate) fn draw(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut automater_image::canvas::Pixmap,
     text: &mut TextRenderer,
     snap: &HudSnapshot,
     bars: &[f32; BAR_COUNT],
     scale: f32,
     show_actions: bool,
 ) -> Option<ActionLayout> {
-    pixmap.fill(tiny_skia::Color::TRANSPARENT);
+    pixmap.fill(automater_image::canvas::Color::TRANSPARENT);
     let s = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
@@ -463,26 +464,26 @@ pub(crate) fn draw(
     })
 }
 
-fn stroke(pixmap: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, color: Rgba, width: f32) {
-    let mut paint = tiny_skia::Paint::default();
+fn stroke(pixmap: &mut automater_image::canvas::Pixmap, path: &automater_image::canvas::Path, color: Rgba, width: f32) {
+    let mut paint = automater_image::canvas::Paint::default();
     set_paint(&mut paint, color);
-    let stroke = tiny_skia::Stroke {
+    let stroke = automater_image::canvas::Stroke {
         width,
-        line_cap: tiny_skia::LineCap::Round,
-        ..tiny_skia::Stroke::default()
+        line_cap: automater_image::canvas::LineCap::Round,
+        ..automater_image::canvas::Stroke::default()
     };
     pixmap.stroke_path(
         path,
         &paint,
         &stroke,
-        tiny_skia::Transform::identity(),
+        automater_image::canvas::Transform::identity(),
         None,
     );
 }
 
 /// Three circular buttons above the capsule: Stop, Cancel, and Voice mini-app.
 fn draw_action_row(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut automater_image::canvas::Pixmap,
     p: &Palette,
     s: f32,
     w: f32,
@@ -502,7 +503,7 @@ fn draw_action_row(
         let cx = x0 + index as f32 * (d + gap) + r;
         // Button disc: opaque bg (opaque pixels are what make it clickable on
         // a layered window) with a subtle ring.
-        let mut pb = tiny_skia::PathBuilder::new();
+        let mut pb = automater_image::canvas::PathBuilder::new();
         pb.push_circle(cx, cy, r);
         if let Some(disc) = pb.finish() {
             fill(pixmap, &disc, Rgba(0, 0, 0, 30));
@@ -520,11 +521,11 @@ fn draw_action_row(
             );
         }
         let g = r * 0.36; // glyph half-extent
-        let mut pb = tiny_skia::PathBuilder::new();
+        let mut pb = automater_image::canvas::PathBuilder::new();
         match index {
             0 if phase == HudPhase::Listening => {
                 // Stop capture, using the same command as Companion's Stop.
-                if let Some(rect) = tiny_skia::Rect::from_ltrb(cx - g, cy - g, cx + g, cy + g) {
+                if let Some(rect) = automater_image::canvas::Rect::from_ltrb(cx - g, cy - g, cx + g, cy + g) {
                     pb.push_rect(rect);
                 }
                 if let Some(path) = pb.finish() {
@@ -554,7 +555,7 @@ fn draw_action_row(
             _ => {
                 // App window: outline + title-bar line.
                 if let Some(rect) =
-                    tiny_skia::Rect::from_ltrb(cx - g, cy - g * 0.85, cx + g, cy + g * 0.85)
+                    automater_image::canvas::Rect::from_ltrb(cx - g, cy - g * 0.85, cx + g, cy + g * 0.85)
                 {
                     pb.push_rect(rect);
                 }

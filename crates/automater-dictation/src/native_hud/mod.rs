@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native (non-webview) dictation HUD — Windows implementation, and the ONLY
 //! dictation HUD (the legacy webview HUD was deleted at the Phase-4 cleanup,
 //! 2026-09-01; unrecoverable native failure now means no HUD for the session,
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use automater_json::{JsonDeserialize, JsonSerialize};
 
 use crate::hud_style::{DictationSurface, HUD_STYLE_FILE};
 pub use window_win32::HudAction;
@@ -57,16 +58,16 @@ pub enum HudPhase {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub(crate) enum HudStyle {
     None,
     Pill,
     Live,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub(crate) enum HudTheme {
     Dark,
     Light,
@@ -153,25 +154,25 @@ static RENDER_JOIN: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None
 
 // ---------------------------------------------------------------- style file
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, JsonSerialize, JsonDeserialize, PartialEq, Eq)]
 struct StyleConfig {
-    #[serde(default = "default_style")]
+    #[json(default = "default_style")]
     style: HudStyle,
-    #[serde(default = "default_theme")]
+    #[json(default = "default_theme")]
     theme: HudTheme,
     /// Optional per-machine override of the native default (file-settable for
     /// dev/runtime testing without touching the process environment). The
     /// `AUTOMATER_NATIVE_HUD` env var still wins over this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[json(default, skip_serializing_if = "Option::is_none")]
     native: Option<bool>,
     /// Where the user dragged the widget (physical px, virtual-screen space).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[json(default, skip_serializing_if = "Option::is_none")]
     pos_x: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[json(default, skip_serializing_if = "Option::is_none")]
     pos_y: Option<i32>,
     /// What the dictation shortcut opens. Written only by an explicit
     /// Settings choice (a drag save never invents one); absent = mini.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[json(default, skip_serializing_if = "Option::is_none")]
     surface: Option<DictationSurface>,
 }
 
@@ -209,7 +210,7 @@ fn style_cache(host: &Arc<dyn HudHost>) -> &'static Mutex<StyleConfig> {
         let raw = path.as_ref().map(std::fs::read_to_string);
         let parsed = match raw {
             Some(Ok(ref contents)) => {
-                match serde_json::from_str::<StyleConfig>(contents.trim_start_matches('\u{feff}')) {
+                match automater_json::from_str::<StyleConfig>(contents.trim_start_matches('\u{feff}')) {
                     Ok(config) => Ok(config),
                     Err(error) => Err(format!("parse: {error}")),
                 }
@@ -328,7 +329,7 @@ fn write_style_file(host: &Arc<dyn HudHost>, config: &StyleConfig) -> Result<(),
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("create {parent:?}: {error}"))?;
     }
-    let raw = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let raw = automater_json::to_string_pretty(config).map_err(|error| error.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, raw).map_err(|error| format!("write {tmp:?}: {error}"))?;
     std::fs::rename(&tmp, &path).map_err(|error| format!("rename {tmp:?}: {error}"))
@@ -590,12 +591,12 @@ mod tests {
     #[test]
     fn style_config_serde_round_trip_and_defaults() {
         let parsed: StyleConfig =
-            serde_json::from_str("{\"style\":\"live\",\"theme\":\"light\"}").expect("parse");
+            automater_json::from_str("{\"style\":\"live\",\"theme\":\"light\"}").expect("parse");
         assert_eq!(parsed.style, HudStyle::Live);
         assert_eq!(parsed.theme, HudTheme::Light);
-        let empty: StyleConfig = serde_json::from_str("{}").expect("parse empty");
+        let empty: StyleConfig = automater_json::from_str("{}").expect("parse empty");
         assert_eq!(empty, StyleConfig::default());
-        let raw = serde_json::to_string(&StyleConfig::default()).expect("serialize");
+        let raw = automater_json::to_string(&StyleConfig::default()).expect("serialize");
         assert!(raw.contains("\"live\"") && raw.contains("\"dark\""));
     }
 
@@ -603,17 +604,17 @@ mod tests {
     fn style_config_surface_defaults_to_mini_round_trips_and_rejects_unknown() {
         // A file saved by a drag (pos only) predates any surface choice.
         let legacy: StyleConfig =
-            serde_json::from_str("{\"style\":\"pill\",\"theme\":\"dark\",\"pos_x\":5,\"pos_y\":7}")
+            automater_json::from_str("{\"style\":\"pill\",\"theme\":\"dark\",\"pos_x\":5,\"pos_y\":7}")
                 .expect("parse legacy");
         assert_eq!(legacy.surface, None);
         assert_eq!(legacy.surface.unwrap_or_default(), DictationSurface::Mini);
-        assert!(!serde_json::to_string(&legacy).expect("serialize").contains("surface"));
+        assert!(!automater_json::to_string(&legacy).expect("serialize").contains("surface"));
         for surface in [DictationSurface::Mini, DictationSurface::Hud] {
             let config = StyleConfig { surface: Some(surface), pos_x: Some(5), pos_y: Some(7), ..StyleConfig::default() };
-            let raw = serde_json::to_string(&config).expect("serialize");
-            assert_eq!(serde_json::from_str::<StyleConfig>(&raw).expect("parse"), config);
+            let raw = automater_json::to_string(&config).expect("serialize");
+            assert_eq!(automater_json::from_str::<StyleConfig>(&raw).expect("parse"), config);
         }
-        assert!(serde_json::from_str::<StyleConfig>("{\"surface\":\"popup\"}").is_err());
+        assert!(automater_json::from_str::<StyleConfig>("{\"surface\":\"popup\"}").is_err());
     }
 
     #[test]

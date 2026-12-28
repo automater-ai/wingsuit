@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Model downloader shared by Automater apps: per-file and archive installs
 //! into the shared models dir, with `.partial` resume, SHA-256 checks,
 //! mirror-then-upstream fallback, atomic archive extraction and the per-model
@@ -7,14 +8,14 @@
 //! progress callback; HTTP runs on the caller's async runtime.
 
 use crate::{VoiceModelCatalogArchive, VoiceModelCatalogEntry, VoiceModelCatalogFile};
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use automater_std::err::{self as anyhow, Context, Result};
+use automater_json::{JsonDeserialize, JsonSerialize};
+use automater_std::sha256::Sha256;
 use std::{
     collections::HashMap,
     fs,
     fs::{File, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process,
     sync::{
@@ -22,7 +23,6 @@ use std::{
         Arc,
     },
 };
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const VOICE_MODEL_DOWNLOAD_LOCK_SUFFIX: &str = ".download.lock";
 pub const MODEL_DOWNLOAD_STALE_TIMEOUT_MS: u64 = 120_000;
@@ -65,8 +65,8 @@ pub enum DownloadProgress<'a> {
     Ready,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelDownloadLock {
     pub version: u8,
     pub model_id: String,
@@ -78,8 +78,8 @@ pub struct VoiceModelDownloadLock {
     pub partial_path: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, JsonSerialize)]
+#[json(rename_all = "camelCase")]
 pub struct VoiceModelDownloadLockStatus {
     pub lock_path: String,
     pub lock: VoiceModelDownloadLock,
@@ -411,10 +411,8 @@ pub fn extract_model_archive(
     let unpacked = (|| -> Result<PathBuf> {
         let file = File::open(artifact_path)
             .with_context(|| format!("open model archive {}", artifact_path.display()))?;
-        let decoder = bzip2::read::BzDecoder::new(BufReader::new(file));
-        let mut tarball = tar::Archive::new(decoder);
-        tarball
-            .unpack(&staging)
+        let decoder = automater_compress::bzip2::BzDecoder::new(BufReader::new(file));
+        unpack_tar(decoder, &staging)
             .with_context(|| format!("unpack model archive {}", artifact_path.display()))?;
         let root = resolve_extracted_model_root(&staging, archive);
         if let Some(missing) = archive_model_missing_requirement(&root, archive) {
@@ -458,6 +456,203 @@ pub fn extract_model_archive(
         fs::remove_dir_all(&replaced).ok();
     }
     Ok(())
+}
+
+/// Minimal zero-dependency POSIX ustar / GNU-LongName / PAX tar unpacker.
+///
+/// Extracts regular files and directories under `dest`, rejecting path traversal
+/// (`..`, absolute paths, or Windows prefixes).
+fn unpack_tar<R: Read>(mut reader: R, dest: &Path) -> io::Result<()> {
+    let mut header = [0u8; 512];
+    let mut pending_gnu_long_name: Option<String> = None;
+    let mut pending_pax_path: Option<String> = None;
+
+    loop {
+        if !read_tar_block(&mut reader, &mut header)? {
+            break;
+        }
+        // Two consecutive zero blocks mark end-of-archive; a single zero block
+        // is also treated as EOF once we see all zeros.
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let size = parse_tar_size(&header[124..136])?;
+        let typeflag = header[156];
+        let padded_size = (size + 511) & !511;
+        let pad_len = padded_size - size;
+
+        match typeflag {
+            b'L' => {
+                // GNU LongName: payload is the NUL-terminated path for the next entry.
+                let mut buf = vec![0u8; size as usize];
+                reader.read_exact(&mut buf)?;
+                skip_tar_bytes(&mut reader, pad_len)?;
+                let trimmed = buf
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&buf);
+                pending_gnu_long_name = Some(String::from_utf8_lossy(trimmed).into_owned());
+                continue;
+            }
+            b'x' => {
+                // PAX extended header for the next entry: `<len> <key>=<value>\n`.
+                let mut buf = vec![0u8; size as usize];
+                reader.read_exact(&mut buf)?;
+                skip_tar_bytes(&mut reader, pad_len)?;
+                if let Some(path) = parse_pax_path(&buf) {
+                    pending_pax_path = Some(path);
+                }
+                continue;
+            }
+            b'g' => {
+                // Global PAX header: skip payload.
+                skip_tar_bytes(&mut reader, padded_size)?;
+                continue;
+            }
+            _ => {}
+        }
+
+        let raw_path = pending_pax_path
+            .take()
+            .or_else(|| pending_gnu_long_name.take())
+            .unwrap_or_else(|| parse_ustar_path(&header));
+
+        let rel_path = sanitize_tar_rel_path(&raw_path)?;
+
+        match typeflag {
+            b'5' => {
+                if !rel_path.as_os_str().is_empty() {
+                    fs::create_dir_all(dest.join(&rel_path))?;
+                }
+                skip_tar_bytes(&mut reader, padded_size)?;
+            }
+            b'0' | 0 => {
+                if rel_path.as_os_str().is_empty() {
+                    skip_tar_bytes(&mut reader, padded_size)?;
+                    continue;
+                }
+                let target = dest.join(&rel_path);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&target)?;
+                let mut limited = reader.by_ref().take(size);
+                io::copy(&mut limited, &mut out)?;
+                skip_tar_bytes(&mut reader, pad_len)?;
+            }
+            _ => {
+                // Skip non-file/non-dir entries (symlinks, fifos, etc.).
+                skip_tar_bytes(&mut reader, padded_size)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn read_tar_block<R: Read>(reader: &mut R, buf: &mut [u8; 512]) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..])? {
+            0 if filled == 0 => return Ok(false),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated tar header block",
+                ))
+            }
+            n => filled += n,
+        }
+    }
+    Ok(true)
+}
+
+fn skip_tar_bytes<R: Read>(reader: &mut R, count: u64) -> io::Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut limited = reader.take(count);
+    let skipped = io::copy(&mut limited, &mut io::sink())?;
+    if skipped != count {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated tar entry payload",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tar_size(field: &[u8]) -> io::Result<u64> {
+    // GNU base-256 binary size (high bit set).
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        let mut val: u64 = 0;
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tar size overflow"))?
+                | (b as u64);
+        }
+        return Ok(val);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid tar size"))?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid octal tar size"))
+}
+
+fn parse_ustar_path(header: &[u8; 512]) -> String {
+    let name = c_str_bytes(&header[0..100]);
+    let prefix = c_str_bytes(&header[345..500]);
+    if prefix.is_empty() {
+        String::from_utf8_lossy(name).into_owned()
+    } else {
+        format!(
+            "{}/{}",
+            String::from_utf8_lossy(prefix),
+            String::from_utf8_lossy(name)
+        )
+    }
+}
+
+fn c_str_bytes(slice: &[u8]) -> &[u8] {
+    slice.split(|&b| b == 0).next().unwrap_or(slice)
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(data);
+    for line in text.lines() {
+        if let Some((_, kv)) = line.split_once(' ') {
+            if let Some(path) = kv.strip_prefix("path=") {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_tar_rel_path(raw: &str) -> io::Result<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let mut rel = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            std::path::Component::Normal(part) => rel.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsafe tar entry path: {raw}"),
+                ));
+            }
+        }
+    }
+    Ok(rel)
 }
 
 /// The directory inside the staging dir that actually holds the model: the
@@ -504,7 +699,9 @@ where
     F: FnMut(u64),
 {
     ensure_download_not_cancelled(cancel_flag)?;
-    let client = reqwest::Client::builder()
+    let client = automater_std::http::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .context("build voice model download HTTP client")?;
     let fallback = file
@@ -560,7 +757,7 @@ where
 }
 
 async fn download_model_file_once<F>(
-    client: &reqwest::Client,
+    client: &automater_std::http::Client,
     file: &VoiceModelCatalogFile,
     url: &str,
     partial_path: &Path,
@@ -574,13 +771,13 @@ where
     let mut request = client.get(url);
     if resume_from_bytes > 0 {
         request = request.header(
-            reqwest::header::RANGE,
+            automater_std::http::header::RANGE,
             format!("bytes={resume_from_bytes}-"),
         );
     }
-    let response = request
-        .send()
+    let response = automater_std::http::race_cancel(cancel_flag, request.send())
         .await
+        .ok_or_else(|| anyhow::anyhow!("Download cancelled."))?
         .with_context(|| format!("download voice model {} from {url}", file.name))?;
     if !response.status().is_success() {
         return Err(anyhow::anyhow!(
@@ -590,7 +787,7 @@ where
         ));
     }
     let range_resumed =
-        resume_from_bytes > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        resume_from_bytes > 0 && response.status() == automater_std::http::StatusCode::PARTIAL_CONTENT;
     let mut hash = Sha256::new();
     if range_resumed {
         hash_existing_partial(&mut hash, partial_path)?;
@@ -612,9 +809,9 @@ where
         on_chunk(0);
     }
     let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = automater_std::http::race_cancel(cancel_flag, response.chunk())
         .await
+        .ok_or_else(|| anyhow::anyhow!("Download cancelled."))?
         .with_context(|| format!("read voice model chunk {}", file.name))?
     {
         ensure_download_not_cancelled(cancel_flag)?;
@@ -629,7 +826,7 @@ where
     output
         .flush()
         .with_context(|| format!("flush model partial {}", partial_path.display()))?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 fn resumable_partial_len(partial_path: &Path, expected_size: u64) -> Result<u64> {
@@ -683,7 +880,7 @@ fn promote_complete_partial_if_valid(
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     hash_existing_partial(&mut hash, path)?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 fn hash_existing_partial(hash: &mut Sha256, partial_path: &Path) -> Result<()> {
@@ -767,7 +964,7 @@ fn write_download_lock(
             .and_then(|value| value.to_str())
             .unwrap_or("voice-model.download.lock")
     ));
-    fs::write(&temp_path, serde_json::to_vec_pretty(&lock)?)
+    fs::write(&temp_path, automater_json::to_vec_pretty(&lock)?)
         .with_context(|| format!("write temp download lock {}", temp_path.display()))?;
     fs::rename(&temp_path, lock_path).with_context(|| {
         format!(
@@ -815,7 +1012,7 @@ pub fn read_download_locks(
 }
 
 pub fn read_download_lock(path: &Path) -> Option<VoiceModelDownloadLock> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    automater_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 pub fn download_lock_status(
@@ -845,10 +1042,9 @@ pub fn download_lock_status(
 }
 
 pub fn is_download_lock_stale(lock: &VoiceModelDownloadLock) -> bool {
-    let Ok(heartbeat_at) = OffsetDateTime::parse(&lock.heartbeat_at, &Rfc3339) else {
+    let Ok(age_ms) = automater_std::time::age_millis_since_rfc3339(&lock.heartbeat_at) else {
         return true;
     };
-    let age_ms = (OffsetDateTime::now_utc() - heartbeat_at).whole_milliseconds();
     age_ms
         > i128::from(
             lock.stale_timeout_ms
@@ -857,15 +1053,13 @@ pub fn is_download_lock_stale(lock: &VoiceModelDownloadLock) -> bool {
 }
 
 fn now_rfc3339() -> Result<String> {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .context("format RFC3339 timestamp")
+    Ok(automater_std::time::now_rfc3339())
 }
 
 fn display_path(path: &Path) -> String {
-    // dunce strips Windows \\?\ verbatim prefixes (Tauri path APIs can return
+    // automater_std::path::simplified strips Windows \\?\ verbatim prefixes (Tauri path APIs can return
     // them canonicalized), so shown and engine-bound paths stay plain.
-    dunce::simplified(path).to_string_lossy().to_string()
+    automater_std::path::simplified(path).to_string_lossy().to_string()
 }
 
 #[cfg(test)]
@@ -913,6 +1107,48 @@ mod tests {
             seen_by_other[0].message.as_deref(),
             Some("Automater Mini is downloading parakeet-tdt-0.6b-v3 on this machine.")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn push_tar_entry(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len().min(100)].copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+        let size_octal = format!("{:011o}\0", payload.len());
+        header[124..136].copy_from_slice(size_octal.as_bytes());
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            out.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+    }
+
+    #[test]
+    fn unpack_tar_extracts_ustar_gnu_longname_and_rejects_traversal() {
+        let dir = temp_dir();
+        let mut archive = Vec::new();
+        push_tar_entry(&mut archive, "model/", b'5', b"");
+        push_tar_entry(&mut archive, "model/tokens.txt", b'0', b"a 0\nb 1\n");
+        let long_name = format!("model/{}/weights.bin", "nested_dir_segment".repeat(6));
+        push_tar_entry(&mut archive, "././@LongLink", b'L', long_name.as_bytes());
+        push_tar_entry(&mut archive, "truncated", b'0', b"bin-data");
+        archive.extend_from_slice(&[0u8; 1024]);
+
+        unpack_tar(archive.as_slice(), &dir).expect("unpack valid tar");
+        assert_eq!(
+            fs::read_to_string(dir.join("model/tokens.txt")).unwrap(),
+            "a 0\nb 1\n"
+        );
+        assert_eq!(fs::read(dir.join(&long_name)).unwrap(), b"bin-data");
+
+        let mut evil = Vec::new();
+        push_tar_entry(&mut evil, "../escape.txt", b'0', b"nope");
+        evil.extend_from_slice(&[0u8; 1024]);
+        assert!(unpack_tar(evil.as_slice(), &dir).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The dictation pill's style file, shared by the Windows pill
 //! ([`crate::native_hud`]) and each host's choice of what the dictation
 //! shortcut opens. Cross-platform: a host reads `surface` on every OS.
@@ -8,8 +9,8 @@ pub const HUD_STYLE_FILE: &str = "dictation-hud-style.json";
 
 /// What the dictation shortcut opens: `surface` in `HUD_STYLE_FILE`. Absent
 /// (every file written before this field) means the Voice mini-app.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, automater_json::JsonSerialize, automater_json::JsonDeserialize)]
+#[json(rename_all = "lowercase")]
 pub enum DictationSurface {
     #[default]
     Mini,

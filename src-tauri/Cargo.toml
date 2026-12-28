@@ -23,18 +23,18 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 automater-dictation = { path = "../crates/automater-dictation" }
+automater-hotkey = { path = "../crates/automater-hotkey" }
+automater-json = { path = "../crates/automater-json" }
 automater-local-index = { path = "../crates/automater-local-index" }
+automater-os-control = { path = "../crates/automater-os-control" }
+automater-overlay = { path = "../crates/automater-overlay" }
 automater-recall-bin = { path = "../crates/automater-recall-bin" }
+automater-std = { path = "../crates/automater-std", features = ["http"] }
 automater-voice-models = { path = "../crates/automater-voice-models" }
-# The worker's `pcm16` field (the version automater-voice uses).
-base64 = "0.22"
+automater-wingsuit-core = { path = "../crates/automater-wingsuit-core" }
 # Microphone capture (WASAPI, CoreAudio, ALSA), at Lite's version.
 cpal = "0.15"
-# The speak endpoint's token (the version the workspace already uses).
-getrandom = "0.2"
-open = "5.3.6"
 # Honest usage checks to each picked provider's own host.
-reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
@@ -47,18 +47,18 @@ tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 # A second launch shows the running window (no deep links).
 tauri-plugin-single-instance = "2.4.3"
-# RFC 3339 take times, and the time in Lite's endpoint file (already in the
-# tree through automater-dictation, with both features).
-time = { version = "0.3", features = ["formatting", "parsing"] }
-unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
 # The window in front at a hotkey press (where the take pastes), the quoted
 # login Run value, and the hotkey's key listener (low-level keyboard hook,
 # the shared check, the Start menu mask), and whether Lite's process runs, at
 # the workspace's version.
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 windows-core = "0.61"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The native window of the Control overlay, at Tauri's version.
+gtk = "0.18"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"

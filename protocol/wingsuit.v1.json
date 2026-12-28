@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://automater.ai/schemas/wingsuit.v1.json",
+  "title": "Automater Wingsuit Protocol v1",
+  "description": "Canonical target, command grammar, Boss-mode agent monitoring, safety gate, overlay, and telemetry contract shared across Automater Mini, Automater Lite, Automater Core, Cloud Computers, and Automater Surfaces.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "type", "id", "session", "ts", "data"],
+  "properties": {
+    "version": { "const": "wingsuit.v1" },
+    "type": { "$ref": "#/$defs/EventType" },
+    "id": { "type": "string", "minLength": 1 },
+    "session": { "type": "string", "minLength": 1 },
+    "ts": { "type": "number" },
+    "data": { "type": "object" }
+  },
+  "x-modes": ["dry-run", "background", "drive", "guide"],
+  "x-target-kinds": ["local-desktop", "ai-fleet", "cloud-computer", "automater-surface"],
+  "x-agent-dot-states": ["working", "waiting", "blocked", "done", "unread"],
+  "x-overlay-states": [
+    "idle",
+    "listening",
+    "thinking",
+    "working",
+    "guiding",
+    "confirming",
+    "paused",
+    "done",
+    "error"
+  ],
+  "x-draw-shapes": [
+    "box",
+    "circle",
+    "oval",
+    "arrow",
+    "line",
+    "highlight",
+    "underline",
+    "check",
+    "cross",
+    "badge",
+    "tag",
+    "step",
+    "callout",
+    "shade",
+    "dim",
+    "pen",
+    "marker",
+    "answer",
+    "clear"
+  ],
+  "x-safety-tiers": [
+    "tier0_guard",
+    "tier1_hard_deny",
+    "tier2_always_confirm",
+    "tier3_semantic_fast_path",
+    "tier4_decider_risk"
+  ],
+  "$defs": {
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "session.create",
+        "session.created",
+        "target.select",
+        "target.state",
+        "input.text.append",
+        "input.audio.end",
+        "frame.meta",
+        "tree.snapshot",
+        "commands.dispatch",
+        "commands.result",
+        "commands.nack",
+        "safety.started",
+        "safety.finished",
+        "confirm.request",
+        "confirm.reply",
+        "overlay.state",
+        "overlay.ink",
+        "overlay.ink.event",
+        "boss.dots.updated",
+        "boss.agent.action",
+        "boss.policy.set",
+        "say",
+        "task.updated",
+        "routines.set",
+        "notes.set",
+        "clocks.report",
+        "kill.escape",
+        "error"
+      ]
+    },
+    "ExecutionMode": {
+      "type": "string",
+      "enum": ["dry-run", "background", "drive", "guide"]
+    },
+    "TargetKind": {
+      "type": "string",
+      "enum": ["local-desktop", "ai-fleet", "cloud-computer", "automater-surface"]
+    },
+    "ControlOwner": {
+      "type": "string",
+      "enum": ["physical", "remote-human", "agent", "none"]
+    },
+    "AgentDotState": {
+      "type": "string",
+      "enum": ["working", "waiting", "blocked", "done", "unread"]
+    },
+    "SafetyVerdict": {
+      "type": "string",
+      "enum": ["allow", "confirm", "deny"]
+    },
+    "Rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "width": { "type": "integer", "minimum": 0 },
+        "height": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SemanticElement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["refId", "role", "label", "bounds", "enabled", "sensitive"],
+      "properties": {
+        "refId": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string" },
+        "label": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/Rect" },
+        "enabled": { "type": "boolean" },
+        "focused": { "type": "boolean" },
+        "sensitive": { "type": "boolean" },
+        "valuePreview": { "type": ["string", "null"] }
+      }
+    },
+    "AgentSessionDot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "provider", "title", "state", "updatedAtMs"],
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string" },
+        "title": { "type": "string" },
+        "workspace": { "type": ["string", "null"] },
+        "state": { "$ref": "#/$defs/AgentDotState" },
+        "prompt": { "type": ["string", "null"] },
+        "targetHost": { "type": ["string", "null"] },
+        "updatedAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SixClocks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observationMs", "transportMs", "inferenceMs", "dispatchMs", "appResponseMs", "feedbackMs"],
+      "properties": {
+        "observationMs": { "type": "number", "minimum": 0 },
+        "transportMs": { "type": "number", "minimum": 0 },
+        "inferenceMs": { "type": "number", "minimum": 0 },
+        "dispatchMs": { "type": "number", "minimum": 0 },
+        "appResponseMs": { "type": "number", "minimum": 0 },
+        "feedbackMs": { "type": "number", "minimum": 0 }
+      }
+    },
+    "ConfirmRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confirmId", "summary", "reason", "timeoutSecs", "settleMs", "anchor"],
+      "properties": {
+        "confirmId": { "type": "string" },
+        "summary": { "type": "string" },
+        "reason": { "type": "string" },
+        "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "settleMs": { "type": "integer", "minimum": 500 },
+        "anchor": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "integer" },
+            "y": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "RoutineStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["press-role", "type-word-ref", "boss-action", "surface-action", "planner-handoff"] },
+        "role": { "type": "string" },
+        "label": { "type": "string" },
+        "wordIndex": { "type": "integer", "minimum": 1 },
+        "hint": { "type": "string" }
+      }
+    },
+    "Routine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "targetApp", "steps"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "targetApp": { "type": "string", "minLength": 1 },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RoutineStep" }
+        }
+      }
+    }
+  }
+}

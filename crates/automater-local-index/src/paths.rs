@@ -2,7 +2,7 @@
 //! Cross-platform index/config paths and injectable environment lookup for
 //! deterministic testing without touching the host user's real home.
 
-use crate::types::IndexConfig;
+use crate::types::{IndexConfig, IndexError, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,35 +102,44 @@ impl IndexEnv {
     /// Root directory for `index.db` and `config.json`:
     /// `AUTOMATER_RECALL_DIR`, else `%LOCALAPPDATA%\automater-recall` on Windows,
     /// else `~/.automater-recall`.
-    pub fn default_data_dir(&self) -> PathBuf {
+    pub fn default_data_dir(&self) -> Result<PathBuf> {
         if let Some(override_dir) = self.var(RECALL_DIR_ENV) {
-            return PathBuf::from(override_dir);
+            let dir = PathBuf::from(override_dir);
+            let _ = crate::sqlite::validate_existing_recall_dir(&dir, INDEX_FILE_NAME)?;
+            return Ok(dir);
         }
         if self.is_windows {
-            if let Some(local) = &self.local_app_data {
-                return local.join(INDEX_DIR_NAME);
+            if let Some(local) = self
+                .local_app_data
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                return Ok(local.join(INDEX_DIR_NAME));
             }
         }
-        if let Some(home) = &self.home {
-            return home.join(DOT_INDEX_DIR_NAME);
+        if let Some(home) = self.home.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(home.join(DOT_INDEX_DIR_NAME));
         }
-        std::env::temp_dir().join(INDEX_DIR_NAME)
+        Err(IndexError::InvalidRequest(
+            "cannot determine recall index data directory: set AUTOMATER_RECALL_DIR, HOME, or LOCALAPPDATA"
+                .to_string(),
+        ))
     }
 
-    pub fn default_index_path(&self) -> PathBuf {
-        self.default_data_dir().join(INDEX_FILE_NAME)
+    pub fn default_index_path(&self) -> Result<PathBuf> {
+        Ok(self.default_data_dir()?.join(INDEX_FILE_NAME))
     }
 
-    pub fn default_config_path(&self) -> PathBuf {
-        self.default_data_dir().join(CONFIG_FILE_NAME)
+    pub fn default_config_path(&self) -> Result<PathBuf> {
+        Ok(self.default_data_dir()?.join(CONFIG_FILE_NAME))
     }
 }
 
-pub fn default_index_path() -> PathBuf {
+pub fn default_index_path() -> Result<PathBuf> {
     IndexEnv::from_process().default_index_path()
 }
 
-pub fn default_config_path() -> PathBuf {
+pub fn default_config_path() -> Result<PathBuf> {
     IndexEnv::from_process().default_config_path()
 }
 
@@ -145,5 +154,5 @@ pub fn load_config(path: &Path) -> IndexConfig {
     let Ok(raw) = fs::read_to_string(path) else {
         return IndexConfig::default();
     };
-    serde_json::from_str::<IndexConfig>(&raw).unwrap_or_default()
+    automater_json::from_str::<IndexConfig>(&raw).unwrap_or_default()
 }

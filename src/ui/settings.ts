@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The classic list, overview and compact menu share the same controls and preferences.
 
+import { SNIPPET_MAX_BYTES, utf8ByteLength } from '../bar-logic';
 import { DEFAULT_SETTINGS_VERSION, SETTINGS_VERSIONS, type MiniAccent, type MiniState, type SettingsVersion } from '../contracts/ipc';
 import { sharedAccentLabel, sharedLookState, sharedLookStatusLine, sharedLookSummary, sharedModeLabel, type MiniSharedLookState } from '../shared-look';
 import type { View } from './app';
@@ -237,6 +238,17 @@ function accentRow(state: MiniState): string {
     </div>`;
 }
 
+function lessProminentRow(state: MiniState): string {
+  const enabled = state.settings.lessProminent === true;
+  return `<div ${rowClass()}>
+      <div class="model-names">
+        <span class="setting-label">Less prominent design</span>
+        <span class="setting-note">Remove the bright border and softly fade the idle bar into the background until hovered.</span>
+      </div>
+      ${toggleSwitch('Less prominent design', enabled, 'toggle-less-prominent')}
+    </div>`;
+}
+
 /** The pill is a Windows surface; elsewhere the take shows in the window. */
 function pillRow(state: MiniState, last = false): string {
   if (state.platform !== 'windows') return '';
@@ -274,7 +286,7 @@ function coreLookRow(state: MiniState, last = false, marked = false): string {
   return `<div ${rowClass(last ? 'last' : undefined)}>
       <div class="model-names">
         <span class="setting-label">Follow this computer's look</span>
-        ${note(sharedLookStatusLine(follow, look), marked ? coreLookSemantics(follow, look) : undefined)}
+        ${note(sharedLookStatusLine(follow, look, state.official), marked ? coreLookSemantics(follow, look) : undefined)}
       </div>
       ${toggleSwitch("Follow this computer's look", follow, 'toggle-core-look')}
     </div>`;
@@ -382,7 +394,7 @@ function modelsStatus(state: MiniState, missingLabel = 'Not downloaded'): Status
 function usageStatus(state: MiniState): StatusLine {
   const picks = state.settings.usageProviders;
   if (picks.length === 0) {
-    return { value: 'Off', detail: 'Pick up to two providers for the strip and footer.', semantics: 'elective-off' };
+    return { value: 'Off', detail: 'Pick up to six providers for the strip and footer.', semantics: 'elective-off' };
   }
   const names = picks
     .map((id) => state.usage.readings.find((row) => row.provider === id)?.label
@@ -391,7 +403,11 @@ function usageStatus(state: MiniState): StatusLine {
     .join(' · ');
   const readings = state.usage.readings.filter((row) => picks.includes(row.provider));
   if (readings.some((row) => row.state === 'needs-lite')) {
-    return { value: names, detail: 'Needs Automater Lite for a provider.', semantics: 'attention' };
+    return {
+      value: names,
+      detail: state.official ? 'Needs Automater Lite for a provider.' : 'Needs a desktop companion for a provider.',
+      semantics: 'attention',
+    };
   }
   if (readings.some((row) => row.state === 'signin')) {
     return { value: names, detail: 'A provider needs a fresh sign-in.', semantics: 'attention' };
@@ -495,7 +511,7 @@ function overviewTiles(state: MiniState, view: View): string {
     ${tile('activity', { text: `${takes} take${takes === 1 ? '' : 's'}` }, { text: `${replies} spoken repl${replies === 1 ? 'y' : 'ies'} kept.` })}
     ${tile('usage', { text: usage.value, semantics: usage.semantics }, { text: usage.detail })}
     ${tile('updates', { text: autostart ? 'Starts at login' : 'Manual start', semantics: autostart ? 'healthy' : 'elective-off' }, { text: `${channel} · Mini v${state.version}` })}
-    ${tile('core', { text: look.status === 'report' ? 'Saved appearance report' : 'No confirmed report', semantics: look.status === 'report' ? 'reported' : 'unknown' }, { text: 'Managed in Desktop or Lite' })}
+    ${tile('core', { text: look.status === 'report' ? 'Saved appearance report' : 'No confirmed report', semantics: look.status === 'report' ? 'reported' : 'unknown' }, { text: state.official ? 'Managed in Desktop or Lite' : 'Managed in desktop settings' })}
     ${tile('apps', { text: `Mini ${state.version}` }, { text: 'Apps for this computer and phone' })}
   </div>`;
 }
@@ -523,7 +539,7 @@ function compactSettings(state: MiniState): string {
     <div class="compact-settings-rows">
       ${summaryButton('dictation', settings.hotkey, [{ text: dictation.value, semantics: dictation.semantics }], dictation.detail)}
       ${micRow(state)}
-      ${summaryButton('appearance', appearance, [], sharedLookStatusLine(settings.followCoreLook, look))}
+      ${summaryButton('appearance', appearance, [], sharedLookStatusLine(settings.followCoreLook, look, state.official))}
       ${autostartRow(state, 'Start at login')}
     </div>
     <button type="button" class="link-button compact-about" id="mini-open-updates" data-action="settings-section" data-value="updates">About &amp; updates</button>
@@ -536,13 +552,16 @@ function infoRow(label: string, detail: string, control = ''): string {
 }
 
 function appLink(destination: 'desktop' | 'lite' | 'mobile', label: string): string {
-  return `<button type="button" class="chip-button" data-action="destination" data-value="${destination}">${escapeHtml(label)} ↗</button>`;
+  return `<button type="button" class="chip-button" data-action="destination" data-value="${destination}" data-menu="more-apps">${escapeHtml(label)} ↗</button>`;
 }
 
 function appsDetail(state: MiniState): string {
   const report = sharedLookState();
-  const installed = infoRow('Automater Mini', `This app · v${state.version}`)
+  const installed = infoRow(state.official ? 'Automater Mini' : 'Mini (community build)', `This app · v${state.version}`)
     + (report.status === 'report' ? infoRow('Automater Core', 'Saved a shared look on this computer. Manage it from Core’s own settings.') : '');
+  if (!state.official) {
+    return settingsGroup('On this computer', installed);
+  }
   return settingsGroup('On this computer', installed)
     + settingsGroup('More Automater apps',
       infoRow('Automater Desktop', 'Workspace and tools for your computer.', appLink('desktop', 'View Desktop'))
@@ -550,18 +569,18 @@ function appsDetail(state: MiniState): string {
       + infoRow('Automater Mobile', 'For iOS and Android.', appLink('mobile', 'View availability')));
 }
 
-function coreDetail(): string {
+function coreDetail(official: boolean): string {
   const look = sharedLookState();
   const reading = look.status === 'report' ? sharedLookSummary(true, look).detail
     : look.status === 'invalid' ? 'The saved report could not be read.' : 'No shared appearance report on this computer.';
   return settingsGroup('Computer appearance', infoRow('Last saved by Core', reading))
-    + settingsGroup('Core services', infoRow('Service controls', 'Open Automater Desktop or Lite on this computer to manage Core.'));
+    + settingsGroup('Core services', infoRow('Service controls', official ? 'Open Automater Desktop or Lite on this computer to manage Core.' : 'Manage Core services from your desktop settings.'));
 }
 
 function ownershipRow(view: View): string {
   const { owner } = view.state;
   const current = owner.owner === 'this' ? 'Automater Mini' : owner.owner === 'foreign' ? owner.ownerLabel || 'Another app'
-    : owner.owner === 'ambiguous' ? 'More than one app' : 'No owner reported';
+    : owner.owner === 'ambiguous' ? 'More than one app' : owner.ownerLabel || 'No owner reported';
   let control = '';
   if (owner.canTakeOver) {
     control = view.confirmSettingsAction === 'take-over'
@@ -623,15 +642,15 @@ function detailContent(view: View, id: SettingsSection): string {
     case 'appearance': {
       const look = sharedLookState();
       const report = compact && !state.settings.followCoreLook && look.status === 'report'
-        ? note(sharedLookStatusLine(true, look)) : '';
+        ? note(sharedLookStatusLine(true, look, state.official)) : '';
       const usage = usageStatus(state);
       return settingsGroup('Color', accentRow(state))
         + settingsGroup('Computer appearance', coreLookRow(state, false, true) + report)
-        + settingsGroup('Window', navigationRow(state) + pillRow(state))
+        + settingsGroup('Window', navigationRow(state) + lessProminentRow(state) + pillRow(state))
         + (compact ? summaryButton('usage', usage.value, [], usage.detail, sectionTitle('usage', version)) : '');
     }
     case 'updates': return updateDetail(state);
-    case 'core': return coreDetail();
+    case 'core': return coreDetail(state.official);
     case 'apps': return appsDetail(state);
   }
 }
@@ -688,6 +707,7 @@ function legacy(state: MiniState, capturingHotkey: boolean): string {
     ${correctionRow(state)}
     ${navigationRow(state)}
     ${accentRow(state)}
+    ${lessProminentRow(state)}
     ${pillRow(state)}
     ${coreLookRow(state)}
     ${autostartRow(state)}
@@ -706,22 +726,29 @@ export function renderSettings(view: View): string {
 export function renderDictionary(view: View): string {
   const draft = view.dictionaryDraft;
   const editing = Boolean(draft?.id);
+  const isSnippet = draft?.kind === 'snippet';
   const disabled = view.dictionaryBusy ? ' disabled' : '';
-  const entries = view.state.dictionary.map(({ id, spoken, preferred, learned }) => `<article class="take dictionary-entry" data-render-key="${escapeHtml(id)}">
-    <div class="card-head"><strong>${escapeHtml(preferred)}</strong><span class="hint">${learned ? 'Learned' : 'Manual'}</span></div>
+  const entries = view.state.dictionary.map(({ id, spoken, preferred, learned, kind }) => `<article class="take dictionary-entry" data-render-key="${escapeHtml(id)}">
+    <div class="card-head"><strong>${escapeHtml(preferred)}</strong><span class="hint">${kind === 'snippet' ? 'Snippet' : learned ? 'Learned' : 'Manual'}</span></div>
     ${spoken ? `<span class="hint">From “${escapeHtml(spoken)}”</span>` : ''}
     <div class="button-row">
       <button type="button" class="link-button" aria-label="Edit ${escapeHtml(preferred)}" data-action="dictionary-edit" data-value="${escapeHtml(id)}"${disabled}>Edit</button>
       <button type="button" class="link-button" aria-label="Remove ${escapeHtml(preferred)}" data-action="dictionary-remove" data-value="${escapeHtml(id)}"${disabled}>Remove</button>
     </div>
   </article>`).join('');
+  const preferredValue = draft?.preferred ?? '';
+  const snippetBytes = isSnippet ? utf8ByteLength(preferredValue) : 0;
+  const preferredField = isSnippet
+    ? `<label for="dictionary-preferred">Snippet expansion <span class="hint" id="dictionary-snippet-bytes">${snippetBytes} / ${SNIPPET_MAX_BYTES} B</span></label>
+       <textarea id="dictionary-preferred" name="preferred" rows="2" required${disabled}>${escapeHtml(preferredValue)}</textarea>`
+    : `<label for="dictionary-preferred">Preferred spelling</label>
+       <input id="dictionary-preferred" name="preferred" value="${escapeHtml(preferredValue)}" required${disabled}>`;
   const form = `<form id="dictionary-form" class="card">
-      <label for="dictionary-preferred">Preferred spelling</label>
-      <input id="dictionary-preferred" name="preferred" value="${escapeHtml(draft?.preferred ?? '')}" required${disabled}>
-      <label for="dictionary-spoken">Spoken variant (optional)</label>
-      <input id="dictionary-spoken" name="spoken" value="${escapeHtml(draft?.spoken ?? '')}"${disabled}>
+      ${preferredField}
+      <label for="dictionary-spoken">${isSnippet ? 'Spoken trigger' : 'Spoken variant (optional)'}</label>
+      <input id="dictionary-spoken" name="spoken" value="${escapeHtml(draft?.spoken ?? '')}"${isSnippet ? ' required' : ''}${disabled}>
       <div class="button-row">
-        <button type="submit" class="chip-button"${disabled}>${editing ? 'Save term' : 'Add term'}</button>
+        <button type="submit" class="chip-button"${disabled}>${editing ? (isSnippet ? 'Save snippet' : 'Save term') : 'Add term'}</button>
         ${editing ? `<button type="button" class="link-button" data-action="dictionary-cancel"${disabled}>Cancel</button>` : ''}
       </div>
     </form>`;

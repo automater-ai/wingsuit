@@ -66,18 +66,44 @@ pub struct Session {
 }
 
 impl Session {
-    /// Set up the observer while final recognition is running. No transcript
-    /// is available until the verified paste is about to be dispatched.
+    /// Set up the observer while final recognition is running for a hotkey take
+    /// (destination already owns focus). For pill takes that must refocus from
+    /// Mini first, [`prepare_with_refocus`] defers observer preparation until
+    /// AFTER verified refocus inside [`PreparedPaste::deliver_with_learning`].
     pub fn prepare(
         &self,
         target: Option<Target>,
+        dictionary: &Arc<Dictionary>,
+        notify: &Notify,
+    ) -> PreparedPaste {
+        self.prepare_with_refocus(target, false, dictionary, notify)
+    }
+
+    pub fn prepare_with_refocus(
+        &self,
+        target: Option<Target>,
+        refocus_from_self: bool,
         _dictionary: &Arc<Dictionary>,
         _notify: &Notify,
     ) -> PreparedPaste {
         PreparedPaste {
             target,
+            refocus_from_self,
             #[cfg(windows)]
-            observer: native::prepare(self, target, _dictionary, _notify),
+            observer: if refocus_from_self {
+                None
+            } else {
+                native::prepare(self, target, _dictionary, _notify)
+            },
+            #[cfg(windows)]
+            deferred: refocus_from_self.then(|| DeferredObserver {
+                session: Session {
+                    learning: Arc::clone(&self.learning),
+                    number: self.number,
+                },
+                dictionary: Arc::clone(_dictionary),
+                notify: Arc::clone(_notify),
+            }),
         }
     }
 
@@ -93,22 +119,65 @@ impl Session {
     }
 }
 
+#[cfg(windows)]
+struct DeferredObserver {
+    session: Session,
+    dictionary: Arc<Dictionary>,
+    notify: Notify,
+}
+
 pub struct PreparedPaste {
     target: Option<Target>,
+    refocus_from_self: bool,
     #[cfg(windows)]
     observer: Option<native::Observer>,
+    #[cfg(windows)]
+    deferred: Option<DeferredObserver>,
 }
 
 impl PreparedPaste {
-    pub fn deliver(self, text: &str) -> bool {
-        #[cfg(windows)]
-        let report = self.observer.and_then(|observer| observer.begin_paste(text));
-        let pasted = paste::paste_take(self.target, text);
-        #[cfg(windows)]
-        if let Some(report) = report {
-            let _ = report.send(pasted);
+    /// Delivers `text` and arms correction learning ONLY when `allow_learning`
+    /// is true (no snippet expansion and no non-`Raw` Format Lens transformation).
+    /// For pill takes (`refocus_from_self == true`), refocuses first and arms
+    /// the UIA observer only after verified focus transfer.
+    pub fn deliver_with_learning(self, text: &str, allow_learning: bool) -> bool {
+        if self.refocus_from_self {
+            let Some(dest) = self.target.filter(|t| paste::is_target_live(*t)) else {
+                return false;
+            };
+            if !paste::refocus_if_self_foreground(dest) {
+                return false;
+            }
+            #[cfg(windows)]
+            let report = if allow_learning {
+                self.deferred
+                    .and_then(|d| native::prepare(&d.session, Some(dest), &d.dictionary, &d.notify))
+                    .and_then(|observer| observer.begin_paste(text))
+            } else {
+                None
+            };
+            let _ = allow_learning;
+            let pasted = paste::paste_take(Some(dest), text);
+            #[cfg(windows)]
+            if let Some(report) = report {
+                let _ = report.send(pasted);
+            }
+            pasted
+        } else {
+            #[cfg(windows)]
+            let report = if allow_learning {
+                self.observer.and_then(|observer| observer.begin_paste(text))
+            } else {
+                None
+            };
+            let _ = allow_learning;
+            let pasted = paste::paste_take(self.target, text);
+            #[cfg(windows)]
+            if let Some(report) = report {
+                let _ = report.send(pasted);
+            }
+            pasted
         }
-        pasted
     }
 }
 
@@ -157,7 +226,7 @@ mod native {
         thread,
         time::{Duration, Instant},
     };
-    use unicode_segmentation::UnicodeSegmentation;
+    use automater_std::grapheme::UnicodeSegmentation;
     use windows::{
         core::{implement, Ref, Result, BOOL},
         Win32::{

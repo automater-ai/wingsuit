@@ -136,10 +136,11 @@ export function sharedAccentLabel(id: string): string {
  * summary. Every branch says exactly what Mini is doing and never claims a
  * Core is running: a report is the last look Core saved, nothing more.
  */
-export function sharedLookStatusLine(follow: boolean, look: MiniSharedLookState): string {
+export function sharedLookStatusLine(follow: boolean, look: MiniSharedLookState, official = true): string {
   if (!follow) return "Off. Mini keeps its own dark look.";
   if (look.status === 'report') {
-    return `Last look saved by Core · ${sharedModeLabel(look.mode)} · ${sharedAccentLabel(look.accent)}. Change it in Desktop or Lite.`;
+    const editor = official ? 'Change it in Desktop or Lite.' : 'Change it in desktop settings.';
+    return `Last look saved by Core · ${sharedModeLabel(look.mode)} · ${sharedAccentLabel(look.accent)}. ${editor}`;
   }
   if (look.status === 'invalid') {
     return 'On, but the Core look saved on this computer is unreadable. Mini keeps its own dark look.';

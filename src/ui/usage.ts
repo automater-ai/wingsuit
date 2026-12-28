@@ -4,12 +4,25 @@
 import type { MiniState, MiniUsage, UsageProviderId, UsageReading, UsageWindow } from '../contracts/ipc';
 import { escapeHtml, relativeTime, settingsGroup } from './parts';
 
-const PROVIDERS: { id: UsageProviderId; name: string; app: string }[] = [
-  { id: 'claude', name: 'Claude Code', app: 'Claude Code' },
-  { id: 'codex', name: 'Codex', app: 'Codex' },
-  { id: 'kimi', name: 'Kimi Code', app: 'Kimi Code' },
-  { id: 'zai', name: 'Z.ai GLM', app: 'Z.ai GLM' },
+/** How many providers a person can pick. The host keeps the same limit (`MAX_USAGE_PROVIDERS` in usage.rs). */
+export const MAX_USAGE_PICKS = 6;
+
+/** Every provider a person can pick, in the order the strip draws its rings. */
+export const USAGE_PROVIDERS: readonly { id: UsageProviderId; label: string; name: string; app: string }[] = [
+  { id: 'claude', label: 'Claude', name: 'Claude Code', app: 'Claude Code' },
+  { id: 'codex', label: 'Codex', name: 'Codex', app: 'Codex' },
+  { id: 'kimi', label: 'Kimi', name: 'Kimi Code', app: 'Kimi Code' },
+  { id: 'grok', label: 'Grok', name: 'Grok', app: 'Grok' },
+  { id: 'grok-bot', label: 'Grok Bot', name: 'Grok Bot', app: 'Grok Bot' },
+  { id: 'antigravity', label: 'Antigravity', name: 'Antigravity', app: 'Antigravity' },
+  { id: 'zai', label: 'Z.ai', name: 'Z.ai GLM', app: 'Z.ai GLM' },
 ];
+
+/** The picks after a tap on one provider: off if it was on, otherwise added while there is room. */
+export function toggleUsagePick(picks: readonly UsageProviderId[], id: UsageProviderId): UsageProviderId[] {
+  if (picks.includes(id)) return picks.filter((pick) => pick !== id);
+  return picks.length < MAX_USAGE_PICKS ? [...picks, id] : [...picks];
+}
 
 const TONE_COLOR = {
   // The low tone follows the accent (`.usage-ring-svg` in styles.css).
@@ -33,8 +46,8 @@ export function fullerWindow(windows: UsageWindow[]): UsageWindow | undefined {
   return windows.reduce((best, window) => (window.usedPercent > best.usedPercent ? window : best));
 }
 
-function meta(id: UsageProviderId): (typeof PROVIDERS)[number] {
-  return PROVIDERS.find((row) => row.id === id) ?? { id, name: id, app: id };
+function meta(id: UsageProviderId): (typeof USAGE_PROVIDERS)[number] {
+  return USAGE_PROVIDERS.find((row) => row.id === id) ?? { id, label: id, name: id, app: id };
 }
 
 function shortName(reading: UsageReading): string {
@@ -67,13 +80,13 @@ function resetLine(resetsAt: string | null, now: number): string {
   return `resets ${date.toLocaleDateString([], { weekday: 'short' })}`;
 }
 
-function sourceLine(reading: UsageReading, now: number): string {
-  if (reading.source === 'lite') return 'from Automater Lite';
+function sourceLine(reading: UsageReading, now: number, official = true): string {
+  if (reading.source === 'lite') return official ? 'from Automater Lite' : 'Shared cache';
   const ago = reading.checkedAt ? relativeTime(reading.checkedAt, now) : '';
   return ago ? `checked by Mini · ${ago}` : 'checked by Mini';
 }
 
-export function usagePopover(reading: UsageReading, now: number): string {
+export function usagePopover(reading: UsageReading, now: number, official = true): string {
   const primary = fullerWindow(reading.windows);
   const other = reading.windows.find((window) => window !== primary);
   const name = shortName(reading);
@@ -90,7 +103,7 @@ export function usagePopover(reading: UsageReading, now: number): string {
     ? `<div class="usage-pop-row"><span>${escapeHtml(`Sign in again in ${meta(reading.provider).app}`)}</span></div>`
     : '';
   const needs = reading.state === 'needs-lite'
-    ? '<div class="usage-pop-row"><span>Needs Automater Lite</span></div>'
+    ? `<div class="usage-pop-row"><span>${official ? 'Needs Automater Lite' : 'Needs desktop companion'}</span></div>`
     : '';
   const unavailable = reading.state === 'unavailable'
     ? '<div class="usage-pop-row"><span>Not available on this Mac yet</span></div>'
@@ -101,18 +114,23 @@ export function usagePopover(reading: UsageReading, now: number): string {
       ${reset ? `<div class="usage-pop-row muted"><span>${escapeHtml(reset)}</span></div>` : ''}
       ${otherBlock}`
     : '';
+  const liteRow = official
+    ? '<button type="button" class="usage-pop-link" data-action="destination" data-value="lite" data-menu="usage-popover">See every provider in Automater Lite <span aria-hidden="true">↗</span></button>'
+    : '';
   return `<div class="usage-pop" role="dialog" aria-label="${escapeHtml(name)} usage">
-      <div class="usage-pop-head"><b>${escapeHtml(name)}</b><span class="muted">${escapeHtml(sourceLine(reading, now))}</span></div>
+      <div class="usage-pop-head"><b>${escapeHtml(name)}</b><span class="muted">${escapeHtml(sourceLine(reading, now, official))}</span></div>
       ${signin}${needs}${unavailable}${stale}${numbers}
       <button type="button" class="usage-pop-link" data-action="show-usage">Usage on the strip</button>
-      <button type="button" class="usage-pop-link" data-action="destination" data-value="lite">See every provider in Automater Lite <span aria-hidden="true">↗</span></button>
+      ${liteRow}
     </div>`;
 }
 
-function ringButton(reading: UsageReading): string {
+function ringButton(reading: UsageReading, official = true): string {
   const name = shortName(reading);
   if (reading.state === 'needs-lite') {
-    return `<button type="button" class="usage-ring needs" aria-label="${escapeHtml(name)} usage needs Automater Lite" data-action="usage-ring" data-value="${escapeHtml(reading.provider)}">${ringSvg(0, 'blue', true)}<span class="usage-ring-label">${escapeHtml(name)}</span><span class="usage-ring-pct muted">Lite</span></button>`;
+    const label = official ? `${name} usage needs Automater Lite` : `${name} usage needs desktop companion`;
+    const tag = official ? 'Lite' : '—';
+    return `<button type="button" class="usage-ring needs" aria-label="${escapeHtml(label)}" data-action="usage-ring" data-value="${escapeHtml(reading.provider)}">${ringSvg(0, 'blue', true)}<span class="usage-ring-label">${escapeHtml(name)}</span><span class="usage-ring-pct muted">${tag}</span></button>`;
   }
   if (reading.state === 'signin') {
     return `<button type="button" class="usage-ring" aria-label="${escapeHtml(`Sign in again in ${meta(reading.provider).app}`)}" data-action="usage-ring" data-value="${escapeHtml(reading.provider)}">${ringSvg(0, 'blue', true)}<span class="usage-ring-label">${escapeHtml(name)}</span><span class="usage-ring-pct muted">In</span></button>`;
@@ -147,25 +165,28 @@ function ringsFor(usage: MiniUsage, picks: UsageProviderId[]): UsageReading[] {
 
 /** The strip and footer show the same readings and availability states. */
 export function stripUsage(state: MiniState): string {
-  return ringsFor(state.usage, state.settings.usageProviders).map(ringButton).join('');
+  return ringsFor(state.usage, state.settings.usageProviders)
+    .map((reading) => ringButton(reading, state.official))
+    .join('');
 }
 
-/** Right side of the footer: the word count, then up to two rings or Show usage. */
+/** Right side of the footer: the word count, then a ring per pick or Show usage. */
 export function usageFooter(
   usage: MiniUsage,
   picks: UsageProviderId[],
   wordsHtml: string,
   popover: UsageProviderId | undefined,
   now: number,
+  official = true,
 ): string {
   if (picks.length === 0) {
     return `<span class="usage-end">${wordsHtml}<button type="button" class="chip-button usage-show" data-action="show-usage">Show usage</button></span>`;
   }
   const trimmed = wordsHtml.replace(' dictated', '');
   const readings = ringsFor(usage, picks);
-  const items = readings.map(ringButton).join('');
+  const items = readings.map((reading) => ringButton(reading, official)).join('');
   const open = readings.find((reading) => reading.provider === popover);
-  const pop = open ? usagePopover(open, now) : '';
+  const pop = open ? usagePopover(open, now, official) : '';
   return `<span class="usage-end">${trimmed}<span class="usage-rings">${items}</span></span>${pop}`;
 }
 
@@ -173,6 +194,11 @@ function rowNote(id: UsageProviderId, state: MiniState, picked: boolean): string
   const available = state.usage.available.find((row) => row.provider === id);
   const reading = state.usage.readings.find((row) => row.provider === id);
   if (reading?.state === 'needs-lite' || available?.needsLite) {
+    if (!state.official) {
+      return id === 'claude'
+        ? 'Claude only answers its own app. Usage comes from a desktop companion.'
+        : 'This provider only answers its own app. Usage comes from a desktop companion.';
+    }
     return id === 'claude'
       ? 'Claude only answers its own app. Usage comes from Automater Lite.'
       : 'This provider only answers its own app. Usage comes from Automater Lite.';
@@ -189,7 +215,7 @@ function rowNote(id: UsageProviderId, state: MiniState, picked: boolean): string
   if (!available) {
     return picked ? `Sign in again in ${meta(id).app}` : 'Not signed in on this computer.';
   }
-  if (!picked) return 'Signed in · pick up to 2. Lite shows them all.';
+  if (!picked) return `Signed in · pick up to ${MAX_USAGE_PICKS}.${state.official ? ' Lite shows them all.' : ''}`;
   const primary = reading ? fullerWindow(reading.windows) : undefined;
   const window = primary ? `${primary.label.toLowerCase()} limit` : 'plan limits';
   return `Signed in on this computer · ${window}`;
@@ -203,9 +229,11 @@ function providerRow(id: UsageProviderId, state: MiniState): string {
   const available = state.usage.available.find((row) => row.provider === id);
   const needsLite = reading?.state === 'needs-lite' || Boolean(available?.needsLite);
   const unavailable = reading?.state === 'unavailable';
-  const locked = picks.length >= 2;
+  const locked = picks.length >= MAX_USAGE_PICKS;
   const disabled = (!picked && locked) || (!picked && (needsLite || unavailable));
-  const badge = needsLite ? ' <span class="usage-badge">Needs Lite</span>' : '';
+  const badge = needsLite
+    ? (state.official ? ' <span class="usage-badge">Needs Lite</span>' : ' <span class="usage-badge">Needs desktop companion</span>')
+    : '';
   const primary = reading && (reading.state === 'ok' || reading.state === 'error') ? fullerWindow(reading.windows) : undefined;
   const ring = primary
     ? `<span class="usage-row-ring">${ringSvg(primary.usedPercent, usageTone(primary.usedPercent))}<b>${displayPercent(primary.usedPercent)}%</b></span>`
@@ -227,14 +255,21 @@ function numbersSource(readings: UsageReading[]): 'lite' | 'mini' | 'mixed' | 'n
 }
 
 export function usageSettings(state: MiniState): string {
-  const rows = PROVIDERS.map((row) => providerRow(row.id, state)).join('');
+  const rows = USAGE_PROVIDERS.map((row) => providerRow(row.id, state)).join('');
   const kind = numbersSource(state.usage.readings);
   const source = kind === 'lite'
-    ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Numbers from Automater Lite</span><span class="setting-note">Lite’s latest readings. Mini makes no requests of its own.</span></div></div>'
+    ? (state.official
+      ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Numbers from Automater Lite</span><span class="setting-note">Lite’s latest readings. Mini makes no requests of its own.</span></div></div>'
+      : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache</span><span class="setting-note">Read from the shared local cache. Mini makes no requests of its own.</span></div></div>')
     : kind === 'mixed'
-      ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Lite and Mini</span><span class="setting-note">Lite had a fresh reading for some picks; Mini checked the rest.</span></div></div>'
+      ? (state.official
+        ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Lite and Mini</span><span class="setting-note">Lite had a fresh reading for some picks; Mini checked the rest.</span></div></div>'
+        : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache and Mini</span><span class="setting-note">The shared cache had a fresh reading for some picks; Mini checked the rest.</span></div></div>')
       : '<div class="setting-row"><div class="model-names"><span class="setting-label">Checked by Mini</span><span class="setting-note">Every 10 minutes, using the sign-in already on this computer. Mini asks only the provider. Nothing goes to Automater.</span></div></div>';
-  return settingsGroup('Show in the strip and footer (2 max)', rows)
+  const upgradeGroup = state.official
+    ? settingsGroup('Every provider', '<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Shows usage for every AI tool you use, with alerts before a limit.</span></div><button type="button" class="chip-button" data-action="destination" data-value="lite" data-menu="usage">Get Lite ↗</button></div>')
+    : '';
+  return settingsGroup(`Show in the strip and footer (up to ${MAX_USAGE_PICKS})`, rows)
     + settingsGroup('Where the numbers come from', source)
-    + settingsGroup('Every provider', '<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Shows usage for every AI tool you use, with alerts before a limit.</span></div><button type="button" class="chip-button" data-action="destination" data-value="lite">Get Lite ↗</button></div>');
+    + upgradeGroup;
 }

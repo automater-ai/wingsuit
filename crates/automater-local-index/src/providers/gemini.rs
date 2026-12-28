@@ -6,7 +6,7 @@
 use crate::discover::iso_from_millis;
 use crate::providers::{file_stem, finalize_session, read_source_text, strip_scaffolding};
 use crate::types::{IndexedMessage, ParsedSession, ProviderId, Role, SourceFile};
-use serde_json::{Map, Value};
+use automater_json::{Map, Value};
 
 fn flatten_text(value: &Value, depth: usize) -> String {
     if depth > 16 {
@@ -70,7 +70,7 @@ fn parse_append_only_jsonl(raw: &str) -> Option<Value> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(Value::Object(obj)) = automater_json::from_str::<Value>(trimmed) else {
             continue;
         };
         if let Some(Value::Object(patch)) = obj.get("$set") {
@@ -93,7 +93,7 @@ fn parse_append_only_jsonl(raw: &str) -> Option<Value> {
 
 pub fn parse(file: &SourceFile) -> Option<ParsedSession> {
     let raw = read_source_text(file)?;
-    let root = serde_json::from_str::<Value>(&raw)
+    let root = automater_json::from_str::<Value>(&raw)
         .ok()
         .or_else(|| parse_append_only_jsonl(&raw))?;
 

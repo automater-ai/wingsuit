@@ -3,7 +3,7 @@
 // the tests. Values are the comp's; sizes are the model catalog's.
 
 import { DEFAULT_SETTINGS_VERSION, isSettingsVersion, type SettingsVersion } from './contracts/ipc';
-import type { AgentLine, ChatSearchHit, ChatSessionDetail, ChatsSummary, MiniState, MiniUsage, ModelFileState, Settings, Take, UsageProviderId, UsageReading } from './contracts/ipc';
+import type { ActiveAppContext, AgentLine, ChatSearchHit, ChatSessionDetail, ChatsSummary, JevDecision, MiniState, MiniUsage, ModelFileState, ModelSpeedRow, Settings, Take, TakeLatency, TickerNewsItem, UsageProviderId, UsageReading, VoiceLens, WingsuitReceipt, WingsuitState } from './contracts/ipc';
 import type { Tab } from './ui/app';
 import type { ChatsViewState } from './ui/chats';
 import { DEFAULT_PALETTE_ACTIONS, type PaletteState } from './ui/palette';
@@ -44,11 +44,111 @@ const TEXTS = [
 const MINUTES = [12, 34, 60, 120, 180];
 const TAKES = TEXTS.map((text, index) => take(`take-${index + 1}`, text, MINUTES[index]));
 
+export const SAMPLE_ACTIVE_APPS: Record<'vscode' | 'slack' | 'browser' | 'terminal', ActiveAppContext> = {
+  vscode: {
+    process: 'Code.exe',
+    label: 'VS Code',
+    suggestedLens: 'code',
+    quickAction: '⚡ Explain error',
+    quickPrompt: 'Explain the highlighted error in VS Code and suggest a fix.',
+  },
+  slack: {
+    process: 'slack.exe',
+    label: 'Slack',
+    suggestedLens: 'clean',
+    quickAction: '✦ Draft reply',
+    quickPrompt: 'Draft a crisp, helpful reply to the visible Slack thread.',
+  },
+  browser: {
+    process: 'chrome.exe',
+    label: 'Browser',
+    suggestedLens: 'bullets',
+    quickAction: '✦ Summarize tab',
+    quickPrompt: 'Summarize the key takeaways from the active browser tab.',
+  },
+  terminal: {
+    process: 'WindowsTerminal.exe',
+    label: 'Terminal',
+    suggestedLens: 'code',
+    quickAction: '⚡ Diagnose failure',
+    quickPrompt: 'Diagnose the latest command error visible in the terminal.',
+  },
+};
+
+export const SAMPLE_SNIPPET_TAKE: Take = {
+  id: 'take-snippet-1',
+  text: 'https://cal.com/alex/30m',
+  rawText: 'my booking link',
+  dictionaryText: 'https://cal.com/alex/30m',
+  snippetTriggered: 'my booking link',
+  lens: 'raw',
+  at: ago(1),
+  engine: 'local',
+  model: 'parakeet-tdt-0.6b-v3',
+  inserted: true,
+};
+
+export const SAMPLE_RECENT_TAKES: Take[] = TAKES.slice(0, 5);
+
+export const SAMPLE_APP_VOICE_PROFILES: Record<string, VoiceLens> = {
+  slack: 'clean',
+  windowsterminal: 'code',
+};
+
+export const SAMPLE_TAKE_LATENCY: TakeLatency = {
+  micOpenMs: 28,
+  firstPartialMs: 145,
+  transcribeMs: 210,
+  pasteMs: 29,
+  totalMs: 412,
+  coldModel: false,
+  hint: null,
+};
+
+export const SAMPLE_JEV_DECISION: JevDecision = {
+  seat: 'router',
+  verdict: 'local-fast',
+  confidence: 0.96,
+  latencyMs: 94,
+  atMs: FIXTURE_NOW - 90_000,
+};
+
+export const SAMPLE_WINGSUIT_RECEIPTS: WingsuitReceipt[] = [
+  {
+    id: 'rcpt-1',
+    summary: 'Scrolled down in VS Code',
+    targetApp: 'VS Code',
+    atMs: FIXTURE_NOW - 2 * 60_000,
+    reversible: true,
+    route: 'local-fast',
+  },
+  {
+    id: 'rcpt-2',
+    summary: 'Routed check to payments-api',
+    targetApp: 'Terminal',
+    atMs: FIXTURE_NOW - 8 * 60_000,
+    reversible: false,
+    route: 'jev-router',
+    jevLatencyMs: 94,
+  },
+  {
+    id: 'rcpt-3',
+    summary: 'Blocked destructive git reset',
+    targetApp: 'Terminal',
+    atMs: FIXTURE_NOW - 14 * 60_000,
+    reversible: false,
+    route: 'planner',
+    jevLatencyMs: 88,
+    jevVetoed: true,
+  },
+];
+
 const SETTINGS: Settings = {
   settingsVersion: DEFAULT_SETTINGS_VERSION,
   navigationStyle: 'labels',
   hotkey: 'Ctrl+Alt+Shift+Space',
   hotkeyMode: 'toggle',
+  alwaysOwnShortcut: false,
   micDeviceId: null,
   modelsDir: null,
   engineProvider: 'auto',
@@ -59,10 +159,19 @@ const SETTINGS: Settings = {
   correctionLearning: true,
   followCoreLook: false,
   accent: 'mint',
+  lessProminent: false,
+  hideLitePreview: false,
+  voiceLens: 'raw',
+  appContextEnabled: true,
+  appVoiceProfiles: SAMPLE_APP_VOICE_PROFILES,
+  jevEnabled: false,
   talkBackEnabled: false,
   talkBackVoice: 'af_heart',
   talkBackProjects: [],
   usageProviders: [],
+  audioAlerts: true,
+  autoExpandWorking: true,
+  summaryReceiver: 'auto',
 };
 
 const EMPTY_USAGE: MiniUsage = { available: [], readings: [], liteRunning: false };
@@ -154,6 +263,86 @@ const SAMPLE_CHATS_SUMMARY: ChatsSummary = {
   incompleteCount: 0,
 };
 
+const SAMPLE_WINGSUIT: WingsuitState = {
+  protocol: 'wingsuit.v1',
+  mode: 'background',
+  targetScope: 'screen',
+  privateApp: null,
+  providerSpec: 'fake:demo',
+  providerLabel: 'Offline Demo',
+  egressRecipient: 'Local device only (zero network egress)',
+  localOnly: true,
+  disclosureAccepted: true,
+  livePhase: 'off',
+  owner: 'this-app',
+  ownerLabel: 'Automater Mini',
+  canTakeOver: false,
+  detectedClis: { claude: true, codex: true, ollama: true },
+  attentionAgents: 1,
+  bossDots: [
+    {
+      sessionId: 'claude-payments',
+      provider: 'claude',
+      title: 'payments-api',
+      workspace: 'payments-api',
+      state: 'waiting',
+      prompt: 'Allow cargo test?',
+      targetHost: null,
+      updatedAtMs: FIXTURE_NOW - 45_000,
+    },
+    {
+      sessionId: 'codex-frontend',
+      provider: 'codex',
+      title: 'shop-frontend',
+      workspace: 'shop-frontend',
+      state: 'working',
+      prompt: 'Running vite build',
+      targetHost: null,
+      updatedAtMs: FIXTURE_NOW - 12_000,
+    },
+  ],
+  supervisorPolicy: 'notify-and-ask',
+  recentTasks: [
+    {
+      id: 'ws-2',
+      utterance: 'scroll down',
+      mode: 'background',
+      usedInstant: true,
+      usedRoutine: null,
+      stepCount: 1,
+      totalMs: 0.4,
+      answer: null,
+      awaitingConfirm: null,
+      completed: true,
+      createdAtMs: FIXTURE_NOW - 2 * 60_000,
+      reversible: true,
+    },
+    {
+      id: 'ws-1',
+      utterance: 'check Claude sessions',
+      mode: 'guide',
+      usedInstant: false,
+      usedRoutine: null,
+      stepCount: 1,
+      totalMs: 14,
+      answer: '1 session waiting: claude · payments-api asks "Allow cargo test?"',
+      awaitingConfirm: null,
+      completed: true,
+      createdAtMs: FIXTURE_NOW - 8 * 60_000,
+      reversible: false,
+    },
+  ],
+  routines: [],
+  undoDepth: 1,
+  receipts: SAMPLE_WINGSUIT_RECEIPTS,
+  hasJevKey: false,
+  jevEnabled: false,
+  jevModel: 'jev-1.16.0',
+  jevLastDecision: SAMPLE_JEV_DECISION,
+  ready: true,
+  readinessProblems: [],
+};
+
 function usageReading(provider: UsageProviderId, label: string, windows: UsageReading['windows'], extra: Partial<UsageReading> = {}): UsageReading {
   return {
     provider, label, source: 'mini', state: 'ok', windows,
@@ -182,6 +371,181 @@ const USAGE_TWO: MiniUsage = {
     ]),
   ],
   liteRunning: false,
+};
+
+export const SAMPLE_V13_USAGE: MiniUsage = {
+  available: [
+    ...SIGNED_IN,
+    { provider: 'grok', label: 'Grok', signedIn: true, needsLite: false },
+    { provider: 'grok-bot', label: 'Grok Bot', signedIn: true, needsLite: false },
+    { provider: 'antigravity', label: 'Antigravity', signedIn: true, needsLite: false },
+  ],
+  readings: [
+    usageReading('claude', 'Claude', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 22, resetsAt: '2026-11-11T17:14:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 32, resetsAt: '2026-11-13T02:00:00Z' },
+      { id: 'opus_weekly', label: 'Opus weekly', usedPercent: 8, resetsAt: '2026-11-13T02:00:00Z' },
+    ], { source: 'lite', plan: 'Max 20x', emailMasked: 'r***@automater.ai' }),
+    usageReading('codex', 'Codex', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 18, resetsAt: '2026-11-11T18:30:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 14, resetsAt: '2026-11-16T00:00:00Z' },
+    ], { source: 'lite', plan: 'Pro', emailMasked: 'r***@automater.ai' }),
+    usageReading('kimi', 'Kimi', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 46, resetsAt: '2026-11-11T19:00:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 39, resetsAt: '2026-11-16T00:00:00Z' },
+    ], { source: 'lite', plan: 'Code Plus', emailMasked: 'r***@automater.ai' }),
+    usageReading('grok', 'Grok', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 9, resetsAt: '2026-11-11T19:45:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 12, resetsAt: '2026-11-16T00:00:00Z' },
+    ], { source: 'lite', plan: 'SuperGrok', emailMasked: 'r***@automater.ai' }),
+    usageReading('grok-bot', 'Grok Bot', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 62, resetsAt: '2026-11-11T16:40:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 58, resetsAt: '2026-11-16T00:00:00Z' },
+    ], { source: 'lite', plan: 'Fleet Bot', emailMasked: 'ops***@automater.ai' }),
+    usageReading('antigravity', 'Antigravity', [
+      { id: 'five_hour', label: '5-hour session', usedPercent: 24, resetsAt: '2026-11-11T18:10:00Z' },
+      { id: 'weekly', label: '7-day weekly', usedPercent: 19, resetsAt: '2026-11-16T00:00:00Z' },
+    ], { source: 'lite', plan: 'Ultra', emailMasked: 'r***@automater.ai' }),
+  ],
+  liteRunning: true,
+};
+
+function speedHist(vals: number[]): { atMs: number; tokensPerSecond: number }[] {
+  return vals.map((tokensPerSecond, i) => ({
+    atMs: FIXTURE_NOW - (vals.length - 1 - i) * 3_600_000,
+    tokensPerSecond,
+  }));
+}
+
+export const SAMPLE_V13_SPEEDS: ModelSpeedRow[] = [
+  {
+    provider: 'Antigravity',
+    usageProviderId: 'antigravity',
+    model: 'gemini-3-pro',
+    firstTokenMs: 420,
+    tokensPerSecond: 142,
+    measuredAtMs: FIXTURE_NOW - 120_000,
+    samples: 48,
+    source: 'live',
+    history: speedHist([112, 121, 129, 136, 142]),
+  },
+  {
+    provider: 'Codex',
+    usageProviderId: 'codex',
+    model: 'gpt-5.4-codex',
+    firstTokenMs: 510,
+    tokensPerSecond: 118,
+    measuredAtMs: FIXTURE_NOW - 180_000,
+    samples: 34,
+    source: 'live',
+    history: speedHist([92, 106, 102, 113, 118]),
+  },
+  {
+    provider: 'Grok',
+    usageProviderId: 'grok',
+    model: 'grok-4',
+    firstTokenMs: 480,
+    tokensPerSecond: 104,
+    measuredAtMs: FIXTURE_NOW - 240_000,
+    samples: 29,
+    source: 'live',
+    history: speedHist([88, 96, 95, 101, 104]),
+  },
+  {
+    provider: 'Grok Bot',
+    usageProviderId: 'grok-bot',
+    model: 'grok-bot-fast',
+    firstTokenMs: 540,
+    tokensPerSecond: 98,
+    measuredAtMs: FIXTURE_NOW - 300_000,
+    samples: 22,
+    source: 'live',
+    history: speedHist([96, 92, 86, 95, 98]),
+  },
+  {
+    provider: 'Claude',
+    usageProviderId: 'claude',
+    model: 'claude-sonnet-4.6',
+    firstTokenMs: 600,
+    tokensPerSecond: 94,
+    measuredAtMs: FIXTURE_NOW - 90_000,
+    samples: 41,
+    source: 'live',
+    history: speedHist([86, 82, 91, 89, 94]),
+  },
+  {
+    provider: 'Kimi',
+    usageProviderId: 'kimi',
+    model: 'kimi-k2.5',
+    firstTokenMs: 690,
+    tokensPerSecond: 86,
+    measuredAtMs: FIXTURE_NOW - 360_000,
+    samples: 19,
+    source: 'live',
+    history: speedHist([74, 79, 83, 81, 86]),
+  },
+];
+
+export const SAMPLE_V13_NEWS: TickerNewsItem[] = [
+  {
+    title: 'OpenAI ships Realtime 2.1 low-latency voice API with tool streaming',
+    source: 'OpenAI',
+    url: 'https://openai.com',
+    ageLabel: '12m ago',
+  },
+  {
+    title: 'Claude Code adds faster parallel subagent diff verification',
+    source: 'Anthropic',
+    url: 'https://anthropic.com',
+    ageLabel: '48m ago',
+  },
+  {
+    title: 'Gemini Live Duplex brings sub-250ms barge-in screen awareness',
+    source: 'Google DeepMind',
+    url: 'https://deepmind.google',
+    ageLabel: '2h ago',
+  },
+];
+
+export const SAMPLE_V13_WINGSUIT: WingsuitState = {
+  ...SAMPLE_WINGSUIT,
+  localOnly: false,
+  providerSpec: 'automater:fast',
+  providerLabel: 'Automater Fast',
+  egressRecipient: 'Automater Fast',
+  attentionAgents: 1,
+  bossDots: [
+    {
+      sessionId: 'claude-payments',
+      provider: 'claude',
+      title: 'payments-api',
+      workspace: '~/projects/payments-api',
+      state: 'waiting',
+      prompt: 'cargo test --workspace --no-fail-fast',
+      targetHost: null,
+      updatedAtMs: FIXTURE_NOW - 45_000,
+    },
+    {
+      sessionId: 'codex-web-docs',
+      provider: 'codex',
+      title: 'web-docs',
+      workspace: '~/projects/web-docs',
+      state: 'working',
+      prompt: 'Building Astro preview…',
+      targetHost: null,
+      updatedAtMs: FIXTURE_NOW - 18_000,
+    },
+    {
+      sessionId: 'claude-mobile-ios',
+      provider: 'claude',
+      title: 'mobile-ios',
+      workspace: '~/projects/mobile-ios',
+      state: 'working',
+      prompt: 'Verifying Swift snapshot tests',
+      targetHost: null,
+      updatedAtMs: FIXTURE_NOW - 8_000,
+    },
+  ],
 };
 
 const USAGE_NEEDS: MiniUsage = {
@@ -244,6 +608,7 @@ function state(overrides: Partial<MiniState> = {}): MiniState {
       voices: ['af_heart', 'af_bella', 'am_michael'],
       endpoint: { listening: false, address: null },
       projects: [],
+      codexAnswers: null,
       voiceModel: { state: 'missing', totalBytes: KOKORO_BYTES, doneBytes: 0 },
     },
     mics: [],
@@ -255,6 +620,15 @@ function state(overrides: Partial<MiniState> = {}): MiniState {
     correctionLearningSupported: true,
     usage: EMPTY_USAGE,
     chats: EMPTY_CHATS_SUMMARY,
+    wingsuit: SAMPLE_WINGSUIT,
+    recentTakes: SAMPLE_RECENT_TAKES,
+    litePresence: 'absent',
+    activeApp: null,
+    padCaptureArmed: false,
+    privateMode: false,
+    effectiveLens: 'raw',
+    lastLatency: SAMPLE_TAKE_LATENCY,
+    shortcutStatus: { wingsuit: true, search: true, pad: true, clipboard: true },
     ...overrides,
   };
 }
@@ -279,6 +653,21 @@ export const BOARDS = {
   StripHome: {
     state: state({ settings: FRESH, bar: { content: 'home', stage: 'press', countdown: null, fading: false } }),
     history: [], tab: 'voice',
+  },
+  StripV13: {
+    state: state({
+      settings: { ...FRESH, barLayout: 'ambient-dock', defaultHotkeyAction: 'control', voiceLens: 'clean', usageProviders: ['claude', 'codex'] },
+      usage: SAMPLE_V13_USAGE,
+      modelSpeeds: SAMPLE_V13_SPEEDS,
+      newsHeadlines: SAMPLE_V13_NEWS,
+      wingsuit: SAMPLE_V13_WINGSUIT,
+      litePresence: 'running',
+      activeApp: { ...SAMPLE_ACTIVE_APPS.vscode, label: 'Cursor', process: 'Cursor.exe' },
+      bar: { content: 'home', stage: 'press', countdown: null, fading: false },
+    }),
+    history: TAKES.slice(0, 4),
+    agents: [AGENT],
+    tab: 'voice',
   },
   StripUsage: {
     state: state({ settings: { ...FRESH, usageProviders: ['claude', 'codex'] }, usage: USAGE_TWO,
@@ -357,7 +746,8 @@ export const BOARDS = {
         voice: 'af_heart',
         voices: ['af_heart', 'af_bella', 'am_michael'],
         endpoint: { listening: true, address: '127.0.0.1:45733' },
-        projects: [{ path: 'D:\\code\\shop-frontend', name: 'shop-frontend', hooksInstalled: 3 }],
+        projects: [{ path: 'D:\\code\\shop-frontend', name: 'shop-frontend', hooksInstalled: 3, answersOn: true }],
+        codexAnswers: null,
         voiceModel: { state: 'ready', totalBytes: KOKORO_BYTES, doneBytes: KOKORO_BYTES },
       },
     }),
@@ -422,7 +812,7 @@ export const BOARDS = {
       nextCursor: null,
       loading: false,
       detail: null,
-      detailLoading: false,
+      detailRequest: null,
     },
   },
   ChatDetail: {
@@ -436,8 +826,27 @@ export const BOARDS = {
       nextCursor: null,
       loading: false,
       detail: SAMPLE_CHAT_DETAIL,
-      detailLoading: false,
+      detailRequest: null,
     },
+  },
+  Wingsuit: {
+    state: state({ wingsuit: SAMPLE_WINGSUIT }),
+    history: TAKES.slice(0, 2),
+    tab: 'wingsuit',
+  },
+  WingsuitFirstRun: {
+    state: state({
+      wingsuit: {
+        ...SAMPLE_WINGSUIT,
+        disclosureAccepted: false,
+        bossDots: [],
+        attentionAgents: 0,
+        recentTasks: [],
+        undoDepth: 0,
+      },
+    }),
+    history: [],
+    tab: 'wingsuit',
   },
   SearchPalette: {
     state: state({ chats: SAMPLE_CHATS_SUMMARY }),

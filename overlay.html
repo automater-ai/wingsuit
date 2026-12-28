@@ -1,0 +1,154 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Automater Wingsuit Overlay</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: none;
+        user-select: none;
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+      }
+      #ws-overlay-root {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 180ms ease-out;
+      }
+      #ws-overlay-root.is-visible { opacity: 1; }
+      .ws-edge-glow {
+        position: fixed;
+        inset: 0;
+        border-radius: 10px;
+        border: 2.5px solid var(--ws-glow, #62dec0);
+        box-shadow:
+          inset 0 0 28px color-mix(in srgb, var(--ws-glow, #62dec0) 32%, transparent),
+          inset 0 0 6px color-mix(in srgb, var(--ws-glow, #62dec0) 65%, transparent);
+        transition: border-color 180ms ease, box-shadow 180ms ease;
+      }
+      #ws-overlay-root[data-tone='drive'] { --ws-glow: #34d399; }
+      #ws-overlay-root[data-tone='guide'] { --ws-glow: #62dec0; }
+      #ws-overlay-root[data-tone='confirm'] { --ws-glow: #efbd69; }
+      #ws-overlay-root[data-tone='panic'] { --ws-glow: #ff5f57; }
+      .ws-hud-pill {
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 8px;
+        background: rgba(13, 19, 29, 0.9);
+        border: 1px solid color-mix(in srgb, var(--ws-glow, #62dec0) 55%, transparent);
+        color: #eaf1f8;
+        font-size: 12px;
+        font-weight: 650;
+        letter-spacing: 0.01em;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      }
+      .ws-hud-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--ws-glow, #62dec0);
+        box-shadow: 0 0 10px var(--ws-glow, #62dec0);
+      }
+      .ws-hud-hint {
+        color: #93a6bb;
+        font-weight: 500;
+        font-size: 11px;
+      }
+      #ws-ink-svg {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        overflow: visible;
+      }
+      .ws-cursor {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 24px;
+        height: 24px;
+        transform: translate(-100px, -100px);
+        transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+        opacity: 0;
+        filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.6));
+      }
+      .ws-cursor.is-active { opacity: 1; }
+      .ws-ripple {
+        position: fixed;
+        width: 36px;
+        height: 36px;
+        margin: -18px 0 0 -18px;
+        border-radius: 50%;
+        border: 2.5px solid var(--ws-glow, #62dec0);
+        opacity: 0;
+        transform: scale(0.35);
+      }
+      .ws-ripple.is-pop {
+        animation: ws-ripple-pop 520ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+      }
+      @keyframes ws-ripple-pop {
+        0% { opacity: 0.95; transform: scale(0.35); }
+        100% { opacity: 0; transform: scale(1.85); }
+      }
+      .ws-caption-toast {
+        position: fixed;
+        bottom: 28px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: min(560px, 86vw);
+        padding: 10px 16px;
+        border-radius: 10px;
+        background: rgba(13, 19, 29, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #eaf1f8;
+        font-size: 13px;
+        line-height: 1.45;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+        opacity: 0;
+        transition: opacity 180ms ease;
+      }
+      .ws-caption-toast.is-shown { opacity: 1; }
+    </style>
+  </head>
+  <body>
+    <div id="ws-overlay-root" data-tone="guide">
+      <div class="ws-edge-glow"></div>
+      <div class="ws-hud-pill">
+        <span class="ws-hud-dot"></span>
+        <span id="ws-hud-label">Wingsuit</span>
+        <span class="ws-hud-hint">Esc ×2 stop</span>
+      </div>
+      <svg id="ws-ink-svg" aria-hidden="true">
+        <defs>
+          <marker id="ws-arrowhead" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#62dec0"></polygon>
+          </marker>
+        </defs>
+        <g id="ws-ink-layer"></g>
+      </svg>
+      <div id="ws-cursor" class="ws-cursor" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24">
+          <path d="M12 2L20 20L12 15.5L4 20L12 2Z" fill="#62dec0" stroke="#0d131d" stroke-width="1.6" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <div id="ws-ripple" class="ws-ripple" aria-hidden="true"></div>
+      <div id="ws-caption" class="ws-caption-toast" role="status"></div>
+    </div>
+    <script type="module" src="/src/overlay.ts"></script>
+  </body>
+</html>

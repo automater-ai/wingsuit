@@ -1,12 +1,29 @@
 [workspace]
 members = [
   "src-tauri",
+  "crates/automater-compress",
   "crates/automater-dictation",
+  "crates/automater-hotkey",
+  "crates/automater-image",
+  "crates/automater-json",
+  "crates/automater-json-derive",
   "crates/automater-local-index",
+  "crates/automater-os-control",
+  "crates/automater-overlay",
   "crates/automater-recall-bin",
+  "crates/automater-sqlite",
+  "crates/automater-std",
   "crates/automater-voice-models",
+  "crates/automater-wingsuit-core",
 ]
 resolver = "2"
+
+[workspace.dependencies]
+automater-compress = { path = "crates/automater-compress" }
+automater-image = { path = "crates/automater-image" }
+automater-json = { path = "crates/automater-json" }
+automater-sqlite = { path = "crates/automater-sqlite" }
+automater-std = { path = "crates/automater-std" }
 
 [profile.dev]
 debug = "line-tables-only"

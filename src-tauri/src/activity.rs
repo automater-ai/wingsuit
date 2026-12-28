@@ -88,7 +88,7 @@ impl ActivityStore {
         let _lock = self.takes.lock();
         history::read_recent(&self.app_data_dir, limit)
             .into_iter()
-            .filter_map(|entry| serde_json::from_value(entry).ok())
+            .filter_map(|entry| crate::ipc_json::from_automater_value(&entry).ok())
             .collect()
     }
 
@@ -109,12 +109,44 @@ impl ActivityStore {
         if generation != self.take_generation() {
             return Ok(());
         }
-        let entry = serde_json::to_value(take).map_err(|_| ())?;
+        let entry = crate::ipc_json::to_automater_value(take).map_err(|_| ())?;
         history::append_entry(&self.app_data_dir, &entry).map_err(|_| ())?;
         self.changed();
         if trim(&history::history_path(&self.app_data_dir), HISTORY_KEEP).is_err() {
             eprintln!("[mini] activity: could not trim dictation history");
         }
+        Ok(())
+    }
+
+    /// Replaces the most recent take with matching `id` in the local history ledger
+    /// (used when retroactively reformatting or undoing a spoken snippet).
+    pub fn update_take(&self, updated: &Take) -> io::Result<()> {
+        let _lock = self.takes.lock();
+        let path = history::history_path(&self.app_data_dir);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut lines: Vec<String> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let Some(pos) = lines.iter().rposition(|line| {
+            serde_json::from_str::<Take>(line).is_ok_and(|existing| existing.id == updated.id)
+        }) else {
+            return Ok(());
+        };
+        lines[pos] = serde_json::to_string(updated)?;
+        let mut out = lines.join("\n");
+        out.push('\n');
+        let temp = path.with_extension("jsonl.tmp");
+        private_file(&temp, false)?.write_all(out.as_bytes())?;
+        fs::rename(&temp, &path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })?;
+        self.changed();
         Ok(())
     }
 
@@ -213,8 +245,9 @@ mod tests {
         let store = ActivityStore::new(dir.0.clone());
         let take = Take {
             id: "take-1".into(), text: "dictated words".into(), at: "2026-11-22T12:00:00Z".into(),
-            engine: "local".into(), model: "parakeet".into(), inserted: false,
+            ts: None, engine: "local".into(), model: "parakeet".into(), inserted: false,
             duration_ms: Some(3000), kept: Some(true),
+            raw_text: None, dictionary_text: None, snippet_triggered: None, snippet_warning: None, lens: None, routed_to_pad: None,
         };
         let take_generation = store.take_generation();
         let agent_generation = store.agent_generation();
