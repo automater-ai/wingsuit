@@ -21,12 +21,10 @@
 
 <br>
 
+https://github.com/user-attachments/assets/e61d9f0d-9113-4a2d-86ad-7ebd1fd50935
+
 <p align="center">
-  <a href="https://automater.ai/mini/?watch=film&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-film&src=github-wingsuit-readme" title="Watch the 1:03 1080p Mini + Wingsuit film with sound on automater.ai">
-    <img src="docs/media/hero-video-poster.webp" alt="Play 1080p film: Automater Mini with Wingsuit (1:03)" width="880">
-  </a>
-  <br>
-  <sub><em>▶ Click to watch the 1:03 1080p film with sound &amp; captions on automater.ai — or scroll down for live animated walkthroughs.</em></sub>
+  <sub><em>Automater Mini + Wingsuit (1:03) — plays inline with sound · <a href="https://automater.ai/mini/?watch=film&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-film&src=github-wingsuit-readme">Watch 1080p with English captions on automater.ai →</a></em></sub>
 </p>
 
 > **Source-build note:** This repository builds **Automater Mini (community build)** with local-first defaults and zero background telemetry. Wingsuit desktop control, Monitor, local Search, Recall MCP, and BYOK/local AI planners work out of the box from source. Local voice dictation and talk-back require the separate [`automater-voice`](https://github.com/automater-ai/automater-voice) worker binary and its native libraries (not bundled in this repo); set `AUTOMATER_MINI_VOICE_WORKER` or place the worker beside the executable. Official signed installers from [automater.ai/downloads](https://automater.ai/downloads/?app=mini&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=source-note&src=github-wingsuit-readme) bundle the speech worker.
@@ -280,12 +278,10 @@ Mini never reads your AI login tokens and never polls vendor usage APIs. If you 
   </picture>
 </p>
 
+https://github.com/user-attachments/assets/6c2bbb16-48c9-4b07-9bc8-1b3ddfbd66b8
+
 <p align="center">
-  <a href="https://automater.ai/?watch=lite&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=lite-film&src=github-wingsuit-readme" title="Watch the 1:09 1080p Automater Lite companion tour on automater.ai">
-    <img src="docs/media/lite-video-poster.webp" alt="Play 1080p film: Automater Lite Companion Tour (1:09)" width="840">
-  </a>
-  <br>
-  <sub><em>▶ Click to watch the 1:09 Automater Lite companion tour (1080p HD) on automater.ai.</em></sub>
+  <sub><em>Automater Lite Companion Tour (1:09) — plays inline with sound · <a href="https://automater.ai/?watch=lite&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=lite-film&src=github-wingsuit-readme">Open on automater.ai →</a></em></sub>
 </p>
 
 ---
