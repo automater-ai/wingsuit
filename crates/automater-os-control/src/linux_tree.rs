@@ -1773,7 +1773,12 @@ mod native {
 
     pub(crate) fn read(picked: Option<(u32, &[u32])>) -> Result<SemanticTree> {
         let Some(screen) = Screen::open() else { return Ok(SemanticTree::default()) };
-        let (mut tree, _) = seen(&screen, picked.map(|(window, _)| window).or_else(|| screen.front()), picked)?;
+        let front = picked.map(|(window, _)| window).or_else(|| screen.front());
+        let (mut tree, reader) = seen(&screen, front, picked)?;
+        let is_own = |window| screen.told(window, "_NET_WM_PID").first() == Some(&std::process::id());
+        // As in `hidden`.
+        tree.app_is_black = matches!(reader, Ok(None))
+            && front.is_some_and(|window| !is_own(window) && !screen.is_of_the_desktop(window));
         // The windows after them stay: the next step may go to one of them.
         let buttons = tree.elements.iter().filter(|el| el.role != "window").count();
         let room = MOST_TOLD.saturating_sub(tree.elements.len() - buttons);

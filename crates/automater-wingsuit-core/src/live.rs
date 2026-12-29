@@ -1849,6 +1849,7 @@ mod tests {
             observation: None,
             target_app: Some("Settings".into()),
             unchanged: false,
+            app_is_black: false,
             elements: vec![
                 SemanticElement {
                     ref_id: 4,

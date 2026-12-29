@@ -144,6 +144,7 @@ impl WingsuitTarget for AutomaterSurfaceTarget {
                 observation: None,
                 target_app: Some(format!("Automater Surface ({})", state.active_space)),
                 unchanged: false,
+                app_is_black: false,
                 elements,
             })
         })

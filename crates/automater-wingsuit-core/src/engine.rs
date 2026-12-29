@@ -103,6 +103,10 @@ pub struct StepOutcome {
     pub result: Option<ActionResult>,
 }
 
+/// Why Control could not see what the person asked about.
+const BLACK_APP: &str = "This app is black to Control, because it does not show where its passwords are. \
+    If accessibility is off on this computer, turn it on and restart the app.";
+
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[json(rename_all = "camelCase")]
 pub struct TaskReport {
@@ -822,6 +826,19 @@ impl WingsuitEngine {
                 }
             }
         }
+        // A yes to an open question goes on, and what worked needs no reason.
+        let did_something = steps.iter().any(|step| step.command.is_mutating() && step.result.as_ref().is_some_and(|result| result.ok));
+        if last_shown.as_ref().is_some_and(|tree| tree.app_is_black)
+            && awaiting_confirmation.is_none()
+            && !order.is_stopped()
+            && !did_something
+        {
+            // The apps show only the first one.
+            match spoken_replies.first_mut() {
+                Some(answer) => *answer = format!("{answer} {BLACK_APP}"),
+                None => spoken_replies.push(BLACK_APP.into()),
+            }
+        }
         // The model may forget to let go of the mouse button, and the drag only ends with that.
         if self.held.button.is_some()
             && awaiting_confirmation.is_none()
@@ -1399,6 +1416,7 @@ mod tests {
             observation: None,
             target_app: Some("FixtureApp".into()),
             unchanged: false,
+            app_is_black: false,
             elements: vec![SemanticElement {
                 ref_id: 1,
                 role: "Button".into(),
@@ -1502,6 +1520,7 @@ mod tests {
             observation: None,
             target_app: Some("Mail".into()),
             unchanged: false,
+            app_is_black: false,
             elements: vec![
                 SemanticElement {
                     ref_id: 1,
@@ -2266,7 +2285,8 @@ mod tests {
         fn query_semantic_tree<'a>(&'a self) -> crate::BoxFuture<'a, Result<SemanticTree>> {
             self.lists.fetch_add(1, Ordering::SeqCst);
             let target_app = Some("Letters".into());
-            Box::pin(async { Ok(SemanticTree { target_app, elements: self.elements(), ..Default::default() }) })
+            let app_is_black = self.hides.lock().unwrap().is_some();
+            Box::pin(async move { Ok(SemanticTree { target_app, app_is_black, elements: self.elements(), ..Default::default() }) })
         }
         /// Like Windows it tells nothing about other places when it is asked about some.
         fn look<'a>(&'a self, places: &'a [(i32, i32)]) -> crate::BoxFuture<'a, Result<SemanticTree>> {
@@ -2390,6 +2410,28 @@ mod tests {
             sensitive: false,
             value_preview: None,
         }
+    }
+
+    #[test]
+    fn an_order_that_got_nowhere_in_a_black_app_says_why() {
+        let says = |mode: ExecutionMode, hides: bool, lines: &[&str]| {
+            let desk = Desk::new(ON_DELETE, |_| vec![]);
+            *desk.hides.lock().unwrap() = hides.then(|| "My bank".into());
+            give(&desk, &mut WingsuitEngine::default(), mode, "what is on this page", lines)
+        };
+        let answer = [r#"say "Nothing.""#, r#"done"#];
+        for mode in [ExecutionMode::Guide, ExecutionMode::Drive] {
+            let told = says(mode, true, &answer).spoken_replies;
+            assert_eq!(told, [format!("Nothing. {BLACK_APP}")], "in the one answer that the apps show");
+            assert!(!told[0].contains("My bank"), "a title can be private");
+            assert_eq!(says(mode, false, &answer).spoken_replies, ["Nothing."]);
+        }
+        assert_eq!(says(ExecutionMode::Drive, true, &["done"]).spoken_replies, [BLACK_APP]);
+        // It worked, or there is a question, and that one says it.
+        let done = says(ExecutionMode::Drive, true, &["press ctrl+s", "done"]);
+        assert!(done.completed && done.spoken_replies.is_empty(), "{:?}", done.spoken_replies);
+        let asks = says(ExecutionMode::Drive, true, &["press enter", "done"]);
+        assert!(asks.asks_in_silent_app() && asks.spoken_replies.is_empty(), "{:?}", asks.spoken_replies);
     }
 
     /// "Delete account" at 200, 10 to 300, 40.

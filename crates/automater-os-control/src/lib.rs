@@ -26,7 +26,7 @@ pub mod privacy;
 
 pub use accessibility::{accessibility_on, turn_on_accessibility};
 pub use background::BackgroundApp;
-pub use picked_app::{APP_OUT_OF_REACH, MINI_IN_THE_WAY};
+pub use picked_app::{count_as_app, APP_OUT_OF_REACH, MINI_IN_THE_WAY};
 pub use driver::{
     encode_rgba_to_jpeg, LocalDesktopTarget, MockPlatformDriver, PlatformDriver, RawFrame, PICTURE_HELD,
 };

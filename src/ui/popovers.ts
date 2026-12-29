@@ -591,10 +591,10 @@ export function renderUsagePopover(view: View): string {
   const readingById = (id: UsageProviderId): UsageReading | undefined =>
     state.usage.readings.find((r) => r.provider === id);
 
-  const anyLite = state.usage.readings.some((r) => r.source === 'lite');
+  const anyLite = state.usage.readings.some((r) => r.state === 'ok');
   const sourceCopy = anyLite
     ? (state.official ? 'from Automater Lite' : 'Shared cache')
-    : 'checked by Mini';
+    : (state.official ? 'Powered by Automater Lite' : 'Needs desktop companion');
 
   const renderCard = (id: UsageProviderId): string => {
     const label = USAGE_PROVIDERS.find((p) => p.id === id)?.label ?? id;
@@ -637,7 +637,9 @@ export function renderUsagePopover(view: View): string {
 
   const telemetryHtml = picks.length > 0
     ? `<div class="usage-strip-grid">${picks.map(renderCard).join('')}</div>`
-    : `<div class="wt-empty">Pick up to ${MAX_USAGE_PICKS} providers below to monitor live limits right on the pill.</div>`;
+    : (state.settings.hideLitePreview
+      ? '<div class="wt-empty">Connect Automater Lite to stream live AI usage right on the pill.</div>'
+      : '<div class="wt-empty">Mini never reads your AI login tokens. Install free Automater Lite to stream live usage here automatically. <button type="button" class="rack-link-btn is-mint" data-action="open-lite-download">Install Lite (free) ↗</button> <button type="button" class="rack-link-btn" data-action="hide-lite-preview">Dismiss</button></div>');
 
   const chips = USAGE_PROVIDERS.map(({ id, label }) => {
     const picked = picks.includes(id);

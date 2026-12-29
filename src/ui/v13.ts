@@ -1639,17 +1639,15 @@ export function renderV13ContextCard(view: View): string {
     if (reading?.checkedAt) {
       const ago = shortAgeCompact(reading.checkedAt, view.now);
       subParts.push(ago === 'now' ? 'Updated just now' : `Updated ${ago} ago`);
-    } else if (reading?.source === 'lite') {
-      subParts.push(state.official ? 'From Automater Lite' : 'Shared cache');
     } else {
-      subParts.push('Checked by Mini');
+      subParts.push(state.official ? 'From Automater Lite' : 'Shared local cache');
     }
 
     let bodyHtml = '';
     if (!reading || reading.state === 'checking') {
       bodyHtml = '<div class="v13-empty">Checking live quota…</div>';
     } else if (reading.state === 'needs-lite') {
-      bodyHtml = `<div class="v13-empty">${state.official ? 'Sign in via Automater Lite to view live limits.' : 'Usage available from a desktop companion.'}</div>`;
+      bodyHtml = renderLiteUsageBridgeCard(state);
     } else if (reading.state === 'signin') {
       bodyHtml = `<div class="v13-empty">Sign in again in ${escapeHtml(vis.fullName)} to refresh quota.</div>`;
     } else if (reading.state === 'unavailable') {
@@ -2364,6 +2362,28 @@ function renderTabDictate(view: View): string {
     </div>`;
 }
 
+function renderLiteUsageBridgeCard(state: MiniState): string {
+  if (!state.official) {
+    return '<div class="v13-empty">Usage streams locally from a desktop companion’s shared cache.</div>';
+  }
+  if (state.settings.hideLitePreview) {
+    return '<div class="v13-empty">Connect Automater Lite to show live AI usage.</div>';
+  }
+  const primaryBtn = state.litePresence === 'running'
+    ? '<button type="button" class="v13-acct-btn is-em is-primary" data-action="bar-lite-portal" data-tab="usage">Open Lite ↗</button>'
+    : '<button type="button" class="v13-acct-btn is-em is-primary" data-action="open-lite-download">Install Lite (free) ↗</button>';
+  return `<div class="v13-acct-card is-slate" data-lite-usage-bridge>
+    <div class="v13-acct-hd">
+      <strong>Live AI usage via Automater Lite</strong>
+    </div>
+    <p class="v13-acct-copy">Mini never reads your AI login tokens. Install free Automater Lite to stream live quota rings and usage bars here automatically.</p>
+    <div class="v13-acct-acts">
+      ${primaryBtn}
+      <button type="button" class="v13-acct-btn is-gh" data-action="hide-lite-preview">Dismiss</button>
+    </div>
+  </div>`;
+}
+
 function renderBlendedProviderRows(view: View, limit?: number): string {
   const { state } = view;
   const speedsAllowed = state.official && !state.wingsuit?.localOnly;
@@ -2389,7 +2409,7 @@ function renderBlendedProviderRows(view: View, limit?: number): string {
 
   const sliced = typeof limit === 'number' ? rows.slice(0, limit) : rows;
   if (sliced.length === 0) {
-    return '<div class="v13-empty">No provider usage or speed telemetry available yet.</div>';
+    return renderLiteUsageBridgeCard(state);
   }
 
   return `<div class="v13-blend-list">${sliced.map(({ id, reading, speed }) => {
@@ -2747,6 +2767,12 @@ function askRoom(ask: WingsuitAsk | undefined): number {
 
 /** Estimate expanded card height for V18/V17 cohesive flush surfaces so Tauri window sizing never clips. */
 /** Estimate expanded card height for V18/V17 cohesive flush surfaces, scaled cleanly by backend Spacing Density. */
+/** The lines of the answer after its first one. */
+function replyRoom(view: View): number {
+  const lines = Math.ceil((activeWingsuitReply(view)?.text.length ?? 0) / 48);
+  return (Math.max(1, Math.min(6, lines)) - 1) * 17;
+}
+
 export function estimateV13CardHeight(view: View): number {
   if (view.v13SettingsOpen) {
     return estimateV13SettingsHeight(view);
@@ -2802,7 +2828,7 @@ export function estimateV13CardHeight(view: View): number {
       const ws = view.state.wingsuit;
       if (ws && ws.livePhase !== 'off') base = ws.pendingConfirm ? 450 : 410;
       else base = isWingsuitWorking(view) ? 442 : 372;
-      base += offerRoom(ws);
+      base += offerRoom(ws) + replyRoom(view);
     } else if (tab === 'dictate') {
       base = 296;
     } else if (view.searchPeek ?? view.searchChatPreview) {

@@ -19,7 +19,7 @@ use crate::{
     paths,
     presence::{self, CorePresenceSnapshot, LitePresence, Presence, Ranked},
     settings::{self, DefaultHotkeyAction, Settings, SettingsPatch, VoiceLens},
-    usage::{self, MiniUsage, UsageHttp, UsagePoller},
+    usage::{self, MiniUsage, UsagePoller},
     speak::{self, OnSpeak, SpeakServer},
     speech::{CpalSink, Line, NoSink, Speech, TEST_LINE},
 };
@@ -436,7 +436,6 @@ pub struct MiniHost {
     pub home: PathBuf,
     /// Where Codex keeps its hook file. Tests pass a temp dir.
     pub codex_home: PathBuf,
-    pub usage_http: Arc<dyn UsageHttp>,
     usage: Mutex<UsagePoller>,
     pub official: bool,
     pub public_feed_http: Arc<dyn PublicFeedHttp>,
@@ -563,7 +562,6 @@ impl MiniHost {
             bar: Arc::default(),
             codex_home: paths::codex_home(&home, |_| None),
             home,
-            usage_http: Arc::new(usage::NoHttp),
             usage: Mutex::new(UsagePoller::default()),
             official: cfg!(feature = "official"),
             public_feed_http: Arc::new(NoPublicFeedHttp),
@@ -608,7 +606,6 @@ impl MiniHost {
         host.codex_home = paths::codex_home(&home, paths::process_env);
         host.home = home;
         host.chats = Arc::new(ChatsStore::for_process());
-        host.usage_http = Arc::new(usage::ReqwestHttp::new());
         #[cfg(feature = "official")]
         {
             host.public_feed_http = Arc::new(model_speeds::ReqwestPublicFeedHttp::new());
@@ -1764,9 +1761,9 @@ impl MiniHost {
         Ok(())
     }
 
-    /// Re-read Lite's snapshot or check the picked providers. True when the
-    /// published usage changed. A take that is listening or transcribing waits.
-    /// HTTP runs with `self.usage` released so [`Self::snapshot`] is not blocked.
+    /// Re-read Automater Lite's shared `usage-snapshot.json` locally (zero
+    /// network calls, zero credential reads). True when the published usage
+    /// changed. A take that is listening or transcribing waits.
     pub fn poll_usage(&self, force: bool) -> bool {
         let take_busy = matches!(
             self.dictation.view().phase,
@@ -1784,26 +1781,19 @@ impl MiniHost {
         .iter()
         .any(|row| row.app == Ranked::Lite);
         let picks = self.current_settings().usage_providers;
-        let last = {
+        {
             let poller = lock(&self.usage);
             if !force && !poller.due(now, &picks) {
                 return false;
             }
-            poller.snapshot()
-        };
+        }
         let next = usage::refresh(
-            &self.home,
-            paths::Os::current(),
             &self.shared.read_path(paths::USAGE_SNAPSHOT_FILE),
             &picks,
-            self.usage_http.as_ref(),
-            &self.version,
             now,
-            &last.readings,
             lite_running,
         );
         let mut poller = lock(&self.usage);
-        // The user can change providers while the HTTP requests are in flight.
         if self.current_settings().usage_providers != picks {
             return false;
         }
@@ -3918,29 +3908,6 @@ pub(crate) mod tests {
         assert!(!scratch.0.join("app-data").exists(), "a snapshot writes nothing");
     }
 
-    struct HoldHttp {
-        started: std::sync::mpsc::Sender<()>,
-        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-
-    impl UsageHttp for HoldHttp {
-        fn get(&self, _url: &str, _headers: &[(&str, String)]) -> Result<usage::HttpReply, String> {
-            let _ = self.started.send(());
-            if let Some(rx) = self.release.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                let _ = rx.recv();
-            }
-            Ok(usage::HttpReply {
-                status: 200,
-                body: serde_json::json!({
-                    "five_hour": { "utilization": 42.5, "resets_at": "2026-07-16T01:00:00.000Z" },
-                    "seven_day": { "utilization": 61, "resets_at": "2026-07-21T00:00:00.000Z" }
-                })
-                .to_string(),
-                retry_after: None,
-            })
-        }
-    }
-
     fn write_claude_creds(home: &Path) {
         let path = home.join(".claude").join(".credentials.json");
         fs::create_dir_all(path.parent().expect("dir")).expect("dir");
@@ -3952,68 +3919,70 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn snapshot_does_not_wait_while_usage_http_runs() {
-        let scratch = Scratch::new("usage-lock");
+    fn poll_usage_reads_lite_snapshot_writes_redacted_cache_and_clears_on_deselect() {
+        let scratch = Scratch::new("usage-lite-bridge");
+        let shared = shared_in(&scratch.0.join("shared"));
         let mut host = MiniHost::new(
             scratch.0.join("app-data"),
-            shared_in(&scratch.0.join("shared")),
+            shared.clone(),
             scratch.0.join("models"),
             "0.1.0".to_string(),
         );
-        write_claude_creds(&host.home);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        host.usage_http = Arc::new(HoldHttp { started: started_tx, release: Mutex::new(Some(release_rx)) });
+        let clock = hand_clock(&mut host);
+        let now_rfc = automater_std::time::OffsetDateTime::from(*lock(&clock))
+            .format(&automater_std::time::format_description::well_known::Rfc3339)
+            .expect("rfc3339");
+        let snap_path = shared.read_path(paths::USAGE_SNAPSHOT_FILE);
+        fs::create_dir_all(snap_path.parent().expect("dir")).expect("dir");
+        fs::write(
+            &snap_path,
+            serde_json::json!({
+                "version": 1,
+                "writtenAt": now_rfc,
+                "writer": "lite",
+                "providers": [{
+                    "provider": "claude",
+                    "label": "Claude",
+                    "capturedAt": now_rfc,
+                    "plan": "Max",
+                    "emailMasked": "r***@automater.ai",
+                    "windows": [
+                        { "id": "five_hour", "label": "5-hour", "usedPercent": 42.5, "resetsAt": null },
+                        { "id": "weekly", "label": "Weekly", "usedPercent": 61.0, "resetsAt": null }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("snapshot");
+
         let patch = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "usageProviders": ["claude"] })).expect("patch");
         assert_eq!(host.set_settings(patch), Ok(()));
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                host.poll_usage(true);
-            });
-            started_rx.recv_timeout(Duration::from_secs(2)).expect("http started");
-            let began = std::time::Instant::now();
-            let _ = host.snapshot();
-            assert!(
-                began.elapsed() < Duration::from_millis(400),
-                "snapshot waited on usage HTTP"
-            );
-            let _ = release_tx.send(());
-        });
+        assert!(host.poll_usage(true));
         let path = host.app_data_dir.join("usage-rings.json");
-        let cache = fs::read_to_string(&path).expect("MCP receives the completed poll");
-        assert!(cache.contains("42.5") && !cache.contains("secret-"));
+        let cache = fs::read_to_string(&path).expect("MCP receives the completed Lite snapshot");
+        assert!(cache.contains("42.5") && !cache.contains("r***@automater.ai"));
         host.set_settings(serde_json::from_value(serde_json::json!({"usageProviders":[]})).unwrap()).unwrap();
         assert!(!path.exists(), "deselecting a provider clears its cached reading");
     }
 
     #[test]
-    fn set_settings_does_not_run_usage_http_inline() {
-        let scratch = Scratch::new("usage-set-settings");
-        let mut host = MiniHost::new(
+    fn poll_usage_never_reads_provider_creds_and_reports_needs_lite_without_snapshot() {
+        let scratch = Scratch::new("usage-no-creds");
+        let host = MiniHost::new(
             scratch.0.join("app-data"),
             shared_in(&scratch.0.join("shared")),
             scratch.0.join("models"),
             "0.1.0".to_string(),
         );
         write_claude_creds(&host.home);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        host.usage_http = Arc::new(HoldHttp { started: started_tx, release: Mutex::new(Some(release_rx)) });
         let patch = serde_json::from_value::<SettingsPatch>(serde_json::json!({ "usageProviders": ["claude"] })).expect("patch");
-        let began = std::time::Instant::now();
         assert_eq!(host.set_settings(patch), Ok(()));
-        assert!(began.elapsed() < Duration::from_millis(400));
-        assert!(
-            started_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-            "set_settings started usage HTTP"
-        );
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                assert!(host.poll_usage(false), "picking marks the poll due");
-            });
-            started_rx.recv_timeout(Duration::from_secs(2)).expect("poll after pick");
-            let _ = release_tx.send(());
-        });
+        assert!(host.poll_usage(false), "picking marks the poll due");
+        let snap = host.snapshot();
+        assert_eq!(snap.usage.readings.len(), 1);
+        assert_eq!(snap.usage.readings[0].state, usage::UsageState::NeedsLite);
+        assert_eq!(snap.usage.readings[0].source, usage::UsageSource::Lite);
     }
 
     #[test]

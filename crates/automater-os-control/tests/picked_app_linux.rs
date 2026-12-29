@@ -562,6 +562,29 @@ fn on_the_whole_screen_no_step_ends_up_in_mini_itself() {
     assert_eq!(scroll(first, 120), (Ok(true), [vec!["button 5 at 120,130".into()], vec![], vec![]]));
 }
 
+/// Lite has the same way past its own windows. It also opens websites in a window of its own, and
+/// that one is an app like any other.
+#[test]
+fn a_program_tells_its_own_name_and_can_have_a_window_that_counts_as_an_app() {
+    let Some(stage) = Stage::set() else { return };
+    let (lite, _) = with_mini_over_the_app(&stage);
+    let target = LocalDesktopTarget::new("local", NativePlatformDriver::for_other_apps(stage.seat.clone()).called("Lite"));
+    let window = *lite.conn.query_tree(lite.root).unwrap().reply().unwrap().children.last().unwrap();
+    let press = || {
+        let step =
+            VerifiedCommand { command: click(120, 130), mode: ExecutionMode::Drive, observation_id: None, ax_only: false };
+        let done = block_on(target.execute(step)).map(|done| done.ok).map_err(|refused| refused.to_string());
+        (done, [&stage.app, &lite].map(|app| app.heard().len()))
+    };
+    let in_the_way = "Lite is in the way. Move it, then try again.".to_string();
+    assert_eq!(press(), (Err(in_the_way.clone()), [0, 0]));
+    assert_eq!(block_on(target.reach(&[(120, 130)])).map(|_| ()).map_err(|why| why.to_string()), Err(in_the_way.clone()));
+    automater_os_control::count_as_app(window.into(), true);
+    assert_eq!(press(), (Ok(true), [0, 1]));
+    automater_os_control::count_as_app(window.into(), false);
+    assert_eq!(press(), (Err(in_the_way), [0, 0]));
+}
+
 /// The safety check asks this right before a step.
 #[test]
 fn on_the_whole_screen_a_look_never_tells_about_mini_itself() {

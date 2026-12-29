@@ -2268,6 +2268,7 @@ mod tests {
             observation: None,
             target_app: Some("Mail".into()),
             unchanged: false,
+            app_is_black: false,
             elements: vec![
                 SemanticElement {
                     ref_id: 1,

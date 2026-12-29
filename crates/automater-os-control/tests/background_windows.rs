@@ -1619,6 +1619,27 @@ fn a_click_at_the_pointer_does_not_press_what_mini_hides() {
     assert_eq!(stage.refused(click(city)), automater_os_control::MINI_IN_THE_WAY);
 }
 
+/// Lite opens websites in a window of its own. To a person that is an app like any other.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_that_counts_as_an_app_is_not_passed_by() {
+    let stage = Stage::set().everywhere();
+    let city = stage.middle(CITY);
+    let number = stage.front.0 as usize as u64;
+    let shown = || block_on(NativePlatformDriver::for_other_apps(stage.seat.clone()).capture_raw(&OTHERS)).unwrap().unwrap();
+    let without = shown();
+    assert_eq!(stage.read().target_app, Some(unsafe { text_of(stage.app) }));
+    automater_os_control::count_as_app(number, true);
+    let tree = stage.read();
+    let clicked = stage.execute(click(city)).ok;
+    let with = shown();
+    automater_os_control::count_as_app(number, false);
+    assert_eq!(tree.target_app, Some(unsafe { text_of(stage.front) }), "it is in front");
+    assert_eq!((clicked, stage.noticed()), (true, String::new()), "what lies under it got nothing");
+    assert!(with.rgba != without.rgba, "it is in the picture");
+    assert_eq!(stage.read().target_app, Some(unsafe { text_of(stage.app) }));
+}
+
 /// An order that was typed in Mini is about the app that was in use before.
 #[test]
 #[ignore = "opens windows"]

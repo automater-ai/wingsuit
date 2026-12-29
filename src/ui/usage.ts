@@ -81,9 +81,9 @@ function resetLine(resetsAt: string | null, now: number): string {
 }
 
 function sourceLine(reading: UsageReading, now: number, official = true): string {
-  if (reading.source === 'lite') return official ? 'from Automater Lite' : 'Shared cache';
   const ago = reading.checkedAt ? relativeTime(reading.checkedAt, now) : '';
-  return ago ? `checked by Mini · ${ago}` : 'checked by Mini';
+  const base = official ? 'from Automater Lite' : 'Shared local cache';
+  return ago && reading.state === 'ok' ? `${base} · ${ago}` : base;
 }
 
 export function usagePopover(reading: UsageReading, now: number, official = true): string {
@@ -194,14 +194,9 @@ function rowNote(id: UsageProviderId, state: MiniState, picked: boolean): string
   const available = state.usage.available.find((row) => row.provider === id);
   const reading = state.usage.readings.find((row) => row.provider === id);
   if (reading?.state === 'needs-lite' || available?.needsLite) {
-    if (!state.official) {
-      return id === 'claude'
-        ? 'Claude only answers its own app. Usage comes from a desktop companion.'
-        : 'This provider only answers its own app. Usage comes from a desktop companion.';
-    }
-    return id === 'claude'
-      ? 'Claude only answers its own app. Usage comes from Automater Lite.'
-      : 'This provider only answers its own app. Usage comes from Automater Lite.';
+    return state.official
+      ? 'Streams locally from free Automater Lite. Mini never reads your AI login tokens.'
+      : 'Streams locally from a desktop companion’s shared cache. Mini never reads your AI login tokens.';
   }
   if (reading?.state === 'signin') {
     return `Sign in again in ${meta(id).app}`;
@@ -210,15 +205,25 @@ function rowNote(id: UsageProviderId, state: MiniState, picked: boolean): string
     return 'Not available on this Mac yet';
   }
   if (available && !available.signedIn) {
-    return `Sign in again in ${meta(id).app}`;
+    return state.official
+      ? 'Streams locally from free Automater Lite.'
+      : 'Streams locally from a desktop companion’s shared cache.';
   }
   if (!available) {
-    return picked ? `Sign in again in ${meta(id).app}` : 'Not signed in on this computer.';
+    return state.official
+      ? 'Install free Automater Lite to stream live quota here.'
+      : 'Connect a desktop companion to stream live quota here.';
   }
-  if (!picked) return `Signed in · pick up to ${MAX_USAGE_PICKS}.${state.official ? ' Lite shows them all.' : ''}`;
+  if (!picked) {
+    return state.official
+      ? `Available from Lite · pick up to ${MAX_USAGE_PICKS}.`
+      : `Available from shared cache · pick up to ${MAX_USAGE_PICKS}.`;
+  }
   const primary = reading ? fullerWindow(reading.windows) : undefined;
   const window = primary ? `${primary.label.toLowerCase()} limit` : 'plan limits';
-  return `Signed in on this computer · ${window}`;
+  return state.official
+    ? `From Automater Lite · ${window}`
+    : `Shared cache · ${window}`;
 }
 
 function providerRow(id: UsageProviderId, state: MiniState): string {
@@ -245,31 +250,25 @@ function providerRow(id: UsageProviderId, state: MiniState): string {
     </label>`;
 }
 
-function numbersSource(readings: UsageReading[]): 'lite' | 'mini' | 'mixed' | 'none' {
-  if (readings.length === 0) return 'none';
-  const lite = readings.every((row) => row.source === 'lite');
-  const mini = readings.every((row) => row.source === 'mini');
-  if (lite) return 'lite';
-  if (mini) return 'mini';
-  return 'mixed';
-}
-
 export function usageSettings(state: MiniState): string {
   const rows = USAGE_PROVIDERS.map((row) => providerRow(row.id, state)).join('');
-  const kind = numbersSource(state.usage.readings);
-  const source = kind === 'lite'
+  const hasLive = state.usage.readings.some((row) => row.state === 'ok');
+  const source = hasLive
     ? (state.official
-      ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Numbers from Automater Lite</span><span class="setting-note">Lite’s latest readings. Mini makes no requests of its own.</span></div></div>'
-      : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache</span><span class="setting-note">Read from the shared local cache. Mini makes no requests of its own.</span></div></div>')
-    : kind === 'mixed'
-      ? (state.official
-        ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Lite and Mini</span><span class="setting-note">Lite had a fresh reading for some picks; Mini checked the rest.</span></div></div>'
-        : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache and Mini</span><span class="setting-note">The shared cache had a fresh reading for some picks; Mini checked the rest.</span></div></div>')
-      : '<div class="setting-row"><div class="model-names"><span class="setting-label">Checked by Mini</span><span class="setting-note">Every 10 minutes, using the sign-in already on this computer. Mini asks only the provider. Nothing goes to Automater.</span></div></div>';
-  const upgradeGroup = state.official
-    ? settingsGroup('Every provider', '<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Shows usage for every AI tool you use, with alerts before a limit.</span></div><button type="button" class="chip-button" data-action="destination" data-value="lite" data-menu="usage">Get Lite ↗</button></div>')
-    : '';
+      ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Numbers from Automater Lite</span><span class="setting-note">Read locally from Automater Lite’s shared cache. Mini never reads your AI login tokens or queries provider APIs.</span></div></div>'
+      : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache</span><span class="setting-note">Read locally from the shared cache. Mini never reads your AI login tokens or queries provider APIs.</span></div></div>')
+    : (state.official
+      ? '<div class="setting-row"><div class="model-names"><span class="setting-label">Powered by Automater Lite (free)</span><span class="setting-note">Mini never reads your AI login tokens. Install free Automater Lite to stream live quota rings and usage bars here automatically.</span></div></div>'
+      : '<div class="setting-row"><div class="model-names"><span class="setting-label">Shared cache</span><span class="setting-note">Mini never reads your AI login tokens. Connect a desktop companion to stream live quota rings locally.</span></div></div>');
+  const companionGroup = state.official && !hasLive && !state.settings.hideLitePreview
+    ? settingsGroup(
+      'Companion app',
+      `<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Free companion for live AI usage rings, charts, and alerts across every provider.</span></div><div class="setting-actions"><button type="button" class="chip-button" data-action="open-lite-download">Install Lite (free) ↗</button><button type="button" class="chip-button" data-action="hide-lite-preview">Dismiss</button></div></div>`,
+    )
+    : (state.official && hasLive && !state.settings.hideLitePreview
+      ? settingsGroup('Every provider', '<div class="setting-row"><div class="model-names"><span class="setting-label">Automater Lite</span><span class="setting-note">Shows usage for every AI tool you use, with alerts before a limit.</span></div><button type="button" class="chip-button" data-action="destination" data-value="lite" data-menu="usage">Get Lite ↗</button></div>')
+      : '');
   return settingsGroup(`Show in the strip and footer (up to ${MAX_USAGE_PICKS})`, rows)
     + settingsGroup('Where the numbers come from', source)
-    + upgradeGroup;
+    + companionGroup;
 }

@@ -12,7 +12,7 @@ use automater_wingsuit_core::{Command, SemanticTree};
 #[cfg(any(target_os = "linux", test))]
 use automater_wingsuit_core::Rect;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -22,6 +22,23 @@ pub const APP_OUT_OF_REACH: &str = "The app you picked could not be reached. Bri
 
 /// Told when a window of Mini itself lies over the place and does not let the step through.
 pub const MINI_IN_THE_WAY: &str = "Mini is in the way. Move it, then try again.";
+
+static APP_WINDOWS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// A window of this program that shows something foreign, like a website, counts as an app like any
+/// other for as long as this is on. Windows: its handle. Linux: its X11 number. Mac: its `NSWindow`.
+pub fn count_as_app(window: u64, on: bool) {
+    let mut apps = APP_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+    if on {
+        apps.insert(window);
+    } else {
+        apps.remove(&window);
+    }
+}
+
+pub(crate) fn counts_as_app(window: u64) -> bool {
+    APP_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner).contains(&window)
+}
 
 /// How long the app may take to come to the front.
 const FORWARD: Duration = Duration::from_secs(1);
@@ -294,8 +311,7 @@ mod native {
         /// The app that was in use before this program, while this one has the keyboard: somebody
         /// typed an order here or clicked on Allow.
         pub(crate) fn behind() -> Option<Self> {
-            let front = process_of(unsafe { GetForegroundWindow() })?;
-            if front.pid != std::process::id() {
+            if !mini_has_keyboard() {
                 return None;
             }
             let is_app = |window: &HWND| {
@@ -383,7 +399,10 @@ mod native {
     /// A list that opens in the page of Mini is a window of another program, and belongs to one of
     /// Mini.
     fn is_mini(window: HWND) -> bool {
-        let of_mini = |part| process_of(part).is_some_and(|process| process.pid == std::process::id());
+        let of_mini = |part: HWND| {
+            process_of(part).is_some_and(|process| process.pid == std::process::id())
+                && !super::counts_as_app(part.0 as usize as u64)
+        };
         [GA_ROOT, GA_ROOTOWNER].into_iter().any(|kind| of_mini(unsafe { GetAncestor(window, kind) }))
     }
 
@@ -817,7 +836,9 @@ mod native {
     pub(super) fn is_mini_at(x: i32, y: i32) -> bool {
         let is_mini = |screen: &Screen| {
             let there = screen.outer_at(x, y)?;
-            Some(screen.of(std::process::id()).iter().any(|(outer, _)| *outer == there))
+            Some(screen.of(std::process::id()).iter().any(|&(outer, client)| {
+                outer == there && !super::counts_as_app(client.into())
+            }))
         };
         Screen::open().and_then(|screen| is_mini(&screen)).unwrap_or(false)
     }
@@ -1231,7 +1252,7 @@ mod native {
     }
 
     pub(super) fn is_mini_at(x: i32, y: i32) -> bool {
-        screen().is_ok_and(|screen| !mac_tree::own_windows(Some(middle_of(x, y, screen.scale))).is_empty())
+        screen().is_ok_and(|screen| !mac_tree::own_windows(Some(middle_of(x, y, screen.scale))).0.is_empty())
     }
 
     pub(super) fn in_use() -> Option<Rect> {
@@ -1244,9 +1265,10 @@ mod native {
 
     /// Puts into a picture of the screen what Mini hides on it. What macOS does not show is black.
     pub(crate) fn paint_under_mini(rgba: &mut [u8], width: usize, height: usize) {
-        let taking_clicks = mac_tree::own_windows(None);
-        let (mini, others): (Vec<_>, Vec<_>) =
-            mac_tree::windows().into_iter().partition(|window| window.pid == std::process::id() as i32);
+        let (taking_clicks, apps) = mac_tree::own_windows(None);
+        let (mini, others): (Vec<_>, Vec<_>) = mac_tree::windows().into_iter().partition(|window| {
+            window.pid == std::process::id() as i32 && !apps.contains(&window.number)
+        });
         let mut places = mini.iter().filter(|window| taking_clicks.contains(&window.number)).peekable();
         if places.peek().is_none() {
             return;
@@ -1273,7 +1295,7 @@ mod native {
         pub(super) fn open(&mut self) {
             let Ok(scale) = screen().map(|screen| screen.scale) else { return };
             for &(x, y) in &self.places {
-                for window in mac_tree::own_windows(Some(middle_of(x, y, scale))) {
+                for window in mac_tree::own_windows(Some(middle_of(x, y, scale))).0 {
                     mac_tree::let_through(window, true);
                     self.windows.push(window);
                 }

@@ -65,17 +65,20 @@ const POINTER: i64 = 2147483630;
 
 /// The window that has to be in front for a click there. None when the click arrives as it is:
 /// on an open menu, on a window of this app or beside all windows.
-fn clicked(windows: &[Window], own: i32, x: f64, y: f64) -> Option<&Window> {
+fn clicked<'a>(windows: &'a [Window], own: i32, x: f64, y: f64, through: Option<&[i64]>) -> Option<&'a Window> {
     let mut there = windows.iter().filter(|window| {
         let [left, top, width, height] = window.frame;
         x >= left && y >= top && x < left + width && y < top + height
     });
-    let top = there.find(|window| match window.layer {
-        0 => true,
+    let top = there.find(|window| match (window.layer, through) {
+        // With the host out of the way, its browser still takes clicks. Nothing behind
+        // that window should be activated, even when the browser floats above layer 0.
+        (_, Some(apps)) if window.pid == own => apps.contains(&window.number),
+        (0, _) => true,
         // Panels. What this app floats over the screen lets clicks through or stays on top.
-        1..=19 => window.pid != own,
+        (1..=19, _) => window.pid != own,
         // The menu bar and the menus take a click whatever is in front.
-        24 | 100..POINTER => true,
+        (24 | 100..POINTER, _) => true,
         // The Dock and the Notification Center lie over the whole screen, mostly unseen.
         _ => false,
     })?;
@@ -489,9 +492,10 @@ mod native {
 
     /// The windows of this very app that would get a click there, or without a place anywhere.
     /// macOS learns a moment later what this app did to one of them, so each is asked itself, too.
-    pub(crate) fn own_windows(place: Option<(f64, f64)>) -> Vec<i64> {
+    /// Returns the host windows and the browser windows separately so the latter stay in captures.
+    pub(crate) fn own_windows(place: Option<(f64, f64)>) -> (Vec<i64>, Vec<i64>) {
         let at = place.map(|(x, y)| CGPoint::new(x, CGDisplay::main().bounds().size.height - y));
-        let mut found = Vec::new();
+        let (mut found, mut apps) = (Vec::new(), Vec::new());
         crate::mac_input::on_main_thread_now(|| {
             let gets_it = place.map_or(0, window_at) as isize;
             // SAFETY: the messages have the arguments and the answers that AppKit declares for them.
@@ -514,6 +518,10 @@ mod native {
                 for index in 0..count(windows, sel_registerName(c"count".as_ptr())) {
                     let window = nth(windows, sel_registerName(c"objectAtIndex:".as_ptr()), index);
                     let number = count(window, sel_registerName(c"windowNumber".as_ptr()));
+                    if crate::picked_app::counts_as_app(window as u64) {
+                        apps.push(number as i64);
+                        continue;
+                    }
                     let takes_it = is(window, sel_registerName(c"isVisible".as_ptr()))
                         && !is(window, sel_registerName(c"ignoresMouseEvents".as_ptr()))
                         && at.is_none_or(|at| frame(window, sel_registerName(c"frame".as_ptr())).contains(&at));
@@ -523,7 +531,7 @@ mod native {
                 }
             }
         });
-        found
+        (found, apps)
     }
 
     /// Lets the mouse through a window of this very app, or no longer. AppKit wants to be asked
@@ -559,9 +567,9 @@ mod native {
     /// button under it is not pressed. So the window comes forward before the click. `through`:
     /// what this app has there lets the click through.
     pub(crate) fn bring_forward((x, y): (f64, f64), through: bool) -> Result<()> {
-        let mut windows = windows();
-        windows.retain(|window| !through || window.pid != own());
-        let Some(under) = clicked(&windows, own(), x, y) else { return Ok(()) };
+        let windows = windows();
+        let apps = through.then(|| own_windows(None).1);
+        let Some(under) = clicked(&windows, own(), x, y, apps.as_deref()) else { return Ok(()) };
         let app = app(under.pid);
         let window = element_at(&app, x, y).ok().flatten().and_then(|there| attribute(&there, "AXWindow"));
         window.iter().for_each(do_not_wait_long_for);
@@ -1146,8 +1154,17 @@ mod tests {
     }
 
     #[test]
+    fn a_floating_browser_keeps_the_app_below_it_from_coming_forward() {
+        let browser = Window { number: 42, ..window(MINI, 3, SCREEN) };
+        let windows = desk(vec![window(MINI, 0, SCREEN), browser]);
+        let to = |apps: &[i64]| clicked(&windows, MINI, 300.0, 500.0, Some(apps)).map(|window| window.pid);
+        assert_eq!(to(&[]), Some(TEXTEDIT));
+        assert_eq!(to(&[42]), None);
+    }
+
+    #[test]
     fn a_click_goes_to_the_app_whose_window_is_seen_there() {
-        let to = |top, x, y| clicked(&desk(top), MINI, x, y).map(|window| window.pid);
+        let to = |top, x, y| clicked(&desk(top), MINI, x, y, None).map(|window| window.pid);
         assert_eq!(to(vec![], 300.0, 500.0), Some(TEXTEDIT));
         assert_eq!(to(vec![], 81.0, 290.0), Some(SAFARI));
         assert_eq!(to(vec![window(SAFARI, 3, [200.0, 450.0, 200.0, 100.0])], 300.0, 500.0), Some(SAFARI));

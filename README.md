@@ -21,7 +21,7 @@ MPL-2.0 · Windows · macOS · Linux · Local-first by default · No telemetry �
 - **Small orders run 100% locally with zero AI:** Commands like *"open Calculator"*, *"scroll down"*, *"next tab"*, *"save"*, *"copy"*, *"paste"*, *"undo"*, and *"check my AIs"* execute deterministically on your machine without touching any model.
 - **Three execution modes:** **Background** (default — keeps your mouse free), **Drive** (takes pointer/keyboard step-by-step with a visible screen-edge glow and click ring), and **Live** (voice-duplex or local Hands-Free loop).
 - **Free local voice typing:** Leave out the wake word and Mini dictates locally using open weights (**Parakeet TDT 0.6B v3**, **Streaming Zipformer 20M**, **Silero VAD**) and reads agent replies aloud via **Kokoro 82M**. No word cap, no trial clock, no account.
-- **Monitor & native approvals:** Watch **Claude Code**, **OpenAI Codex**, **Gemini CLI**, **OpenRouter**, **Grok**, and your local **Recall MCP** server. With `automater-mini hook` enabled, approve or deny Claude Code and Codex permission prompts directly from the bar.
+- **Monitor & native approvals:** Watch **Claude Code**, **OpenAI Codex**, and **Gemini CLI** for waiting prompts and approve or deny Claude Code and Codex permission requests natively from the bar via `automater-mini hook`. Install free **Automater Lite** alongside Mini to stream live AI quota rings and usage bars across six providers locally into the same bar (Mini never reads your AI login tokens).
 - **Local Search & built-in Recall MCP:** Unified `Ctrl+K` search across Core 5 local chats (Claude Code, Codex, Gemini CLI, Grok CLI, Grok Bot) and dictation history in a local SQLite FTS5 index with 16 secret-masking rules. Shares its index with [standalone Recall](https://github.com/automater-ai/recall) (`~/.automater-recall/index.db`).
 
 ---
@@ -61,7 +61,7 @@ cargo build -p automater-mini --release --locked --no-default-features --feature
 | **Local Search & Recall MCP** | Never | Local SQLite FTS5 index only |
 | **Speech model downloads** | Only when you enable local voice typing (once, hash-verified) | Upstream model host catalogued in `crates/automater-voice-models` |
 | **BYOK cloud planners** | Only while a Wingsuit job or Live session runs (after first-run consent) | Your chosen provider (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`) |
-| **Usage rings** | Only for providers you explicitly select (every 10 min if no fresh local Lite reading) | Selected provider API |
+| **Usage rings** | Never (read locally from Automater Lite’s shared cache) | Stays on your computer (zero provider API calls or token reads) |
 | **Automater Fast (opt-in)** | Only if you explicitly sign in from Settings | `api.automater.ai` (`Sec-GPC: 1`, accessibility tree & prompt only — no screenshots) |
 | **Auto-updater** | Disabled in community builds | None |
 

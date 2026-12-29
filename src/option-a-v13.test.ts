@@ -825,6 +825,24 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
       expect(height(false)).toBeGreaterThan(height(null));
     });
 
+    it('has room for an answer of several lines', () => {
+      const height = (answer: string, dismissed = false): number => {
+        const view = asking();
+        const ws = view.state.wingsuit!;
+        const task = { ...SAMPLE_V13_WINGSUIT.recentTasks[0], id: 'ws-9', answer };
+        return estimateV13CardHeight({
+          ...view,
+          v13DrawerTab: 'control',
+          wingsuitReplyDismissedId: dismissed ? 'ws-9' : null,
+          state: { ...view.state, wingsuit: { ...ws, pendingConfirm: null, recentTasks: [task] } },
+        });
+      };
+      const long = 'This app is black to Control. '.repeat(6);
+      expect(height(long)).toBeGreaterThan(height('Done.') + 30);
+      expect(height(long, true)).toBe(height('Done.'));
+      expect(height(long.repeat(9)), 'it ends somewhere').toBeLessThan(height('Done.') + 130);
+    });
+
     it('says what it waits for instead of claiming to work', () => {
       expect(currentWorkingStep(asking())).toBe('Press Ctrl+W?');
       expect(renderApp(asking())).not.toContain('>working<');

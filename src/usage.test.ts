@@ -225,7 +225,7 @@ describe('usageSettings', () => {
     expect(two).toContain('data-value="claude" checked');
     expect(two).toContain('data-value="codex" checked');
     expect(two).toMatch(/data-value="kimi">/);
-    expect(two).toContain('Signed in · pick up to 6. Lite shows them all.');
+    expect(two).toContain('Available from Lite · pick up to 6.');
     expect(usageSettings(withPicks(FULL))).toMatch(/data-value="zai"(?! checked) disabled/);
   });
 
@@ -234,38 +234,52 @@ describe('usageSettings', () => {
       ...BOARDS.SettingsUsageNeedsLite.state,
     });
     expect(html).toContain('Needs Lite');
-    expect(html).toContain('Claude only answers its own app. Usage comes from Automater Lite.');
+    expect(html).toContain('Streams locally from free Automater Lite. Mini never reads your AI login tokens.');
   });
 
-  it('describes the source from the readings, including mixed', () => {
+  it('describes Automater Lite as the local usage source and offers a dismissible install card when absent', () => {
     const base = { ...BOARDS.SettingsUsage.state, usage: TWO };
-    expect(usageSettings(base)).toContain('Checked by Mini');
-    expect(usageSettings({
-      ...base,
-      usage: { ...TWO, liteRunning: true },
-    })).toContain('Checked by Mini');
-    expect(usageSettings({
-      ...base,
-      usage: {
-        ...TWO,
-        liteRunning: false,
-        readings: TWO.readings.map((row) => ({ ...row, source: 'lite' as const })),
+    expect(usageSettings(base)).toContain('Numbers from Automater Lite');
+    const empty = usageSettings({
+      ...BOARDS.SettingsUsage.state,
+      usage: { available: [], readings: [], liteRunning: false },
+    });
+    expect(empty).toContain('Powered by Automater Lite (free)');
+    expect(empty).toContain('data-action="open-lite-download"');
+    expect(empty).toContain('data-action="hide-lite-preview"');
+    const dismissed = usageSettings({
+      ...BOARDS.SettingsUsage.state,
+      settings: { ...BOARDS.SettingsUsage.state.settings, hideLitePreview: true },
+      usage: { available: [], readings: [], liteRunning: false },
+    });
+    expect(dismissed).not.toContain('data-action="open-lite-download"');
+  });
+
+  it('renders a dismissible Lite companion bridge card in V13 Monitor when no readings exist, and hides it when dismissed', () => {
+    const emptyView = {
+      hdExpanded: true,
+      v13DrawerTab: 'alerts' as const,
+      v13AlertsFilter: 'usage-speeds' as const,
+      state: {
+        ...BOARDS.StripUsage.state,
+        modelSpeeds: [],
+        usage: { available: [], readings: [], liteRunning: false },
       },
-    })).toContain('Numbers from Automater Lite');
-    const mixed = usageSettings({
-      ...base,
-      usage: {
-        ...TWO,
-        liteRunning: true,
-        readings: [
-          { ...TWO.readings[0], source: 'lite' },
-          { ...TWO.readings[1], source: 'mini' },
-        ],
+    };
+    const emptyHtml = render('StripUsage', emptyView);
+    expect(emptyHtml).toContain('data-lite-usage-bridge');
+    expect(emptyHtml).toContain('data-action="open-lite-download"');
+    expect(emptyHtml).toContain('data-action="hide-lite-preview"');
+
+    const dismissedHtml = render('StripUsage', {
+      ...emptyView,
+      state: {
+        ...emptyView.state,
+        settings: { ...emptyView.state.settings, hideLitePreview: true },
       },
     });
-    expect(mixed).toContain('Lite and Mini');
-    expect(mixed).not.toContain('Numbers from Automater Lite');
-    expect(mixed).not.toContain('Checked by Mini');
+    expect(dismissedHtml).not.toContain('data-lite-usage-bridge');
+    expect(dismissedHtml).not.toContain('data-action="open-lite-download"');
   });
 
   it('escapes every provider string', () => {
@@ -361,7 +375,7 @@ describe('fixture boards', () => {
   it('UsagePopover names Codex and Lite', () => {
     const html = render('UsagePopover');
     expect(html).toContain('aria-label="Codex usage"');
-    expect(html).toContain('checked by Mini');
+    expect(html).toContain('from Automater Lite');
     expect(html).toContain('See every provider in Automater Lite');
   });
 
@@ -372,6 +386,6 @@ describe('fixture boards', () => {
     expect(html).toContain('Antigravity');
     expect(html).toContain('Z.ai GLM');
     expect(html).toContain('Get Lite');
-    expect(html).toContain('Checked by Mini');
+    expect(html).toContain('Numbers from Automater Lite');
   });
 });

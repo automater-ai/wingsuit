@@ -52,6 +52,7 @@ pub fn run_offline_suite(runs: usize) -> BenchReport {
         observation: None,
         target_app: Some("FixtureApp".into()),
         unchanged: false,
+        app_is_black: false,
         elements: vec![SemanticElement {
             ref_id: 1,
             role: "TextField".into(),

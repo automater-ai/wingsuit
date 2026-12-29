@@ -420,6 +420,12 @@ impl HttpPlanner {
         if let Some(app) = &req.tree.target_app {
             out.push_str(&format!("Target app: {app}\n"));
         }
+        if req.tree.app_is_black {
+            out.push_str(
+                "The window in front is black in the screenshot on purpose: it does not tell where it shows passwords. \
+                 Never guess what is in it. If the request needs that, say that you cannot see it; the person is told why.\n",
+            );
+        }
         if !req.step_history.is_empty() {
             out.push_str("Already completed in previous turns:\n");
             for entry in req.step_history.iter().take(12) {
@@ -1618,6 +1624,7 @@ mod tests {
                 observation: None,
                 target_app: Some("TestApp".into()),
                 unchanged: false,
+                app_is_black: false,
                 elements,
             },
             app_cheatsheet: None,
@@ -1627,6 +1634,10 @@ mod tests {
             step_history: Vec::new(),
         };
         let prompt = HttpPlanner::format_user_prompt(&req);
+        assert!(!prompt.contains("black"));
+        let mut black = req.clone();
+        black.tree.app_is_black = true;
+        assert!(HttpPlanner::format_user_prompt(&black).contains("black in the screenshot on purpose"));
         let el_lines: Vec<&str> = prompt.lines().filter(|l| l.starts_with('#')).collect();
         assert_eq!(el_lines.len(), 55);
         assert!(!prompt.contains("#1 "));

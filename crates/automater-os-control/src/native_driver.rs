@@ -343,6 +343,7 @@ pub struct NativePlatformDriver {
     background: Option<Arc<crate::background::Background>>,
     app: Option<Arc<PickedApp>>,
     others: Option<Arc<OtherApps>>,
+    host_name: Option<&'static str>,
     // Capture-only clients (e.g. live frame refresh) have no input authority.
     seat: Option<Arc<WingsuitSeatArbiter>>,
 }
@@ -360,6 +361,21 @@ impl NativePlatformDriver {
     /// they are in no list. `CaptureScope::OtherApps` is the picture that goes with it.
     pub fn for_other_apps(seat: Arc<WingsuitSeatArbiter>) -> Self {
         Self { others: Some(Arc::default()), ..Self::for_seat(seat) }
+    }
+
+    /// What this program calls itself when it is in the way. Without this: Mini.
+    pub fn called(mut self, name: &'static str) -> Self {
+        self.host_name = Some(name);
+        self
+    }
+
+    fn host_error(&self, error: automater_std::err::Error) -> automater_std::err::Error {
+        if let Some(name) = self.host_name {
+            if error.to_string() == crate::MINI_IN_THE_WAY {
+                return automater_std::err::Error::msg(crate::MINI_IN_THE_WAY.replacen("Mini", name, 1));
+            }
+        }
+        error
     }
 
     /// Acts on the controls of one app and never sends mouse or keyboard input.
@@ -402,6 +418,7 @@ impl NativePlatformDriver {
         })
         .await
         .context("input dispatch join failed")?
+        .map_err(|error| self.host_error(error))
     }
 
     fn send(
@@ -606,6 +623,7 @@ impl PlatformDriver for NativePlatformDriver {
             })
             .await
             .context("app reach worker join failed")?
+            .map_err(|error| self.host_error(error))
         })
     }
 
@@ -1787,7 +1805,8 @@ pub(crate) mod win {
                 GetWindowThreadProcessId(window, Some(&mut process));
                 if IsWindowVisible(window).as_bool() {
                     let found = &mut *(list.0 as *mut Vec<(u64, bool)>);
-                    found.push((window.0 as usize as u64, process == std::process::id()));
+                    let id = window.0 as usize as u64;
+                    found.push((id, process == std::process::id() && !crate::picked_app::counts_as_app(id)));
                 }
             }
             true.into()

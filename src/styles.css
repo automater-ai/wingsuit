@@ -9140,8 +9140,11 @@ button.overview-summary::after, .overview-tile::after {
   font: 500 11.5px/1.35 var(--sans);
   color: var(--hd-ink-1);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  /* As many lines as `replyRoom` makes room for. */
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
 }
 .hd-inline-reply-actions {
   flex: none;

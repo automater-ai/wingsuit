@@ -151,6 +151,9 @@ pub struct SemanticTree {
     pub observation: Option<ObservationId>,
     pub target_app: Option<String>,
     pub unchanged: bool,
+    /// The app in front tells nobody where it shows passwords, so all of it is black in the picture.
+    #[json(default)]
+    pub app_is_black: bool,
     pub elements: Vec<SemanticElement>,
 }
 

@@ -154,7 +154,7 @@ const KEY_COPY: Record<BoardName, string[]> = {
   ],
   UsagePopover: [
     'Codex',
-    'checked by Mini',
+    'from Automater Lite',
     'Weekly limit',
     'See every provider in Automater Lite',
   ],
@@ -170,13 +170,13 @@ const KEY_COPY: Record<BoardName, string[]> = {
     'Codex',
     'Kimi Code',
     'Z.ai GLM',
-    'Checked by Mini',
+    'Numbers from Automater Lite',
     'Get Lite',
   ],
   SettingsUsageNeedsLite: [
     'Needs Lite',
-    'Claude only answers its own app. Usage comes from Automater Lite.',
-    'Lite shows them all',
+    'Streams locally from free Automater Lite. Mini never reads your AI login tokens.',
+    'Available from Lite',
   ],
   SettingsUsageLite: [
     'Numbers from Automater Lite',

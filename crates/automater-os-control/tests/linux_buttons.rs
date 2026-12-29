@@ -480,6 +480,10 @@ impl Stage {
         block_on(NativePlatformDriver::for_seat(self.seat.clone()).read_a11y_tree()).unwrap().elements
     }
 
+    fn is_black(&self) -> bool {
+        block_on(NativePlatformDriver::for_seat(self.seat.clone()).read_a11y_tree()).unwrap().app_is_black
+    }
+
     fn look(&self, places: &[(i32, i32)]) -> Vec<SemanticElement> {
         block_on(NativePlatformDriver::for_seat(self.seat.clone()).look(places)).unwrap().elements
     }
@@ -1741,6 +1745,12 @@ fn an_app_that_is_not_on_the_bus_is_black_also_in_front() {
     let shown = stage.photo(false);
     assert!(shown.is_sent && !stage.is_held());
     assert_eq!((shown.is_white(600, 200), shown.is_white(200, 250)), (false, true));
+    // The person and the AI are told why.
+    assert!(stage.is_black());
+    stage.is(stage.other, "DESKTOP");
+    assert!(!stage.is_black(), "that one is not black");
+    stage.bring_forward(stage.window);
+    assert!(!stage.is_black());
 }
 
 /// A page of WebKit in a window of GTK 3 is another program, and the window does not find what
