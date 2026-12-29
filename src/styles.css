@@ -10746,7 +10746,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-rose-glow: rgba(244, 63, 94, 0.26);
   --v13-shadow: none;
   /* Alternate darker primary tones for the ringless Automater A logo (deep satin finish, zero neon glare) */
-  --v13-logo-info: #165eb3;
+  --v13-logo-info: #2eb896;
   --v13-logo-green: #0c855d;
   --v13-logo-search: #2e78cf;
   --v13-logo-rose: #ae223e;
@@ -10780,7 +10780,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-border-soft: rgba(148, 184, 232, 0.09);
   --v13-hat-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, rgba(0, 0, 0, 0.06) 100%);
   --v13-shadow: 0 12px 32px rgba(2, 7, 16, 0.42);
-  --v13-logo-info: #2a6ec4;
+  --v13-logo-info: #2eb896;
   --v13-logo-green: #10b981;
   --v13-logo-search: #4da3ff;
   --v13-logo-rose: #c42345;
@@ -10803,7 +10803,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-border-soft: rgba(30, 58, 95, 0.08);
   --v13-hat-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.45) 0%, rgba(15, 23, 42, 0.015) 100%);
   --v13-shadow: 0 12px 30px rgba(15, 36, 68, 0.09);
-  --v13-logo-info: #1e5cb3;
+  --v13-logo-info: #0d9473;
   --v13-logo-green: #059669;
   --v13-logo-search: #2563eb;
   --v13-logo-rose: #be123c;
@@ -10825,7 +10825,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-info-glow: rgba(148, 163, 184, 0.08);
   --v13-border-soft: rgba(148, 163, 184, 0.18);
   --v13-shadow: none;
-  --v13-logo-info: #2c66a6;
+  --v13-logo-info: #28a888;
   --v13-logo-green: #0d7c58;
   --v13-logo-search: #3473be;
   --v13-logo-rose: #a7253f;
@@ -10843,7 +10843,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-info-glow: rgba(56, 132, 232, 0.14);
   --v13-border-soft: rgba(96, 154, 224, 0.22);
   --v13-shadow: none;
-  --v13-logo-info: #1d64be;
+  --v13-logo-info: #2eb896;
   --v13-logo-green: #0c855d;
   --v13-logo-search: #3680d4;
   --v13-logo-rose: #ae223e;
@@ -10861,7 +10861,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-info-glow: rgba(29, 86, 232, 0.14);
   --v13-border-soft: rgba(74, 136, 224, 0.20);
   --v13-shadow: none;
-  --v13-logo-info: #1455a8;
+  --v13-logo-info: #24a082;
   --v13-logo-green: #0b7e57;
   --v13-logo-search: #2b71c6;
   --v13-logo-rose: #a8203b;
@@ -10901,7 +10901,7 @@ button.overview-summary::after, .overview-tile::after {
   --v13-rose-border: rgba(225, 29, 72, 0.44);
   --v13-rose-glow: rgba(225, 29, 72, 0.16);
   --v13-shadow: none;
-  --v13-logo-info: #154ea8;
+  --v13-logo-info: #0d8a6b;
   --v13-logo-green: #03664a;
   --v13-logo-search: #185bb5;
   --v13-logo-rose: #a30f34;

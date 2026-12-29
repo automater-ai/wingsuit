@@ -1,28 +1,284 @@
-# Wingsuit — Automater™ Mini
+<div align="center">
+  <img src="docs/media/wingsuit-logo.svg" alt="Automater Wingsuit" width="128" height="128">
+  <h1>Wingsuit — Automater™ Mini</h1>
+  <p><strong>Say the word. Mini does it.</strong></p>
+  <p>
+    Voice-first desktop control (<strong>Wingsuit</strong>), free local dictation, AI agent monitor &amp; native approvals, and local session search + Recall MCP — in one small floating bar.
+  </p>
+  <p>
+    <code>MPL-2.0</code> · <code>Windows</code> · <code>macOS</code> · <code>Linux</code> · <code>Local-first by default</code> · <code>No telemetry</code> · <code>No account required</code>
+  </p>
+  <p>
+    <a href="https://automater.ai/downloads/?app=mini"><strong>Download Installer</strong></a>
+    &nbsp;·&nbsp;
+    <a href="https://automater.ai/mini/">Product Page</a>
+    &nbsp;·&nbsp;
+    <a href="https://automater.ai/changelog/?app=mini">Changelog</a>
+    &nbsp;·&nbsp;
+    <a href="https://github.com/automater-ai/recall">Standalone Recall MCP</a>
+  </p>
+</div>
 
-**Say the word. Mini does it.**
+<br>
 
-Voice-first desktop control (**Wingsuit**), free local dictation, AI agent monitor & approvals, local session search + Recall MCP — in one small floating bar.
-
-MPL-2.0 · Windows · macOS · Linux · Local-first by default · No telemetry · No account required
-
-[Download Installer](https://automater.ai/downloads/?app=mini)
-· [Product Page](https://automater.ai/mini/)
-· [Changelog](https://automater.ai/changelog/?app=mini)
-· [Standalone Recall MCP](https://github.com/automater-ai/recall)
+<p align="center">
+  <a href="https://automater.ai/media/mini-intro-1080p.mp4" title="Watch the 1080p Wingsuit film on automater.ai">
+    <img src="docs/media/hero-video-poster.webp" alt="Watch the 1080p Wingsuit film" width="880">
+  </a>
+  <br>
+  <sub><em>Click the poster above to watch the full 1080p film — or scroll down for live animated walkthroughs.</em></sub>
+</p>
 
 > **Source-build note:** This repository builds **Automater Mini (community build)** with local-first defaults and zero background telemetry. Wingsuit desktop control, Monitor, local Search, Recall MCP, and BYOK/local AI planners work out of the box from source. Local voice dictation and talk-back require the separate [`automater-voice`](https://github.com/automater-ai/automater-voice) worker binary and its native libraries (not bundled in this repo); set `AUTOMATER_MINI_VOICE_WORKER` or place the worker beside the executable. Official signed installers from [automater.ai/downloads](https://automater.ai/downloads/?app=mini) bundle the speech worker.
 
 ---
 
-## What Wingsuit & Mini do
+## Wingsuit in action
 
-- **Wingsuit desktop control:** Start a spoken sentence with **"Wingsuit"** (or press `Ctrl+Alt+W` and type) to run multi-step jobs on your computer — open, click, type, scroll, and switch apps. Every risky action (send, delete, buy, publish, merge, close) pauses and asks for your explicit approval. Password fields are never filled and are blacked out fail-closed before any cloud planner sees a screenshot. Press `Esc` twice from any app to abort immediately.
-- **Small orders run 100% locally with zero AI:** Commands like *"open Calculator"*, *"scroll down"*, *"next tab"*, *"save"*, *"copy"*, *"paste"*, *"undo"*, and *"check my AIs"* execute deterministically on your machine without touching any model.
-- **Three execution modes:** **Background** (default — keeps your mouse free), **Drive** (takes pointer/keyboard step-by-step with a visible screen-edge glow and click ring), and **Live** (voice-duplex or local Hands-Free loop).
-- **Free local voice typing:** Leave out the wake word and Mini dictates locally using open weights (**Parakeet TDT 0.6B v3**, **Streaming Zipformer 20M**, **Silero VAD**) and reads agent replies aloud via **Kokoro 82M**. No word cap, no trial clock, no account.
-- **Monitor & native approvals:** Watch **Claude Code**, **OpenAI Codex**, and **Gemini CLI** for waiting prompts and approve or deny Claude Code and Codex permission requests natively from the bar via `automater-mini hook`. Install free **Automater Lite** alongside Mini to stream live AI quota rings and usage bars across six providers locally into the same bar (Mini never reads your AI login tokens).
-- **Local Search & built-in Recall MCP:** Unified `Ctrl+K` search across Core 5 local chats (Claude Code, Codex, Gemini CLI, Grok CLI, Grok Bot) and dictation history in a local SQLite FTS5 index with 16 secret-masking rules. Shares its index with [standalone Recall](https://github.com/automater-ai/recall) (`~/.automater-recall/index.db`).
+Start a spoken sentence with **"Wingsuit"** (or press `Ctrl+Alt+W` and type) to run multi-step jobs on your computer — open, click, type, scroll, and switch apps.
+
+<p align="center">
+  <img src="docs/media/demo-wingsuit.gif" alt="Wingsuit running a multi-step desktop job from the floating bar" width="840">
+</p>
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/control-app.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/control-app.light.webp">
+        <img src="docs/media/control-app.dark.webp" alt="1. Say or type what you want done" width="100%">
+      </picture>
+      <br>
+      <strong>1. Say or type the job</strong><br>
+      <sub>Start with "Wingsuit" or press <code>Ctrl+Alt+W</code>.</sub>
+    </td>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/control-running.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/control-running.light.webp">
+        <img src="docs/media/control-running.dark.webp" alt="2. Watch every step run live" width="100%">
+      </picture>
+      <br>
+      <strong>2. Watch every step live</strong><br>
+      <sub>Background, Drive, or Live duplex mode.</sub>
+    </td>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/control-confirm-actions.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/control-confirm-actions.light.webp">
+        <img src="docs/media/control-confirm-actions.dark.webp" alt="3. Approve risky actions before they fire" width="100%">
+      </picture>
+      <br>
+      <strong>3. Approve risky actions</strong><br>
+      <sub>Send, delete, buy, publish, merge, or close always pause first.</sub>
+    </td>
+  </tr>
+</table>
+
+### Three execution modes
+
+- **Background (default):** Runs via accessibility & UI automation while keeping your mouse and keyboard free.
+- **Drive:** Takes the pointer and keyboard step-by-step with a visible screen-edge glow and click ring so you can see every target before it clicks.
+- **Live:** Voice-duplex or local Hands-Free loop that talks back as it works.
+
+---
+
+## Safety you can see on screen
+
+When Wingsuit drives your desktop, the screen edge glows and every click target lights up. Password fields are **never filled** and are **blacked out fail-closed** before any cloud planner ever sees a screenshot. Press **`Esc` twice** from any app to abort immediately.
+
+<p align="center">
+  <img src="docs/media/demo-drive.gif" alt="Wingsuit Drive mode with visible click ring and edge glow" width="840">
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/desk-drive.webp" alt="Full desktop view during Wingsuit Drive mode" width="100%">
+      <br>
+      <strong>Visible Drive-mode edge glow</strong><br>
+      <sub>Always obvious when Wingsuit is steering the pointer.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/desk-ask.webp" alt="Full desktop view pausing for confirmation before a risky action" width="100%">
+      <br>
+      <strong>Explicit confirmation gate</strong><br>
+      <sub>Pauses and asks before sending, deleting, buying, or publishing.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/control-drive.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/control-drive.light.webp">
+        <img src="docs/media/control-drive.dark.webp" alt="Drive mode bar controls" width="100%">
+      </picture>
+      <br>
+      <sub>Drive controls with instant pause &amp; <code>Esc×2</code> kill switch</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/control-confirm.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/control-confirm.light.webp">
+        <img src="docs/media/control-confirm.dark.webp" alt="Confirmation prompt card in the floating bar" width="100%">
+      </picture>
+      <br>
+      <sub>One-click Allow / Deny confirmation directly in the bar</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Small orders — 100% local, zero AI
+
+Common desktop orders execute deterministically on your machine without touching any model or sending a single byte:
+
+> *"open Calculator"* · *"scroll down"* · *"next tab"* · *"save"* · *"copy"* · *"paste"* · *"undo"* · *"check my AIs"*
+
+---
+
+## Free local voice typing & talk-back
+
+Leave out the wake word and Mini dictates locally into whatever app has focus using open weights — no word cap, no trial clock, no account.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/listening.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/listening.light.webp">
+        <img src="docs/media/listening.dark.webp" alt="Live local dictation waveform and streaming transcript" width="100%">
+      </picture>
+      <br>
+      <strong>Live local transcription</strong><br>
+      <sub>Streaming words appear in real time while you speak.</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/pasted.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/pasted.light.webp">
+        <img src="docs/media/pasted.dark.webp" alt="Clean text pasted directly into the focused app" width="100%">
+      </picture>
+      <br>
+      <strong>Instant paste at cursor</strong><br>
+      <sub>Drops clean text straight into your editor, chat, or browser.</sub>
+    </td>
+  </tr>
+</table>
+
+| Model | Role | Runs |
+| --- | --- | --- |
+| **Parakeet TDT 0.6B v3** | High-accuracy final transcription | 100% local |
+| **Streaming Zipformer 20M** | Low-latency live word preview | 100% local |
+| **Silero VAD** | Voice activity & silence detection | 100% local |
+| **Kokoro 82M** | Natural talk-back for agent replies & alerts | 100% local |
+
+---
+
+## One small floating bar
+
+Mini stays out of your way at rest, expands on hover or hotkey, and surfaces agent updates without stealing focus.
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/bar-rest.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/bar-rest.light.webp">
+        <img src="docs/media/bar-rest.dark.webp" alt="Compact floating bar at rest" width="100%">
+      </picture>
+      <br>
+      <strong>At rest</strong>
+    </td>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/bar-hover.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/bar-hover.light.webp">
+        <img src="docs/media/bar-hover.dark.webp" alt="Floating bar expanded on hover" width="100%">
+      </picture>
+      <br>
+      <strong>Hover controls</strong>
+    </td>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/bar-news.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/bar-news.light.webp">
+        <img src="docs/media/bar-news.dark.webp" alt="Floating bar showing an incoming agent status update" width="100%">
+      </picture>
+      <br>
+      <strong>Ambient agent status</strong>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Monitor, native approvals, local Search & Recall MCP
+
+Watch **Claude Code**, **OpenAI Codex**, and **Gemini CLI** for waiting prompts and approve or deny Claude Code and Codex permission requests natively from the bar via `automater-mini hook`. Press `Ctrl+K` for instant local SQLite FTS5 search across Core 5 local chats (Claude Code, Codex, Gemini CLI, Grok CLI, Grok Bot) and dictation history with 16 secret-masking rules — sharing the same `~/.automater-recall/index.db` index as [standalone Recall](https://github.com/automater-ai/recall).
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/question.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/question.light.webp">
+        <img src="docs/media/question.dark.webp" alt="Native AI agent permission prompt in the bar" width="100%">
+      </picture>
+      <br>
+      <strong>Native agent approvals</strong><br>
+      <sub>Approve or deny Claude Code &amp; Codex tool prompts from anywhere.</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/search.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/search.light.webp">
+        <img src="docs/media/search.dark.webp" alt="Unified Ctrl+K local search across chats and dictations" width="100%">
+      </picture>
+      <br>
+      <strong>Unified <code>Ctrl+K</code> local search</strong><br>
+      <sub>SQLite FTS5 across local AI sessions and voice transcripts.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/search-chat.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/search-chat.light.webp">
+        <img src="docs/media/search-chat.dark.webp" alt="Reading a matched local AI session with secret masking" width="100%">
+      </picture>
+      <br>
+      <strong>Inspect sessions with secret masking</strong><br>
+      <sub>16 masking rules keep API keys and tokens out of previews &amp; MCP.</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/settings-voice.dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/settings-voice.light.webp">
+        <img src="docs/media/settings-voice.dark.webp" alt="Local voice and model settings drawer" width="100%">
+      </picture>
+      <br>
+      <strong>Clean local settings</strong><br>
+      <sub>Pick models, hotkeys, themes, and planners with zero clutter.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Optional Automater Lite companion bridge (Usage Rings)
+
+Mini never reads your AI login tokens and never polls vendor usage APIs. If you install free **Automater Lite** alongside Mini, Lite writes a local-only usage snapshot that streams live quota rings and usage bars across six AI providers straight into your floating bar.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/monitor-usage.dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/media/monitor-usage.light.webp">
+    <img src="docs/media/monitor-usage.dark.webp" alt="Live AI usage rings streamed locally from Automater Lite" width="560">
+  </picture>
+</p>
 
 ---
 

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Automater Wingsuit</title>
+  <desc id="desc">The arms of a wingsuit pilot draw the Automater A inside the open orbit. The gloved right fist is the satellite dot.</desc>
+  <g id="orbit" fill="#465361">
+    <path d="M24.1 364.5A256 256 0 1 1 478 383.5L447 330A205 205 0 1 0 65 330Q42 339 24.1 364.5Z"/>
+    <path d="M145.5 486.9A256 256 0 0 0 372 484.1L348 439A205 205 0 0 1 178.4 445.7Q169 469 145.5 486.9Z"/>
+
+  </g>
+  <g id="wing-fabric">
+    <path fill="#23887D" d="M163 329L231 216L195 319H278L275 215L359 340L393 462Q343 400 296 398H215Q191 374 163 329Z"/>
+    <path fill="#145D5A" d="M278 270L354 386L380 440L295 357Z"/>
+    <path fill="#104E4C" d="M310 363L367 433L334 407L298 378Z"/>
+  </g>
+  <g id="arms" fill="#62DEC0">
+    <path d="M104 325L181 180Q190 163 202 158Q214 181 241 201L181 315H277L311 378H180Q157 329 104 325Z"/>
+    <path d="M266 199Q295 180 309 144L488 464H392Z"/>
+  </g>
+  <path id="leg-wing" fill="#30AD9D" d="M204 390H302L269 441L253 419L237 441Z"/>
+  <g id="helmet">
+    <path fill="#62DEC0" d="M255 77C289 77 311 102 305 136L299 146Q281 177 261 186H249Q230 177 209 146L205 136C199 102 221 77 255 77Z"/>
+    <path fill="#041017" d="M209 118Q259 104 301 118L296 138Q278 158 255 159Q232 159 214 138Z"/>
+    <path fill="#EFFCF7" d="M245 116Q268 113 293 122L290 132L276 141Q272 125 245 116Z"/>
+  </g>
+  <g id="right-fist" transform="translate(100 410) rotate(28)">
+    <path fill="#071924" d="M-37-76Q-3-84 37-76L35-28H-35Z"/>
+    <path fill="#465361" d="M-30-79Q0-83 30-80L29-60Q0-64-31-60Z"/>
+    <path fill="#62DEC0" d="M-32-64Q-4-71 31-64L32-54Q-3-61-33-54Z"/>
+    <circle r="53" fill="#071924"/>
+    <path fill="#566C7B" d="M-51 2Q-53-26-29-43Q-15-53 7-51Q25-50 37-39Q31-31 31-22L33-5Q11-13-13-8L-40 0Z"/>
+    <path fill="#77919C" d="M-49-10Q-43-38-14-48Q5-55 23-45Q-7-48-21-33L-32-14Z"/>
+    <path fill="#465B6C" d="M-51 12Q-53 6-45 5L-36 4L-32 38Q-47 29-51 12ZM-30 3L-15-1L-9 51Q-22 49-26 43ZM-8-2L8-3L14 50Q7 53-3 52ZM15-3Q34-4 34 8L34 39L21 48Z"/>
+    <path fill="#607788" d="M43-31Q64-5 40 31L40 3L37-18Q36-27 43-31Z"/>
+    <path fill="#91EDD6" d="M-46 10L-37 8L-36 16L-44 17ZM-28 8L-16 4L-15 13L-27 15ZM-7 3L6 2L7 11L-6 12ZM17 3Q27 2 31 6L31 13L18 12Z"/>
+  </g>
+</svg>

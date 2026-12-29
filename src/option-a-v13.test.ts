@@ -132,7 +132,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     const infoHtml = renderApp(v13View());
     expect(infoHtml).toContain('class="v13-brand is-hero-a" data-render-key="v13-brand" data-action="v13-mode-cycle"');
     expect(infoHtml).not.toMatch(/<button[^>]+v13-brand[^>]+data-tauri-drag-region/);
-    expect(infoHtml).toContain('class="v13-hero-a-glyph" style="background:var(--v13-logo-info, #165eb3);"');
+    expect(infoHtml).toContain('class="v13-hero-a-glyph" style="background:var(--v13-logo-info, #2eb896);"');
     expect(infoHtml).not.toContain('v13-hero-ring');
     expect(infoHtml).not.toContain('hd-hero-mark-stack');
 

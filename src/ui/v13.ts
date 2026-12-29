@@ -615,7 +615,7 @@ export function renderV13LeftSlot(view: View, surface: ResolvedBarSurface): stri
     return `<button type="button" class="v13-brand is-amber is-speaker" data-render-key="v13-brand" data-action="v13-talkback-stop" title="Click to silence spoken alert" aria-label="Silence spoken alert">${V13_ICONS.speakerLg}</button>${pillHtml}`;
   }
 
-  let aColor = 'var(--v13-logo-info, #165eb3)';
+  let aColor = 'var(--v13-logo-info, #2eb896)';
   let toneCls = '';
   let aria = 'Cycle Mini mode';
 
@@ -625,7 +625,7 @@ export function renderV13LeftSlot(view: View, surface: ResolvedBarSurface): stri
       toneCls = ' is-amber-a';
       aria = 'Developer Settings open';
     } else {
-      aColor = 'var(--v13-logo-info, #165eb3)';
+      aColor = 'var(--v13-logo-info, #2eb896)';
       toneCls = '';
       aria = 'Settings open';
     }
