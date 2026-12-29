@@ -22,6 +22,7 @@ pub const PUBLIC_NEWS_URL: &str = "https://api.automater.ai/api/public/news/feed
 const PUBLIC_NEWS_API_FALLBACK_URL: &str = "https://app.automater.ai/api/public/news/feeds/headlines";
 
 pub const SPEEDS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
 pub const PUBLIC_NEWS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 #[cfg(feature = "official")]
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -591,6 +592,7 @@ impl PublicNewsPoller {
         self.items.clone()
     }
 
+    #[cfg(test)]
     pub fn due(&self, now: SystemTime) -> bool {
         self.fetched_at.map_or(true, |checked| {
             now.duration_since(checked)

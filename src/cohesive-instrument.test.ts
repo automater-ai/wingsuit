@@ -4,7 +4,7 @@
 // - Honest split bar controls & 3-state [Lite ↗] portal + Community neutrality
 // - Priority 0.5 inline setup & recovery banners inside the 50px pill
 // - Tier 1 popovers: Voice Clipboard + Format Lens, App-Aware Context Pill,
-//   Wingsuit Flight Rack, Watchtower Mini-Stack, Usage Telemetry Strip, Catch Pad
+//   Wingsuit Flight Rack, Watchtower Mini-Stack, Plan Usage Strip, Catch Pad
 // - ⚙ Mini Controls 4 flat avionics racks (Voice · Wingsuit · Tape & AI · Mini)
 // - Interactive Live-Data Automater Lite Showcase (official-only)
 // - Light Mode CSS parity & Privacy / Standalone export contract
@@ -279,7 +279,7 @@ describe('Cohesive 504px Pill-Native Instrument Shell', () => {
     expect(generalHtml).toContain('data-action="toggle-app-context"');
   });
 
-  it('renders Wingsuit Flight Rack, Watchtower Mini-Stack, Usage Telemetry Strip, and Catch Pad', () => {
+  it('renders Wingsuit Flight Rack, Watchtower Mini-Stack, Plan Usage Strip, and Catch Pad', () => {
     // Wingsuit Flight Rack
     const flightHtml = renderApp(barView({ barMode: 'wingsuit', barPopover: 'flight-rack', flightKeyOpen: true }));
     expect(flightHtml).toContain('BRAIN');
@@ -303,7 +303,7 @@ describe('Cohesive 504px Pill-Native Instrument Shell', () => {
     expect(wtHtml).toContain('data-action="bar-alert-check"');
     expect(wtHtml).toContain('data-action="wingsuit-refresh-watchtower"');
 
-    // Usage Telemetry Strip
+    // Plan Usage Strip
     const usageHtml = renderApp(barView({ barPopover: 'usage' }, {
       settings: { ...BOARDS.StripUsage.state.settings },
       usage: BOARDS.StripUsage.state.usage,

@@ -1469,6 +1469,29 @@ impl MiniWingsuit {
             .is_local_only()
     }
 
+    /// True only when hosted opt-in is compiled in AND the user explicitly opted
+    /// into Automater Fast (selected `automater:fast` or has an active hosted session).
+    pub fn is_hosted_opted_in(&self) -> bool {
+        #[cfg(feature = "hosted-optin")]
+        {
+            let g = lock(&self.inner);
+            is_fast(&g.provider_spec) || self.hosted.snapshot().connected
+        }
+        #[cfg(not(feature = "hosted-optin"))]
+        {
+            false
+        }
+    }
+
+    /// True only when the user's active Wingsuit provider is explicitly Codex CLI.
+    pub fn is_codex_provider_selected(&self) -> bool {
+        let g = lock(&self.inner);
+        matches!(
+            ProviderSpec::parse(&g.provider_spec),
+            Ok(ProviderSpec::LocalCli { ref cli, .. }) if cli.eq_ignore_ascii_case("codex")
+        )
+    }
+
     /// Clears recent Wingsuit task projections, action receipts, Jev telemetry,
     /// and resets the undo journal/depth.
     pub fn clear_recent_activity(&self) {
@@ -6057,5 +6080,18 @@ mod tests {
             .unwrap();
         assert!(risky_ans.probability >= 0.9, "destructive action must fail-closed");
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1, "destructive action must call Jev");
+    }
+
+    #[test]
+    fn codex_provider_selected_only_matches_codex_cli() {
+        let dir = crate::paths::tests::Scratch::new("codex-provider-gate");
+        let ws = MiniWingsuit::new(&dir.0, &dir.0.join("shared"));
+        assert!(!ws.is_codex_provider_selected(), "default provider must not pre-warm codex");
+        for spec in ["fake:demo", "ollama:llama3", "openai:gpt-5", "cli:claude"] {
+            ws.set_provider(spec.into()).unwrap();
+            assert!(!ws.is_codex_provider_selected(), "{spec} must not pre-warm codex");
+        }
+        ws.set_provider("cli:codex".into()).unwrap();
+        assert!(ws.is_codex_provider_selected(), "cli:codex must enable codex pre-warm");
     }
 }

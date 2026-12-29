@@ -288,9 +288,12 @@ fn parse_account_role(me: &Value) -> (Option<String>, bool) {
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .map(str::to_owned);
+    #[cfg(feature = "official")]
     let is_super_admin = role
         .as_deref()
         .is_some_and(|r| r.eq_ignore_ascii_case("superadmin"));
+    #[cfg(not(feature = "official"))]
+    let is_super_admin = false;
     (role, is_super_admin)
 }
 
@@ -1155,13 +1158,14 @@ mod tests {
 
     #[test]
     fn super_admin_role_is_strictly_gated_to_superadmin() {
+        let expect_super = cfg!(feature = "official");
         assert_eq!(
             parse_account_role(&json!({"role": "superadmin"})),
-            (Some("superadmin".into()), true)
+            (Some("superadmin".into()), expect_super)
         );
         assert_eq!(
             parse_account_role(&json!({"role": "SUPERADMIN"})),
-            (Some("SUPERADMIN".into()), true)
+            (Some("SUPERADMIN".into()), expect_super)
         );
         assert_eq!(
             parse_account_role(&json!({"role": "admin"})),

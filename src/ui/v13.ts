@@ -3249,8 +3249,8 @@ export function renderSuperAdminDevDock(view: View): string {
       </div>`
     : '';
 
-  return `<aside class="v13-dev-dock${expanded ? ' is-open' : ''}${tel.isActiveNow ? ' is-active' : ''}" data-render-key="v13-dev-dock" role="region" aria-label="Super Admin Developer Tools">
-    <button type="button" class="v13-dev-bar" data-action="v13-dev-toggle" aria-expanded="${expanded}" title="Super Admin Live Telemetry (${escapeHtml(tel.activeState)}) · ${escapeHtml(tel.primaryEndpoint)} — click to ${expanded ? 'collapse' : 'expand'}">
+  return `<aside class="v13-dev-dock${expanded ? ' is-open' : ''}${tel.isActiveNow ? ' is-active' : ''}" data-render-key="v13-dev-dock" role="region" aria-label="Official Developer Diagnostics">
+    <button type="button" class="v13-dev-bar" data-action="v13-dev-toggle" aria-expanded="${expanded}" title="Official Local Diagnostics (${escapeHtml(tel.activeState)}) · ${escapeHtml(tel.primaryEndpoint)} — click to ${expanded ? 'collapse' : 'expand'}">
       <span class="v13-dev-tag"><i class="v13-dev-led" aria-hidden="true"></i>DEV</span>
       <span class="v13-dev-kv"><em class="v13-dev-k">NET</em><b title="${escapeHtml(tel.primaryProvider)}">${escapeHtml(compactNet)}</b></span>
       <span class="v13-dev-sep" aria-hidden="true">·</span>

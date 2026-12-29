@@ -409,10 +409,9 @@ pub fn run() {
                 if host.poll_chats(false) {
                     commands::emit_state(&handle, &host);
                 }
-                // Background pre-warm so clicking "Tap to talk" is instant (<100 ms)
-                // and persistent locked-down `codex app-server` is hot in the user's
-                // active mode (Guide/Drive) before turn 1.
-                if host.wingsuit.has_codex_cli() {
+                // Background pre-warm ONLY when Codex CLI is both installed AND the user's
+                // selected Wingsuit provider (never silently spawn `codex app-server`).
+                if host.wingsuit.has_codex_cli() && host.wingsuit.is_codex_provider_selected() {
                     let active_mode = host.wingsuit.current_mode();
                     tauri::async_runtime::spawn(async move {
                         let _ = automater_wingsuit_core::warm_codex_app_server_for_mode(active_mode).await;

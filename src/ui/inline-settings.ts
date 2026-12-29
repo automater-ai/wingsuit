@@ -641,7 +641,7 @@ function renderSuperAdminDevPanel(view: View): { body: string; foot: string } {
 
   return {
     body: `<div class="v13-set-sec" data-render-key="v13-settings-dev">
-      <div class="v13-set-kicker is-amber"><span>Super Admin Diagnostics</span><span class="v13-set-ok">● Verified</span></div>
+      <div class="v13-set-kicker is-amber"><span>Official Diagnostics</span><span class="v13-set-ok">● Verified</span></div>
       <div class="v13-set-group">
         <div class="v13-set-row">
           <div class="v13-set-copy"><strong>Live Dev Status Bar</strong><span>Real-time upstream API, model &amp; hops</span></div>

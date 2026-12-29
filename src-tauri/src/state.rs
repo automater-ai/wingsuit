@@ -744,7 +744,12 @@ impl MiniHost {
     /// the progress shows on the Agents card.
     fn start_voice_download(&self, notify: Notify) {
         let models_dir = self.models_dir(&self.current_settings());
-        let Some(entry) = voice_entry().filter(|_| !voice_ready(&models_dir)) else { return };
+        let Some(entry) = voice_entry()
+            .filter(|_| !voice_ready(&models_dir))
+            .map(|entry| apply_edition_voice_urls(entry, self.official))
+        else {
+            return;
+        };
         // The run reports through the card; nobody waits for its answer.
         drop(self.voice_download.start(DownloadSetup {
             models: vec![entry],
@@ -779,8 +784,12 @@ impl MiniHost {
     /// Start (FirstRun board): the missing models, one after another. The
     /// receiver answers when the run ends; `None` while one is running.
     pub fn start_downloads(&self, notify: Notify) -> Option<Receiver<Result<(), String>>> {
+        let official = self.official;
         self.downloads.start(DownloadSetup {
-            models: FIRST_RUN_MODELS.iter().filter_map(|(id, _, _)| first_run_entry(id)).collect(),
+            models: FIRST_RUN_MODELS
+                .iter()
+                .filter_map(|(id, _, _)| first_run_entry(id).map(|e| apply_edition_voice_urls(e, official)))
+                .collect(),
             fetch: Arc::clone(&self.fetch),
             models_dir: self.models_dir(&self.current_settings()),
             shared: self.shared.clone(),
@@ -1816,8 +1825,8 @@ impl MiniHost {
     }
 
     /// Refreshes Mini's public live Model Speeds cache (15-min TTL) ONLY when
-    /// `official && !wingsuit.is_local_only()`. Never touches the network in
-    /// Community builds or local-only mode, and never holds a lock across HTTP.
+    /// `official && wingsuit.is_hosted_opted_in()`. Never touches the network in
+    /// Community builds, local-only mode, or BYOK modes, and never holds a lock across HTTP.
     pub fn poll_model_speeds(&self, force: bool) -> bool {
         let take_busy = matches!(
             self.dictation.view().phase,
@@ -1826,8 +1835,8 @@ impl MiniHost {
         if take_busy {
             return false;
         }
-        let local_only = self.wingsuit.is_local_only();
-        if !self.official || local_only {
+        let hosted_opted_in = self.wingsuit.is_hosted_opted_in();
+        if !self.official || !hosted_opted_in {
             return lock(&self.model_speeds).clear();
         }
         let now = (self.clock)();
@@ -1837,13 +1846,13 @@ impl MiniHost {
         }
         let fetched = model_speeds::fetch_model_speeds(
             self.official,
-            local_only,
+            !hosted_opted_in,
             self.public_feed_http.as_ref(),
             &self.version,
             now,
         );
         let mut poller = lock(&self.model_speeds);
-        if !self.official || self.wingsuit.is_local_only() {
+        if !self.official || !self.wingsuit.is_hosted_opted_in() {
             return poller.clear();
         }
         match fetched {
@@ -1853,15 +1862,15 @@ impl MiniHost {
     }
 
     /// Forces a fresh news refresh (Lite's local cache + optional public news
-    /// fallback/supplement when `official && !local_only`).
+    /// fallback/supplement when `official && is_hosted_opted_in()`).
     pub fn refresh_news(&self) -> bool {
         self.poll_ticker_inner(true, true)
     }
 
     /// Refreshes Mini's ambient ticker cache (newest dictation preview + read-only
     /// local Automater AI News cache, supplemented by public news ONLY when
-    /// `official && !wingsuit.is_local_only()`). Never blocks dictation and
-    /// strictly makes zero network calls in Community builds or local-only mode.
+    /// `official && wingsuit.is_hosted_opted_in()`). Never blocks dictation and
+    /// strictly makes zero network calls in Community builds, local-only mode, or BYOK modes.
     pub fn poll_ticker(&self, force: bool) -> bool {
         self.poll_ticker_inner(force, false)
     }
@@ -1893,8 +1902,8 @@ impl MiniHost {
         let latest_take = need_take.then(|| self.activity.recent_takes(1).into_iter().next());
         let headlines = need_news.then(|| {
             let local = self.scan_local_news_cache(now);
-            let local_only = self.wingsuit.is_local_only();
-            if !self.official || local_only {
+            let hosted_opted_in = self.wingsuit.is_hosted_opted_in();
+            if !self.official || !hosted_opted_in {
                 lock(&self.public_news).clear();
                 return local;
             }
@@ -1902,12 +1911,12 @@ impl MiniHost {
             if should_fetch_public {
                 if let Some(fetched) = model_speeds::fetch_public_news(
                     self.official,
-                    local_only,
+                    !hosted_opted_in,
                     self.public_feed_http.as_ref(),
                     &self.version,
                     now,
                 ) {
-                    if self.official && !self.wingsuit.is_local_only() {
+                    if self.official && self.wingsuit.is_hosted_opted_in() {
                         lock(&self.public_news).store(now, fetched);
                     }
                 }
@@ -2363,7 +2372,7 @@ impl MiniHost {
         let wingsuit_snap = self
             .wingsuit
             .snapshot_with_voice_and_jev(self.wingsuit_voice.snapshot(), jev_enabled);
-        let model_speeds = if self.official && !wingsuit_snap.local_only {
+        let model_speeds = if self.official && self.wingsuit.is_hosted_opted_in() {
             lock(&self.model_speeds).snapshot()
         } else {
             Vec::new()
@@ -2700,6 +2709,29 @@ fn silero_vad_entry() -> VoiceModelCatalogEntry {
         recommended: None,
         size_bytes: Some(2_327_524),
     }
+}
+
+/// In community builds (`!official`), promote pinned upstream URLs
+/// (HuggingFace / GitHub Releases) to primary and drop the Automater CDN
+/// mirror so community builds never contact `media.automater.ai`.
+pub(crate) fn apply_edition_voice_urls(
+    mut entry: VoiceModelCatalogEntry,
+    official: bool,
+) -> VoiceModelCatalogEntry {
+    if official {
+        return entry;
+    }
+    for file in &mut entry.files {
+        if let Some(upstream) = file.fallback_url.take() {
+            file.url = upstream;
+        }
+    }
+    if let Some(archive) = &mut entry.archive {
+        if let Some(upstream) = archive.fallback_url.take() {
+            archive.url = upstream;
+        }
+    }
+    entry
 }
 
 /// The catalog entry of a first-run model.
@@ -4441,9 +4473,10 @@ pub(crate) mod tests {
         ));
         host.public_feed_http = speeds_http.clone();
 
-        // Non-local-only Wingsuit provider so local_only == false.
+        // BYOK provider (`openai:gpt-5`): NOT opted into Automater Fast -> zero HTTP calls even on official builds!
         host.wingsuit.set_provider("openai:gpt-5".into()).unwrap();
         assert!(!host.wingsuit.is_local_only());
+        assert!(!host.wingsuit.is_hosted_opted_in());
 
         // Community build (official == false): zero HTTP calls, empty model_speeds.
         host.official = false;
@@ -4451,47 +4484,101 @@ pub(crate) mod tests {
         assert!(speeds_http.calls().is_empty());
         assert!(host.snapshot().model_speeds.is_empty());
 
-        // Official build + non-local-only: fetches speeds and exposes in snapshot.
+        // Official build + BYOK (not opted into Automater Fast): still zero HTTP calls!
         host.official = true;
-        assert!(host.poll_model_speeds(false));
-        assert_eq!(speeds_http.calls().len(), 1);
-        let snap = host.snapshot();
-        assert_eq!(snap.model_speeds.len(), 1);
-        assert_eq!(snap.model_speeds[0].usage_provider_id, Some(usage::UsageProviderId::Claude));
-
-        // Within 15-min cache TTL: poll_model_speeds(false) makes no extra call.
-        advance(&clock, 60);
-        assert!(!host.poll_model_speeds(false));
-        assert_eq!(speeds_http.calls().len(), 1);
-
-        // Switching Wingsuit to local-only immediately hides/clears cloud speeds & skips HTTP.
-        host.wingsuit.set_provider("fake:demo".into()).unwrap();
-        assert!(host.wingsuit.is_local_only());
+        assert!(!host.poll_model_speeds(true));
+        assert!(speeds_http.calls().is_empty());
         assert!(host.snapshot().model_speeds.is_empty());
-        assert!(host.poll_model_speeds(true));
-        assert_eq!(speeds_http.calls().len(), 1);
 
-        // Public news fallback when official && !local_only.
-        host.wingsuit.set_provider("openai:gpt-5".into()).unwrap();
-        let news_http = Arc::new(model_speeds::tests::FakeFeedHttp::ok(
-            serde_json::json!({
-                "articles": [{
-                    "slug": "automater-v13-launch",
-                    "title": "Automater v13 launches live model speeds",
-                    "publishedAt": "2026-11-24T22:50:00Z"
-                }]
-            })
-            .to_string()
-            .into_bytes(),
-        ));
-        host.public_feed_http = news_http.clone();
-        assert!(host.refresh_news());
-        assert_eq!(news_http.calls().len(), 1);
-        let news_snap = host.snapshot();
-        assert_eq!(news_snap.news_headlines.len(), 1);
-        assert_eq!(
-            news_snap.news_headlines[0].url.as_deref(),
-            Some("https://automater.ai/news/automater-v13-launch/")
-        );
+        #[cfg(feature = "hosted-optin")]
+        {
+            // Official build + explicit Automater Fast opt-in: fetches speeds and exposes in snapshot.
+            host.wingsuit.set_provider("automater:fast".into()).unwrap();
+            assert!(host.wingsuit.is_hosted_opted_in());
+            assert!(host.poll_model_speeds(false));
+            assert_eq!(speeds_http.calls().len(), 1);
+            let snap = host.snapshot();
+            assert_eq!(snap.model_speeds.len(), 1);
+            assert_eq!(snap.model_speeds[0].usage_provider_id, Some(usage::UsageProviderId::Claude));
+
+            // Within 15-min cache TTL: poll_model_speeds(false) makes no extra call.
+            advance(&clock, 60);
+            assert!(!host.poll_model_speeds(false));
+            assert_eq!(speeds_http.calls().len(), 1);
+
+            // Switching Wingsuit to local-only immediately hides/clears cloud speeds & skips HTTP.
+            host.wingsuit.set_provider("fake:demo".into()).unwrap();
+            assert!(host.wingsuit.is_local_only());
+            assert!(host.snapshot().model_speeds.is_empty());
+            assert!(host.poll_model_speeds(true));
+            assert_eq!(speeds_http.calls().len(), 1);
+
+            // Public news fallback ONLY when official && opted into Automater Fast.
+            host.wingsuit.set_provider("automater:fast".into()).unwrap();
+            let news_http = Arc::new(model_speeds::tests::FakeFeedHttp::ok(
+                serde_json::json!({
+                    "articles": [{
+                        "slug": "automater-v13-launch",
+                        "title": "Automater v13 launches live model speeds",
+                        "publishedAt": "2026-11-24T22:50:00Z"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            ));
+            host.public_feed_http = news_http.clone();
+            assert!(host.refresh_news());
+            assert_eq!(news_http.calls().len(), 1);
+            let news_snap = host.snapshot();
+            assert_eq!(news_snap.news_headlines.len(), 1);
+            assert_eq!(
+                news_snap.news_headlines[0].url.as_deref(),
+                Some("https://automater.ai/news/automater-v13-launch/")
+            );
+        }
+    }
+
+    #[test]
+    fn community_voice_downloads_use_direct_upstream_without_automater_cdn() {
+        let mut entries: Vec<_> = FIRST_RUN_MODELS
+            .iter()
+            .filter_map(|(id, _, _)| first_run_entry(id))
+            .collect();
+        entries.push(voice_entry().expect("kokoro entry"));
+        assert_eq!(entries.len(), 4);
+
+        for entry in entries {
+            let community = apply_edition_voice_urls(entry.clone(), false);
+            for file in &community.files {
+                assert!(
+                    file.url.starts_with("https://huggingface.co/")
+                        || file.url.starts_with("https://github.com/"),
+                    "community file URL must be direct upstream: {}",
+                    file.url
+                );
+                assert!(!file.url.contains("media.automater.ai"));
+                assert!(file.fallback_url.is_none());
+            }
+            if let Some(archive) = &community.archive {
+                assert!(
+                    archive.url.starts_with("https://huggingface.co/")
+                        || archive.url.starts_with("https://github.com/"),
+                    "community archive URL must be direct upstream: {}",
+                    archive.url
+                );
+                assert!(!archive.url.contains("media.automater.ai"));
+                assert!(archive.fallback_url.is_none());
+            }
+
+            let official = apply_edition_voice_urls(entry, true);
+            for file in &official.files {
+                assert!(file.url.starts_with("https://media.automater.ai/"));
+                assert!(file.fallback_url.as_deref().is_some_and(|u| u.starts_with("https://huggingface.co/")));
+            }
+            if let Some(archive) = &official.archive {
+                assert!(archive.url.starts_with("https://media.automater.ai/"));
+                assert!(archive.fallback_url.as_deref().is_some_and(|u| u.starts_with("https://github.com/")));
+            }
+        }
     }
 }

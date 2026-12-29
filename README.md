@@ -9,11 +9,11 @@
     <code>MPL-2.0</code> · <code>Windows</code> · <code>macOS</code> · <code>Linux</code> · <code>Local-first by default</code> · <code>No telemetry</code> · <code>No account required</code>
   </p>
   <p>
-    <a href="https://automater.ai/downloads/?app=mini"><strong>Download Installer</strong></a>
+    <a href="https://automater.ai/downloads/?app=mini&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-download&src=github-wingsuit-readme"><strong>Download Installer</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://automater.ai/mini/">Product Page</a>
+    <a href="https://automater.ai/mini/?utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-product&src=github-wingsuit-readme">Product Page</a>
     &nbsp;·&nbsp;
-    <a href="https://automater.ai/changelog/?app=mini">Changelog</a>
+    <a href="https://automater.ai/changelog/?app=mini&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-changelog&src=github-wingsuit-readme">Changelog</a>
     &nbsp;·&nbsp;
     <a href="https://github.com/automater-ai/recall">Standalone Recall MCP</a>
   </p>
@@ -22,14 +22,14 @@
 <br>
 
 <p align="center">
-  <a href="https://automater.ai/media/mini-intro-1080p.mp4" title="Watch the 1080p Wingsuit film on automater.ai">
-    <img src="docs/media/hero-video-poster.webp" alt="Watch the 1080p Wingsuit film" width="880">
+  <a href="https://automater.ai/mini/?watch=film&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-film&src=github-wingsuit-readme" title="Watch the 1:03 1080p Mini + Wingsuit film with sound on automater.ai">
+    <img src="docs/media/hero-video-poster.webp" alt="Play 1080p film: Automater Mini with Wingsuit (1:03)" width="880">
   </a>
   <br>
-  <sub><em>Click the poster above to watch the full 1080p film — or scroll down for live animated walkthroughs.</em></sub>
+  <sub><em>▶ Click to watch the 1:03 1080p film with sound &amp; captions on automater.ai — or scroll down for live animated walkthroughs.</em></sub>
 </p>
 
-> **Source-build note:** This repository builds **Automater Mini (community build)** with local-first defaults and zero background telemetry. Wingsuit desktop control, Monitor, local Search, Recall MCP, and BYOK/local AI planners work out of the box from source. Local voice dictation and talk-back require the separate [`automater-voice`](https://github.com/automater-ai/automater-voice) worker binary and its native libraries (not bundled in this repo); set `AUTOMATER_MINI_VOICE_WORKER` or place the worker beside the executable. Official signed installers from [automater.ai/downloads](https://automater.ai/downloads/?app=mini) bundle the speech worker.
+> **Source-build note:** This repository builds **Automater Mini (community build)** with local-first defaults and zero background telemetry. Wingsuit desktop control, Monitor, local Search, Recall MCP, and BYOK/local AI planners work out of the box from source. Local voice dictation and talk-back require the separate [`automater-voice`](https://github.com/automater-ai/automater-voice) worker binary and its native libraries (not bundled in this repo); set `AUTOMATER_MINI_VOICE_WORKER` or place the worker beside the executable. Official signed installers from [automater.ai/downloads](https://automater.ai/downloads/?app=mini&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=source-note&src=github-wingsuit-readme) bundle the speech worker.
 
 ---
 
@@ -270,7 +270,7 @@ Watch **Claude Code**, **OpenAI Codex**, and **Gemini CLI** for waiting prompts 
 
 ## Optional Automater Lite companion bridge (Usage Rings)
 
-Mini never reads your AI login tokens and never polls vendor usage APIs. If you install free **Automater Lite** alongside Mini, Lite writes a local-only usage snapshot that streams live quota rings and usage bars across six AI providers straight into your floating bar.
+Mini never reads your AI login tokens and never polls vendor usage APIs. If you install free [**Automater Lite**](https://automater.ai/downloads/?utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=lite-download&src=github-wingsuit-readme) alongside Mini, Lite writes a local-only usage snapshot that streams live quota rings and usage bars across six AI providers straight into your floating bar.
 
 <p align="center">
   <picture>
@@ -278,6 +278,14 @@ Mini never reads your AI login tokens and never polls vendor usage APIs. If you 
     <source media="(prefers-color-scheme: light)" srcset="docs/media/monitor-usage.light.webp">
     <img src="docs/media/monitor-usage.dark.webp" alt="Live AI usage rings streamed locally from Automater Lite" width="560">
   </picture>
+</p>
+
+<p align="center">
+  <a href="https://automater.ai/?watch=lite&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=lite-film&src=github-wingsuit-readme" title="Watch the 1:09 1080p Automater Lite companion tour on automater.ai">
+    <img src="docs/media/lite-video-poster.webp" alt="Play 1080p film: Automater Lite Companion Tour (1:09)" width="840">
+  </a>
+  <br>
+  <sub><em>▶ Click to watch the 1:09 Automater Lite companion tour (1080p HD) on automater.ai.</em></sub>
 </p>
 
 ---
@@ -313,13 +321,29 @@ cargo build -p automater-mini --release --locked --no-default-features --feature
 | Feature | When it connects | Destination |
 | --- | --- | --- |
 | **Cold start (default)** | Never | None (0 bytes sent) |
+| **Crash reporting / analytics / telemetry** | Never | None (zero Sentry, zero telemetry SDKs, zero analytics in the app) |
 | **Small orders & local models** | Never | Stays on your computer (`localhost` Ollama / LM Studio only) |
 | **Local Search & Recall MCP** | Never | Local SQLite FTS5 index only |
-| **Speech model downloads** | Only when you enable local voice typing (once, hash-verified) | Upstream model host catalogued in `crates/automater-voice-models` |
+| **Speech model downloads (Community build)** | Only when you enable local voice typing (once, SHA-256 verified) | Direct from `huggingface.co` and `github.com` (zero `automater.ai` requests) |
+| **Speech model downloads (Official installer)** | Only when you enable local voice typing (once, SHA-256 verified) | `media.automater.ai` mirror, falling back to `huggingface.co` / `github.com` |
 | **BYOK cloud planners** | Only while a Wingsuit job or Live session runs (after first-run consent) | Your chosen provider (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`) |
 | **Usage rings** | Never (read locally from Automater Lite’s shared cache) | Stays on your computer (zero provider API calls or token reads) |
+| **Public AI news & model speeds** | Never in Community, local-only, or BYOK modes; only on explicit refresh when opted into Automater Fast in Official builds | `api.automater.ai` (anonymous read-only JSON) |
 | **Automater Fast (opt-in)** | Only if you explicitly sign in from Settings | `api.automater.ai` (`Sec-GPC: 1`, accessibility tree & prompt only — no screenshots) |
 | **Auto-updater** | Disabled in community builds | None |
+
+---
+
+## Local disk & OS access (what stays on your machine)
+
+For full transparency when auditing the source:
+
+- **Foreground window awareness:** Mini checks the active window title/process name once per second in memory so paste formatting and Wingsuit context match the focused app. It is never logged to disk or sent over the network.
+- **Local AI chat index:** Mini indexes local transcripts from `~/.claude/projects`, `~/.codex`, `~/.gemini/tmp`, and `~/.grok/sessions` into `~/.automater-recall/index.db` (SQLite FTS5) with 16 built-in secret-masking rules. Nothing leaves your computer.
+- **Loopback-only local IPC:** Mini binds strictly to `127.0.0.1` for local `automater-mini hook` permission prompts and optional local **Automater Lite** companion presence checks.
+- **BYOK environment variable fallback:** When you explicitly select a BYOK cloud provider without a saved keyring entry, Mini checks the standard provider env var (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`). Keys are never sent anywhere except that provider.
+- **No silent CLI daemon spawns:** `codex app-server` is only pre-warmed if Codex CLI is explicitly selected as your active Wingsuit provider.
+- **Optional TypeSafe Jev router:** Disabled by default (`jev_enabled: false`) and makes zero connections unless explicitly opted in.
 
 ---
 
@@ -351,7 +375,7 @@ cargo build -p automater-mini --release --locked --no-default-features --feature
 Built by **Alien Lab**. Our own AI usage, live on the Automater leaderboard. Mini uploads no usage.
 
 <p align="center">
-  <a href="https://automater.ai/leaderboard/u/alienlab">
+  <a href="https://automater.ai/leaderboard/u/alienlab?utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=leaderboard-badge&src=github-wingsuit-readme">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://automater.ai/leaderboard/cards/alienlab.svg?format=insights&period=all_time&theme=dark">
       <source media="(prefers-color-scheme: light)" srcset="https://automater.ai/leaderboard/cards/alienlab.svg?format=insights&period=all_time&theme=light">

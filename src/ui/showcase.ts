@@ -73,7 +73,7 @@ function renderWireframe(tab: ShowcaseTab, m: LiveMetrics): string {
       <div class="sc-wire-pill"><i aria-hidden="true"></i><span>MINI PILL · ${escapeHtml(pillStat)}</span></div>
       <div class="sc-wire-arrow" aria-hidden="true">↓</div>
       <div class="sc-wire-desk">
-        <div class="sc-wire-top"><span>ALL-PROVIDER TELEMETRY</span>${badge}</div>
+        <div class="sc-wire-top"><span>ALL-PROVIDER USAGE</span>${badge}</div>
         <div class="sc-wire-card">
           <div class="sc-wire-row"><span>CLAUDE</span><strong>${escapeHtml(clLabel)}</strong></div>
           <div class="sc-wire-bar"><i style="width:${clWidth}%"></i></div>
@@ -170,7 +170,7 @@ function renderPitch(tab: ShowcaseTab, m: LiveMetrics): string {
 
   switch (tab) {
     case 'usage':
-      return `<div class="sc-eyebrow">ALL-PROVIDER TELEMETRY</div>
+      return `<div class="sc-eyebrow">ALL-PROVIDER USAGE</div>
         <h3 class="sc-title">Every quota &amp; reset alert in one desk.</h3>
         <ul class="sc-bullets">
           <li><strong>${escapeHtml(toolHeadline)}</strong> — Mini shows 2 pill rings; Lite tracks every CLI &amp; API limit.</li>

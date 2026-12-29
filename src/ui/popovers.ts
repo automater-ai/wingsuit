@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Tier 1 pill-native 504px inline micro-popovers: Voice Clipboard Rail + Format
-// Lens, Wingsuit Flight Rack, Watchtower Mini-Stack, Usage Telemetry Strip, and
+// Lens, Wingsuit Flight Rack, Watchtower Mini-Stack, Plan Usage Strip, and
 // Drop-Down Voice Catch Pad. Pure: View in, escaped HTML out.
 
 import {
@@ -584,7 +584,7 @@ export function renderReceiptsPopover(view: View): string {
   );
 }
 
-/** 4. Usage Telemetry Strip (flush horizontal 5h/weekly micro-bars + provider selector). */
+/** 4. Plan Usage Strip (flush horizontal 5h/weekly micro-bars + provider selector). */
 export function renderUsagePopover(view: View): string {
   const { state } = view;
   const picks = state.settings.usageProviders;
@@ -654,13 +654,13 @@ export function renderUsagePopover(view: View): string {
   return wrapSheet(
     view,
     'usage',
-    'Usage Telemetry',
+    'Plan Usage',
     `<div class="sheet-head-row">
       <span class="sheet-kicker">PLAN USAGE</span>
       <span class="rack-muted">${escapeHtml(sourceCopy)}</span>
       <div class="sheet-head-actions">
         <button type="button" class="rack-btn" data-action="usage-refresh" title="Refresh plan usage">${icons.refresh}<span>Refresh</span></button>
-        <button type="button" class="bar-icon-btn is-tiny" title="Close Usage Telemetry (Esc)" aria-label="Close Usage Telemetry" data-action="bar-popover-close">×</button>
+        <button type="button" class="bar-icon-btn is-tiny" title="Close Plan Usage (Esc)" aria-label="Close Plan Usage" data-action="bar-popover-close">×</button>
       </div>
     </div>
     ${telemetryHtml}

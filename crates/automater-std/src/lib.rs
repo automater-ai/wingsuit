@@ -3,7 +3,7 @@
 //! Replaces external utility crates (`dunce`, `hex`, `base64`, `fs2`, `walkdir`,
 //! `wait-timeout`, `anyhow`, `open`, `getrandom`, `zeroize`, `unicode-segmentation`,
 //! `winreg`, `keyring`, `notify-rust`, `notify`, `quick-xml`, `object`, `chrono-tz`,
-//! `sentry`, `zbus`, `indexmap`, `ryu`, `serde`/`serde_json`) and centralizes the
+//! `zbus`, `indexmap`, `ryu`, `serde`/`serde_json`) and centralizes the
 //! single `ring` + `rustls` + `webpki-roots` boundary.
 
 #[cfg(feature = "http")]
@@ -31,7 +31,6 @@ pub mod process;
 pub mod qr;
 pub mod rand;
 pub mod ryu;
-pub mod sentry;
 pub mod sha256;
 pub mod sha384;
 pub mod time;

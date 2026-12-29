@@ -5177,7 +5177,7 @@ button.overview-summary::after, .overview-tile::after {
   color: var(--ink-muted);
 }
 
-/* 4. Usage Telemetry Strip */
+/* 4. Plan Usage Strip */
 .usage-strip-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
