@@ -34,6 +34,7 @@ import {
   type UsageProviderId,
   type VoiceLens,
   type WingsuitAgentDot,
+  type WingsuitPreviewFrame,
 } from './contracts/ipc';
 import {
   advanceCaretSpin,
@@ -153,6 +154,7 @@ import { errorSentence } from './ui/parts';
 import { toggleUsagePick } from './ui/usage';
 import { installSharedLook, refreshSharedLook, stampSharedLook } from './shared-look';
 import { stateGate } from './state-gate';
+import { controlPicture } from './control-picture';
 
 const HISTORY_LIMIT = 200;
 /** A command's state reply never overwrites a newer state event. */
@@ -323,6 +325,7 @@ function render(): void {
     view.stripMenu = false;
   }
   view.now = clock();
+  followControl();
   document.title = view.windowKind === 'settings'
     ? (view.state.official ? 'Automater Mini Settings' : 'Mini Settings')
     : (view.state.official ? 'Automater Mini' : 'Mini (community build)');
@@ -1306,8 +1309,6 @@ function ensureRecentChatsLoaded(force = false): void {
   void loadChatsList(false, null);
 }
 
-let controlPreviewSeq = 0;
-
 function sampleControlPreviewSvg(mode: 'screen' | 'app', appLabel: string): string {
   const safeLabel = appLabel.replace(/[<>&"']/gu, '');
   const svg = mode === 'app'
@@ -1354,50 +1355,54 @@ function sampleControlPreviewSvg(mode: 'screen' | 'app', appLabel: string): stri
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-function refreshControlPreview(modeOverride?: 'screen' | 'app'): void {
-  const mode: 'screen' | 'app' = modeOverride
-    ?? view.v13ControlPreviewMode
-    ?? (view.state.wingsuit?.targetScope === 'private-app' ? 'app' : 'screen');
-  view.v13ControlPreviewMode = mode;
-  view.v13ControlPreviewError = null;
-
+const drawerPicture = controlPicture(async (): Promise<WingsuitPreviewFrame> => {
   if (!hasHost) {
-    const targetLabel = mode === 'app'
-      ? (view.state.activeApp?.label || view.state.wingsuit?.privateApp || 'Cursor')
-      : 'Primary display';
-    view.v13ControlPreviewLoading = false;
-    view.v13ControlPreview = {
-      dataUrl: sampleControlPreviewSvg(mode, targetLabel),
-      width: 640,
-      height: 240,
-      source: mode,
-      targetLabel,
-    };
-    render();
-    return;
+    const { targetScope, privateApp } = view.state.wingsuit!;
+    const source = targetScope === 'private-app' ? 'app' : 'screen';
+    const targetLabel = privateApp ?? 'Primary display';
+    return { dataUrl: sampleControlPreviewSvg(source, targetLabel), width: 640, height: 240, source, targetLabel };
   }
-
-  const seq = ++controlPreviewSeq;
-  view.v13ControlPreviewLoading = true;
+  const frame = await call('mini_wingsuit_preview_frame');
+  return frame.source === 'app' ? { ...frame, dataUrl: await windowAlone(frame.dataUrl) } : frame;
+}, (frame, why) => {
+  // Without a new one the last one stays, but not if Control cannot reach the app any more.
+  if (frame || why !== 'wingsuit_preview_unavailable') view.v13ControlPreview = frame;
+  view.v13ControlPreviewError = why;
   render();
-  void call('mini_wingsuit_preview_frame', { mode })
-    .then((frame) => {
-      if (seq !== controlPreviewSeq) return;
-      view.v13ControlPreviewLoading = false;
-      view.v13ControlPreviewError = null;
-      view.v13ControlPreview = frame;
-      render();
-    })
-    .catch((err) => {
-      if (seq !== controlPreviewSeq) return;
-      view.v13ControlPreviewLoading = false;
-      view.v13ControlPreviewError = typeof err === 'string'
-        ? err
-        : err instanceof Error
-          ? err.message
-          : 'Preview unavailable.';
-      render();
-    });
+});
+
+/** The drawer shows what Control works in. A picture of anything else has to go at once. */
+function followControl(): void {
+  const ws = view.windowKind !== 'settings' && view.hdExpanded && view.v13DrawerTab === 'control' ? view.state.wingsuit : null;
+  if (!drawerPicture.follow(ws ? `${ws.targetScope} ${ws.privateApp} ${ws.privateAppWindow}` : null)) return;
+  view.v13ControlPreview = null;
+  view.v13ControlPreviewError = null;
+}
+
+/** The picture of one app has black around the window. This is the window alone. */
+// ponytail: a window that is black up to its edge is cut a little tighter.
+async function windowAlone(dataUrl: string): Promise<string> {
+  const image = new Image();
+  image.src = dataUrl;
+  await image.decode();
+  const canvas = document.createElement('canvas');
+  const [width, height] = [canvas.width, canvas.height] = [image.naturalWidth, image.naturalHeight];
+  const pen = canvas.getContext('2d');
+  if (!pen) return dataUrl;
+  pen.drawImage(image, 0, 0);
+  const dots = pen.getImageData(0, 0, width, height).data;
+  let [left, top, right, bottom] = [width, height, 0, 0];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4;
+      if (dots[at] + dots[at + 1] + dots[at + 2] < 72) continue;
+      [left, top, right, bottom] = [Math.min(left, x), Math.min(top, y), Math.max(right, x + 1), Math.max(bottom, y + 1)];
+    }
+  }
+  if (right <= left) return dataUrl;
+  [canvas.width, canvas.height] = [right - left, bottom - top];
+  pen.drawImage(image, -left, -top);
+  return canvas.toDataURL('image/png');
 }
 
 function openBarSearch(toggle = false): void {
@@ -3168,9 +3173,6 @@ function submitWingsuitUtterance(override?: string): void {
     view.wingsuitBusy = false;
     hdExpandController.sync();
     render();
-    if (view.hdExpanded && view.v13DrawerTab === 'control') {
-      refreshControlPreview();
-    }
   });
 }
 
@@ -3408,8 +3410,6 @@ function onClick(event: MouseEvent): void {
             } else if (view.hdExpanded && view.v13DrawerTab === 'search') {
               ensureRecentChatsLoaded();
               window.requestAnimationFrame(() => focus('bar-search-input'));
-            } else if (view.hdExpanded && view.v13DrawerTab === 'control') {
-              refreshControlPreview();
             }
           }
         };
@@ -3548,7 +3548,6 @@ function onClick(event: MouseEvent): void {
           view.barMode = 'wingsuit';
           view.v13AlertsOpen = false;
           render();
-          refreshControlPreview();
           window.requestAnimationFrame(() => focus('bar-ws-input'));
         } else if (value === 'dictate') {
           // Clicking the Speak/Dictate nav icon switches mode cleanly without auto-starting the mic.
@@ -3726,7 +3725,6 @@ function onClick(event: MouseEvent): void {
         view.barMode = 'wingsuit';
         view.v13AlertsOpen = false;
         render();
-        refreshControlPreview();
       } else if (value === 'dictate') {
         view.barMode = 'dictate';
         view.v13AlertsOpen = false;
@@ -3869,14 +3867,6 @@ function onClick(event: MouseEvent): void {
     case 'v13-dev-toggle':
       view.v13DevExpanded = !view.v13DevExpanded;
       render();
-      break;
-    case 'v13-control-preview-mode':
-      if (value === 'screen' || value === 'app') {
-        refreshControlPreview(value);
-      }
-      break;
-    case 'v13-control-preview-refresh':
-      refreshControlPreview();
       break;
     case 'v13-open-alert-card': {
       cancelV13ClosingAnimation();
@@ -4948,9 +4938,14 @@ function onClick(event: MouseEvent): void {
       break;
     case 'wingsuit-mode':
       if (value === 'background' || value === 'guide' || value === 'drive' || value === 'dry-run') {
-        if (!hasHost) previewPatchWingsuit({ mode: value });
-        else void run('mini_wingsuit_set_mode', { mode: value });
+        const oneApp = value === 'background';
+        if (hasHost) void run('mini_wingsuit_set_mode', { mode: value });
+        else previewPatchWingsuit({ mode: value, targetScope: oneApp ? 'private-app' : 'screen', privateApp: oneApp ? 'Cursor' : null, choosingApp: false });
       }
+      break;
+    case 'wingsuit-choose-app':
+      if (hasHost) void run('mini_wingsuit_choose_app', { on: value === 'on' });
+      else previewPatchWingsuit({ choosingApp: value === 'on' });
       break;
     case 'wingsuit-target':
       if (value === 'screen' || value === 'private-app' || value === 'ai-fleet') {
@@ -5141,6 +5136,10 @@ function onClick(event: MouseEvent): void {
     case 'wingsuit-reject':
       if (!hasHost) previewPatchWingsuit({ pendingConfirm: null });
       else void run('mini_wingsuit_reject');
+      break;
+    case 'wingsuit-accessibility':
+      if (!hasHost) previewPatchWingsuit({ accessibilityOn: true });
+      else void run('mini_wingsuit_turn_on_accessibility');
       break;
     case 'wingsuit-refresh-watchtower':
       if (!hasHost) render();
@@ -6959,14 +6958,6 @@ async function boot(): Promise<void> {
           hdExpanded: true,
           hdManualExpanded: true,
           v13DrawerTab: 'control',
-          v13ControlPreviewMode: 'app',
-          v13ControlPreview: {
-            dataUrl: sampleControlPreviewSvg('app', 'Cursor'),
-            width: 640,
-            height: 240,
-            source: 'app',
-            targetLabel: 'Cursor',
-          },
           caretSpinDeg: 180,
         };
       } else if (hdParam === 'v13-dictate') {
@@ -7000,21 +6991,13 @@ async function boot(): Promise<void> {
         stateOverrides = v13Base;
         viewOverrides = { barMode: 'wingsuit-input', wingsuitDraft: qParam ?? '' };
       } else if (hdParam === 'v13-control-idle') {
-        stateOverrides = v13Base;
-        const previewModeParam = params.get('preview') === 'screen' ? 'screen' : 'app';
+        const drive = { mode: 'drive', targetScope: 'screen', privateApp: null } as const;
+        stateOverrides = params.get('preview') === 'screen' ? { ...v13Base, wingsuit: { ...v13Base.wingsuit!, ...drive } } : v13Base;
         viewOverrides = {
           hdExpanded: true,
           hdManualExpanded: true,
           barMode: 'wingsuit',
           v13DrawerTab: 'control',
-          v13ControlPreviewMode: previewModeParam,
-          v13ControlPreview: {
-            dataUrl: sampleControlPreviewSvg(previewModeParam, previewModeParam === 'app' ? 'Cursor' : 'Primary display'),
-            width: 640,
-            height: 240,
-            source: previewModeParam,
-            targetLabel: previewModeParam === 'app' ? 'Cursor' : 'Primary display',
-          },
           v13DevExpanded: params.get('dev') === '1',
           caretSpinDeg: 180,
         };

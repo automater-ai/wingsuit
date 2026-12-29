@@ -210,6 +210,9 @@ describe('Wingsuit tab in Automater Mini', () => {
     expect(html).toContain('Confirm before Wingsuit acts');
     expect(html).toContain('data-action="wingsuit-confirm"');
     expect(html).toContain('data-action="wingsuit-reject"');
+    expect(html).not.toContain('data-action="wingsuit-accessibility"');
+    const silent = { ...state, wingsuit: { ...state.wingsuit, accessibilityOn: false } };
+    expect(renderWingsuit(silent, '', false, true, null)).toContain('data-action="wingsuit-accessibility"');
     expect(html).toContain('Test overlay');
     expect(html).toContain('data-action="wingsuit-refresh-watchtower"');
     expect(html).toContain('OpenAI · gpt-4o');

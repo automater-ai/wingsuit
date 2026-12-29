@@ -55,8 +55,9 @@ const COMMUNITY_PROVIDER_CHIPS: readonly { id: string; label: string; action: st
   { id: 'anthropic', label: 'Anthropic', action: 'v13-pick-key-vendor', value: 'anthropic' },
   { id: 'gemini', label: 'Gemini', action: 'v13-pick-key-vendor', value: 'gemini' },
   { id: 'ollama', label: 'Ollama (Local)', action: 'ws-set-provider', value: 'ollama:gemma3:4b' },
-  { id: 'cli', label: 'Codex / Claude CLI', action: 'ws-set-provider', value: 'cli:codex' },
-  { id: 'automater-cloud', label: 'Automater Cloud', action: 'v13-pick-key-vendor', value: 'openrouter' },
+  { id: 'codex', label: 'Codex CLI', action: 'ws-set-provider', value: 'cli:codex' },
+  { id: 'claude-cli', label: 'Claude CLI', action: 'ws-set-provider', value: 'cli:claude' },
+  { id: 'automater-fast', label: 'Automater Fast (Opt-in)', action: 'ws-set-provider', value: 'automater:fast' },
 ];
 
 /** Strictly true ONLY when running an Official build AND logged in as a server-verified superadmin. */
@@ -232,7 +233,7 @@ function renderGeneralPanel(view: View): { body: string; foot: string } {
 
 function renderOfficialAccountCard(view: View): string {
   const ws = view.state.wingsuit;
-  if (!view.state.official) return '';
+  if (!ws?.hosted && !view.state.official) return '';
   const acct = ws?.hosted ?? {
     connected: false,
     codeSent: false,
@@ -250,15 +251,15 @@ function renderOfficialAccountCard(view: View): string {
     const codeSent = acct.codeSent;
     return `<div class="v13-acct-card ws-account" data-render-key="v13-acct-card">
       <div class="v13-acct-top">
-        <strong>${codeSent ? 'Enter 6-digit code' : 'Free Starter Credits'}</strong>
-        <span class="v13-acct-badge">${codeSent ? 'Check inbox' : 'Included'}</span>
+        <strong>${codeSent ? 'Enter 6-digit code' : 'Free Starter Credits (Opt-In)'}</strong>
+        <span class="v13-acct-badge">${codeSent ? 'Check inbox' : 'Optional'}</span>
       </div>
       <div class="v13-acct-sub">${codeSent
-        ? 'Enter the sign-in code sent to your email to unlock your included Automater credits.'
-        : 'Sign in with email to unlock included free credits for Control &amp; Direct Voice—or use your own API key below.'}</div>
+        ? 'Enter the 6-digit code sent to your email to activate Automater Fast.'
+        : 'Creates an Automater account. Sends your request text and visible on-screen labels (buttons, links, tabs, list rows) to Automater — never a screenshot. Live voice sends microphone audio unless set to Hands-Free.'}</div>
       ${errLine}
       <div class="v13-acct-row">
-        <input class="v13-acct-inp" data-hosted-input id="v13-hosted-${codeSent ? 'code' : 'email'}" type="${codeSent ? 'password' : 'email'}" autocomplete="off" spellcheck="false" ${codeSent ? 'maxlength="6" inputmode="numeric"' : 'maxlength="254"'} placeholder="${codeSent ? '6-digit code' : 'you@email.com'}" aria-label="${codeSent ? 'Email sign-in code' : 'Automater email'}" />
+        <input class="v13-acct-inp" data-hosted-input id="v13-hosted-${codeSent ? 'code' : 'email'}" type="${codeSent ? 'text' : 'email'}" autocomplete="${codeSent ? 'one-time-code' : 'off'}" spellcheck="false" ${codeSent ? 'maxlength="6" inputmode="numeric" pattern="[0-9]*"' : 'maxlength="254"'} placeholder="${codeSent ? '6-digit code' : 'you@email.com'}" aria-label="${codeSent ? 'Email sign-in code' : 'Automater email'}" />
         <button type="button" class="v13-acct-btn is-em is-primary" data-action="mini-hosted-${codeSent ? 'verify' : 'send'}">${codeSent ? 'Sign in' : 'Send code →'}</button>
         ${codeSent ? '<button type="button" class="v13-acct-btn is-gh" data-action="mini-hosted-cancel">Cancel</button>' : ''}
       </div>
@@ -550,7 +551,7 @@ function renderAppsPanel(view: View): { body: string; foot: string } {
             <span class="v13-app-badge-box" aria-hidden="true"><img src="/apps/automater-logo-120-mini.webp" alt="" width="36" height="36" draggable="false" /></span>
             <div class="v13-app-card-copy">
               <strong>MINI</strong>
-              <span class="v13-app-tile-sub">Voice dictation</span>
+              <span class="v13-app-tile-sub">Control &amp; voice</span>
             </div>
           </div>
           <div class="v13-app-card-status"><span class="v13-acct-badge">Running</span></div>

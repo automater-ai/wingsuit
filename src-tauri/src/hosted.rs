@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Official Mini only. Native email-code session, Automater credits and text planning.
+//! Optional hosted Automater Fast integration (feature `hosted-optin`, dormant by default at runtime).
+//! Native email-code session, Automater credits and text planning.
 //! Audio, images, history and session credentials never enter the planner payload.
 use automater_std::{base64, crypto::Ed25519KeyPair, http, keyring, zeroize::Zeroizing};
 use automater_wingsuit_core::{BoxFuture, ExecutionMode, PlanRequest, PlannerBackend};
@@ -203,9 +204,10 @@ fn request(path: &str, bearer: Option<&str>, body: Option<Value>) -> Result<Valu
         client
             .post(url)
             .header("Content-Type", "application/json")
+            .header("Sec-GPC", "1")
             .body(body.to_string())
     } else {
-        client.get(url)
+        client.get(url).header("Sec-GPC", "1")
     };
     if let Some(token) = bearer {
         call = call.bearer_auth(token);

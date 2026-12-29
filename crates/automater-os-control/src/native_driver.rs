@@ -544,7 +544,7 @@ impl PlatformDriver for NativePlatformDriver {
             automater_std::runtime::spawn_blocking(move || match app {
                 Some(app) => app.look(&places),
                 #[cfg(windows)]
-                None => win::look(&places),
+                None => win::look(&places, None),
                 #[cfg(target_os = "macos")]
                 None => crate::mac_tree::look_now(None, &places),
                 #[cfg(target_os = "linux")]
@@ -812,6 +812,17 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
         if output.status.success() && !output.stdout.is_empty() {
             let (rgba, width, height) = decode_png_to_rgba(&output.stdout)?;
             let process = linux_active_window_pid().and_then(read_linux_process_identity);
+            let (sensitive_rects, password_detection_uncertain) = match crate::linux_tree::read(None) {
+                Ok(tree) => (
+                    tree.elements
+                        .into_iter()
+                        .filter(|e| e.sensitive)
+                        .map(|e| e.bounds)
+                        .collect(),
+                    false,
+                ),
+                Err(_) => (Vec::new(), true),
+            };
             return Ok(Some(RawFrame {
                 width,
                 height,
@@ -819,8 +830,8 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
                 captured_ms: now_ms(),
                 process,
                 rgba,
-                sensitive_rects: Vec::new(),
-                password_detection_uncertain: false,
+                sensitive_rects,
+                password_detection_uncertain,
             }));
         }
     }
@@ -878,6 +889,17 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
     }
 
     let process = linux_active_window_pid_on(&conn, root).and_then(read_linux_process_identity);
+    let (sensitive_rects, password_detection_uncertain) = match crate::linux_tree::read(None) {
+        Ok(tree) => (
+            tree.elements
+                .into_iter()
+                .filter(|e| e.sensitive)
+                .map(|e| e.bounds)
+                .collect(),
+            false,
+        ),
+        Err(_) => (Vec::new(), true),
+    };
     Ok(RawFrame {
         width: w,
         height: h,
@@ -885,8 +907,8 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
         captured_ms: now_ms(),
         process,
         rgba,
-        sensitive_rects: Vec::new(),
-        password_detection_uncertain: false,
+        sensitive_rects,
+        password_detection_uncertain,
     })
 }
 
@@ -1049,15 +1071,10 @@ fn keys_of(chord: &str) -> Result<Vec<Key>> {
 /// is given by name, and Alt+F4 closes a window. It takes the code of the key as it is.
 #[cfg(target_os = "linux")]
 fn linux_f_key_code(number: u32) -> Option<u8> {
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt as _};
     const BEFORE_F1: u32 = 0xffbd;
 
     let (conn, _) = x11rb::connect(None).ok()?;
-    let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
-    let keyboard = conn.get_keyboard_mapping(first, last - first + 1).ok()?.reply().ok()?;
-    let mut keys = keyboard.keysyms.chunks(keyboard.keysyms_per_keycode.into());
-    let at = keys.position(|symbols| symbols.first() == Some(&(BEFORE_F1 + number)))?;
-    Some(first + at as u8)
+    crate::linux_keys::keys_for(&conn, BEFORE_F1 + number).ok()?.first().copied()
 }
 
 #[cfg(target_os = "linux")]
@@ -1269,7 +1286,7 @@ pub(crate) mod win {
     use std::mem::size_of;
     use windows::core::{w, BOOL};
     use windows::Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
+        Foundation::{CloseHandle, E_FAIL, FILETIME, HWND, LPARAM, POINT, RECT},
         Graphics::Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
             GetDIBits, PatBlt, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
@@ -1282,14 +1299,15 @@ pub(crate) mod win {
                 GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
                 PROCESS_QUERY_LIMITED_INFORMATION,
             },
+            Variant::VARIANT,
         },
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_ButtonControlTypeId,
                 UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
                 UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
-                UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-                UIA_TabItemControlTypeId,
+                UIA_MenuItemControlTypeId, UIA_NativeWindowHandlePropertyId,
+                UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
             },
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -1569,21 +1587,23 @@ pub(crate) mod win {
                 px[3] = 255;
             }
 
-            let sensitive_rects = app
-                .map_or_else(read_tree, PickedApp::read)
-                .map(|t| {
-                    t.elements
-                        .into_iter()
-                        .filter(|e| e.sensitive)
-                        .map(|e| Rect {
-                            x: ((e.bounds.x as f32) / scale).floor() as i32,
-                            y: ((e.bounds.y as f32) / scale).floor() as i32,
-                            width: ((e.bounds.width as f32) / scale).ceil().max(1.0) as u32,
-                            height: ((e.bounds.height as f32) / scale).ceil().max(1.0) as u32,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let (sensitive_rects, password_detection_uncertain) =
+                match app.map_or_else(read_tree, PickedApp::read) {
+                    Ok(t) => (
+                        t.elements
+                            .into_iter()
+                            .filter(|e| e.sensitive)
+                            .map(|e| Rect {
+                                x: ((e.bounds.x as f32) / scale).floor() as i32,
+                                y: ((e.bounds.y as f32) / scale).floor() as i32,
+                                width: ((e.bounds.width as f32) / scale).ceil().max(1.0) as u32,
+                                height: ((e.bounds.height as f32) / scale).ceil().max(1.0) as u32,
+                            })
+                            .collect(),
+                        false,
+                    ),
+                    Err(_) => (Vec::new(), true),
+                };
             // Asked last: once an app is gone, nobody can tell where it showed a password.
             let process = match app {
                 Some(app) => app.process(),
@@ -1598,7 +1618,7 @@ pub(crate) mod win {
                 process,
                 rgba: bgra,
                 sensitive_rects,
-                password_detection_uncertain: false,
+                password_detection_uncertain,
             }))
         }
     }
@@ -1782,7 +1802,7 @@ pub(crate) mod win {
     /// The controls at these places and the one that has the keyboard, in the windows with these
     /// titles. The list of a window leaves out many of them: it ends early, and an open menu is a
     /// window of its own. Without a place that list comes along. An error: the app does not tell.
-    pub(crate) fn look(places: &[(i32, i32)]) -> Result<SemanticTree> {
+    pub(crate) fn look(places: &[(i32, i32)], app: Option<&PickedApp>) -> Result<SemanticTree> {
         const MOST_MS: u32 = 1_000;
         const PAGE_MS: u128 = 100;
         let uia = automation().context("Windows does not tell what is on the screen")?;
@@ -1831,12 +1851,25 @@ pub(crate) mod win {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
+        // Windows overlooks the hole in a window of Mini now and then, for one while that paints.
+        let in_the_app = |found: &windows::core::Result<IUIAutomationElement>| {
+            let (Some(app), Ok(el)) = (app, found) else { return true };
+            // Climbing there step by step takes 100 ms in a deep page.
+            let window = || unsafe {
+                let windowless = uia.CreatePropertyCondition(UIA_NativeWindowHandlePropertyId, &VARIANT::from(0))?;
+                uia.CreateTreeWalker(&uia.CreateNotCondition(&windowless)?)?.NormalizeElement(el)?.CurrentNativeWindowHandle()
+            };
+            window().map_or(true, |window| app.owns(window))
+        };
         let mut tree = SemanticTree::default();
         let mut windows = Vec::new();
         for &(x, y) in places {
             let place = POINT { x, y };
             let window = unsafe { WindowFromPoint(place) };
-            let ask = || unsafe { uia.ElementFromPoint(place) };
+            let ask = || {
+                let mut asked = (0..5).map(|_| unsafe { uia.ElementFromPoint(place) });
+                asked.find(in_the_app).unwrap_or_else(|| Err(E_FAIL.into()))
+            };
             let is_page = window_class(window) == "Chrome_RenderWidgetHostHWND";
             tree.elements.extend(if is_page { in_page(&ask, false)? } else { known(ask(), false)?.0 });
             windows.push(unsafe { GetAncestor(window, GA_ROOT) });
@@ -2215,18 +2248,36 @@ fn mac_open(target: &str) -> Vec<&str> {
 
 #[cfg(target_os = "macos")]
 fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
-    let tmp = std::env::temp_dir().join(format!("wingsuit-cap-{}.png", std::process::id()));
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let tmp = TempFileGuard(
+        std::env::temp_dir().join(format!("wingsuit-cap-{}.png", std::process::id())),
+    );
     let status = ProcessCommand::new("screencapture")
         .args(["-x", "-t", "png"])
-        .arg(&tmp)
+        .arg(&tmp.0)
         .status()?;
     if !status.success() {
         return Ok(None);
     }
-    let bytes = std::fs::read(&tmp)?;
-    let _ = std::fs::remove_file(&tmp);
+    let bytes = std::fs::read(&tmp.0)?;
+    drop(tmp);
     let (rgba, width, height) = decode_png_to_rgba(&bytes)?;
-    let sensitive = read_platform_tree()?.elements.into_iter().filter(|el| el.sensitive);
+    let (sensitive_rects, password_detection_uncertain) = match read_platform_tree() {
+        Ok(tree) => (
+            tree.elements
+                .into_iter()
+                .filter(|el| el.sensitive)
+                .map(|el| el.bounds)
+                .collect(),
+            false,
+        ),
+        Err(_) => (Vec::new(), true),
+    };
     Ok(Some(RawFrame {
         width,
         height,
@@ -2234,8 +2285,8 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
         captured_ms: now_ms(),
         process: None,
         rgba,
-        sensitive_rects: sensitive.map(|el| el.bounds).collect(),
-        password_detection_uncertain: false,
+        sensitive_rects,
+        password_detection_uncertain,
     }))
 }
 

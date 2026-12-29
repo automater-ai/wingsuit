@@ -42,7 +42,7 @@ mod speech;
 mod state;
 mod tray;
 mod usage;
-#[cfg(feature = "official")]
+#[cfg(feature = "hosted-optin")]
 mod hosted;
 mod wingsuit;
 mod wingsuit_live;
@@ -98,15 +98,13 @@ fn hotkey_capture_blocks(app: &tauri::AppHandle) -> bool {
         })
 }
 
-/// Pure rising-edge detector for physical Escape polling (shared by the Windows and
-/// Mac emergency-stop watchers and cross-platform unit tests).
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+/// Pure rising-edge detector for physical Escape polling (shared by the emergency-stop
+/// watchers of all systems and unit tests).
 #[derive(Default)]
 struct EscapeEdgeDetector {
     was_down: bool,
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 impl EscapeEdgeDetector {
     fn reset(&mut self) {
         self.was_down = false;
@@ -328,9 +326,9 @@ pub fn run() {
                     }
                 });
             }
-            // The same on a Mac, which tells every app whether a key is down. A press by
-            // hand lasts longer than the pause between two looks.
-            #[cfg(target_os = "macos")]
+            // The same on a Mac and on Linux (X11), which tell every app whether a key is
+            // down. A press by hand lasts longer than the pause between two looks.
+            #[cfg(not(windows))]
             {
                 let esc_handle = app.handle().clone();
                 let _ = thread::Builder::new().name("mini-wingsuit-escape".into()).spawn(move || {
@@ -396,12 +394,14 @@ pub fn run() {
             thread::spawn(move || {
                 let host = handle.state::<state::MiniHost>();
                 host.refresh_mics();
-                let _ = host.poll_ticker(true);
-                let _ = host.poll_model_speeds(false);
+                // Zero cold-start phone-home: never auto-fetch public news or model
+                // speeds on startup; fetch only when the user opens those views or opts in.
                 let _ = host.poll_lite_presence(true);
                 let _ = host.poll_active_app();
-                #[cfg(feature = "official")]
-                let _ = host.wingsuit.hosted.restore_if_saved();
+                #[cfg(feature = "hosted-optin")]
+                if !host.wingsuit.snapshot().local_only {
+                    let _ = host.wingsuit.hosted.restore_if_saved();
+                }
                 if host.chats.load_cached_summary() {
                     commands::emit_state(&handle, &host);
                 }
@@ -461,11 +461,10 @@ pub fn run() {
                     let host = aux_handle.state::<state::MiniHost>();
                     let ws_dots_changed = host.poll_watchtower(false);
                     let usage_changed = host.poll_usage(false);
-                    let speeds_changed = host.poll_model_speeds(false);
                     let chats_changed = host.poll_chats(false);
                     let ticker_changed = host.poll_ticker(false);
                     let lite_changed = host.poll_lite_presence(false);
-                    if ws_dots_changed || usage_changed || speeds_changed || chats_changed || ticker_changed || lite_changed {
+                    if ws_dots_changed || usage_changed || chats_changed || ticker_changed || lite_changed {
                         commands::emit_state(&aux_handle, &host);
                     }
                     thread::sleep(OWNER_POLL);
@@ -559,6 +558,7 @@ pub fn run() {
             commands::mini_wingsuit_set_api_key,
             commands::mini_wingsuit_set_mode,
             commands::mini_wingsuit_set_target,
+            commands::mini_wingsuit_choose_app,
             commands::mini_wingsuit_preview_frame,
             commands::mini_wingsuit_account,
             commands::mini_wingsuit_set_provider,
@@ -569,6 +569,7 @@ pub fn run() {
             commands::mini_wingsuit_stop,
             commands::mini_wingsuit_confirm,
             commands::mini_wingsuit_reject,
+            commands::mini_wingsuit_turn_on_accessibility,
             commands::mini_wingsuit_refresh_watchtower,
             commands::mini_wingsuit_preview_overlay,
             commands::mini_wingsuit_overlay_ready,

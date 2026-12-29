@@ -102,7 +102,7 @@ impl ProviderSpec {
     /// Plain-English recipient list shown on first-run disclosure and in the strip privacy pill.
     pub fn egress_recipient(&self) -> String {
         match self {
-            Self::Demo => "Nothing leaves this computer (Offline Demo)".into(),
+            Self::Demo => "this computer only (Offline Demo)".into(),
             Self::Ollama { .. } | Self::LmStudio { .. } | Self::OpenAiCompatible { .. } => {
                 "Local loopback server only".into()
             }

@@ -496,7 +496,7 @@ describe('error copy', () => {
 
   it('says what to do about the app you picked within the one line that fits', () => {
     expect(errorSentence('wingsuit_app_out_of_reach').slice(0, 46)).toContain('Bring the app you picked to the front');
-    expect(errorSentence('wingsuit_app_target_unavailable').slice(0, 46)).toContain('The app you picked is closed or hidden.');
+    expect(errorSentence('wingsuit_app_target_unavailable').slice(0, 46)).toContain('That app is closed or hidden. Open it');
   });
 
   it('calls a stopped order stopped', () => {

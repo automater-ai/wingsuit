@@ -27,7 +27,6 @@ import type {
   SummaryReceiver,
   VoiceLens,
   WingsuitLiveVoiceMode,
-  WingsuitTargetScope,
 } from '../contracts/ipc';
 import { sharedLookState, sharedLookStatusLine } from '../shared-look';
 import {
@@ -57,7 +56,7 @@ import {
   toggleSwitch,
 } from './parts';
 import { answersButton, codexAnswers } from './agents';
-import { boundAppDisplayName, flightBrainPills } from './popovers';
+import { flightBrainPills } from './popovers';
 import { shortPath } from './settings';
 import { MAX_USAGE_PICKS, USAGE_PROVIDERS } from './usage';
 import { hostedVoice, providerOptions } from './wingsuit';
@@ -80,12 +79,6 @@ const HORIZON_MODES: readonly { id: HorizonMode; label: string }[] = [
   { id: 'guide', label: 'Guide' },
   { id: 'background', label: 'Background' },
   { id: 'drive', label: 'Drive' },
-];
-
-const FLIGHT_SCOPES: readonly { id: WingsuitTargetScope; label: string }[] = [
-  { id: 'screen', label: 'Screen' },
-  { id: 'private-app', label: 'App' },
-  { id: 'ai-fleet', label: 'Fleet' },
 ];
 
 const KEY_VENDORS: readonly { id: string; label: string }[] = [
@@ -587,23 +580,6 @@ function renderWingsuitTab(view: View): string {
     return `<button type="button" class="sp-chip-btn${active ? ' is-active' : ''}" aria-pressed="${active}" data-action="ws-set-provider" data-value="${escapeHtml(spec)}">${escapeHtml(label)}</button>`;
   }).join('');
 
-  const activeApp = view.state.activeApp ?? null;
-  const boundName = boundAppDisplayName(view.state);
-  const scopeButtons = FLIGHT_SCOPES.map(({ id, label }) => {
-    const active = ws.targetScope === id;
-    const isApp = id === 'private-app';
-    const disabled = isApp && !activeApp && !(active && boundName);
-    const displayLabel = isApp && active && boundName ? `App · ${boundName}` : label;
-    const title = disabled
-      ? ' title="Focus another app first"'
-      : isApp && active && boundName
-        ? ` title="Bound to ${escapeHtml(boundName)}"`
-        : isApp && activeApp
-          ? ` title="Bind scope to ${escapeHtml(activeApp.label)}"`
-          : '';
-    return `<button type="button" class="sp-seg-btn${active ? ' is-active' : ''}" aria-pressed="${active}"${disabled ? ' disabled' : ''}${title} data-action="wingsuit-target" data-value="${id}">${escapeHtml(displayLabel)}</button>`;
-  }).join('');
-
   const savedVendors = ws.savedKeyVendors ?? [];
   const keyVendor = view.wingsuitKeyVendor ?? 'gemini';
   const keyDraft = view.wingsuitKeyDraft ?? '';
@@ -664,15 +640,6 @@ function renderWingsuitTab(view: View): string {
             <span class="sp-row-sub">Blocks all cloud vision &amp; API requests</span>
           </div>
           <div class="sp-row-ctrl">${toggleSwitch('Local-only privacy mode', ws.localOnly === true, 'toggle-wingsuit-local-only', 'is-azure')}</div>
-        </div>
-        <div class="sp-row">
-          <div class="sp-row-copy">
-            <span class="sp-row-title">Target scope</span>
-            <span class="sp-row-sub">Default screen or app boundary</span>
-          </div>
-          <div class="sp-row-ctrl">
-            <div class="sp-seg" role="group" aria-label="Wingsuit scope">${scopeButtons}</div>
-          </div>
         </div>
       </div>
     </div>

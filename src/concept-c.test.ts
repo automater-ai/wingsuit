@@ -277,7 +277,7 @@ describe('Horizon Drift — Concentric 2-Button Pill, Detached Cards & State Mac
     expect(html).toContain('>Guide<');
     expect(html).toContain('>Background<');
     expect(html).toContain('>Drive<');
-    expect(html).toContain('Works step by step in your apps. Your mouse stays free.');
+    expect(html).toContain('Works step by step in one app. Your mouse stays free.');
     // Card 2: Attention row + Full-label Usage + Official Lite ↗
     expect(html).toContain('payments-api');
     expect(html).toContain('Allow cargo test?');

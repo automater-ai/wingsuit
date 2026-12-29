@@ -2,7 +2,7 @@
 // Pieces every view shares: escaping, number and time formats, icons, key
 // chips, switches and take rows. Pure: values in, HTML strings out.
 
-import type { BarState, MiniState, ShortcutStatus, Take } from '../contracts/ipc';
+import type { BarState, MiniState, ShortcutStatus, Take, WingsuitState } from '../contracts/ipc';
 import { shortcutParts } from '../shortcut';
 
 const HTML_ESCAPES: Record<string, string> = {
@@ -43,6 +43,19 @@ export function highlightMatches(text: string, query: string): string {
   }
   if (lastIndex < text.length) out += escapeHtml(text.slice(lastIndex));
   return out;
+}
+
+/** Next to a question about an app that shows Control no buttons (Linux: mostly browsers). */
+export function renderAccessibilityOffer(ws: WingsuitState | null | undefined): string {
+  if (!ws?.pendingConfirm || typeof ws.accessibilityOn !== 'boolean') return '';
+  return ws.accessibilityOn
+    ? `<div class="ws-accessibility" role="status">
+        <span>Accessibility is on. Now restart this app. If Control still asks every time, the app cannot show its buttons.</span>
+      </div>`
+    : `<div class="ws-accessibility">
+        <span>Control cannot see the buttons in this app. Turn on accessibility, then restart the app.</span>
+        <button type="button" class="ws-accessibility-on" data-action="wingsuit-accessibility">Turn on</button>
+      </div>`;
 }
 
 /** Shown only when a section is taller than the active monitor's work area. */
@@ -104,6 +117,8 @@ const ERROR_COPY: Record<string, string> = {
   wingsuit_run_failed: 'Wingsuit could not complete that request. Try switching model or mode.',
   wingsuit_stopped: 'Stopped.',
   wingsuit_needs_accessibility: 'Allow Mini in Privacy & Security > Accessibility (System Settings), then try again.',
+  wingsuit_own_click: 'Mini’s own Control was at work just now, so this did not count. Press it again.',
+  wingsuit_accessibility_failed: 'Mini could not turn on accessibility. Turn it on in the settings of your desktop.',
   wingsuit_cli_timeout: 'The selected CLI timed out. Try a shorter command or switch providers.',
   wingsuit_cli_not_found: 'The selected CLI was not found on PATH. Pick CLI · codex, Ollama, or Offline Demo.',
   wingsuit_cli_auth: 'Sign-in expired for this CLI. Re-sign in or switch to CLI · codex.',
@@ -134,7 +149,9 @@ const ERROR_COPY: Record<string, string> = {
   wingsuit_busy: 'Wait for the current Wingsuit task or Live session to stop first.',
   wingsuit_disclosure_required: 'Allow Wingsuit screen access before running commands.',
   wingsuit_app_not_found: 'Focus another app first to bind App scope.',
-  wingsuit_app_target_unavailable: 'The app you picked is closed or hidden. Open it and pick it again.',
+  wingsuit_app_target_unavailable: 'That app is closed or hidden. Open it, or press Change.',
+  wingsuit_no_app_yet: 'Open an app first. Control works in the one you used last.',
+  wingsuit_preview_unavailable: 'No picture right now.',
   wingsuit_app_out_of_reach: 'Bring the app you picked to the front, then try again.',
   note_too_large: 'Catch Pad exceeds the 64 KiB UTF-8 limit.',
   snippet_too_large: 'Snippet expansion exceeds the 4 KiB UTF-8 limit.',

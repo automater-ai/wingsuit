@@ -965,16 +965,8 @@ pub fn refresh(
             }
         }
     }
-    if picks.is_empty() {
-        for row in &detected {
-            if targets.len() >= MAX_USAGE_PROVIDERS {
-                break;
-            }
-            if row.signed_in && row.creds.is_some() && !targets.contains(&row.provider) {
-                targets.push(row.provider);
-            }
-        }
-    }
+    // When the user has selected zero usage providers, never auto-probe remote
+    // accounts in the background. Local Lite snapshots are still surfaced above.
     if targets.is_empty() {
         return MiniUsage { available, readings: Vec::new(), lite_running };
     }
@@ -1348,11 +1340,11 @@ mod tests {
         let scratch = Scratch::new("usage-auto-six");
         claude_creds(&scratch.0);
         let http = FakeHttp::new(vec![(200, claude_body())]);
-        // Local sign-in with empty picks and no snapshot probes the signed-in local provider.
+        // Local sign-in with empty picks and no snapshot never auto-probes remote providers,
+        // while still surfacing local sign-in availability.
         let local_only = refresh(&scratch.0, Os::Other, &scratch.0.join("missing.json"), &[], &http, "0.1.0", now(), &[], false);
-        assert_eq!(http.calls().len(), 1);
-        assert_eq!(local_only.readings.len(), 1);
-        assert_eq!(local_only.readings[0].provider, UsageProviderId::Claude);
+        assert!(http.calls().is_empty());
+        assert!(local_only.readings.is_empty());
         assert!(local_only.available.iter().any(|row| row.provider == UsageProviderId::Claude && row.signed_in));
 
         // Fresh Lite snapshot with 7 providers collects up to 6 in canonical V13 display order

@@ -40,6 +40,7 @@ import {
   type View,
 } from './ui/app';
 import {
+  estimateV13CardHeight,
   activeV13QuestionHasPreview,
   availableV13AmbientSlides,
   buildQaAnswerPayload,
@@ -550,8 +551,8 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     const controlDrawer = renderApp(v13View({ hdExpanded: true, v13DrawerTab: 'control' }));
     expect(controlDrawer).toContain('class="v13-seg v13-subnav-seg"');
     expect(controlDrawer).toContain('Go Live');
-    expect(controlDrawer).toContain('data-action="wingsuit-mode" data-value="background">Background</button>');
-    expect(controlDrawer).toContain('data-action="wingsuit-mode" data-value="drive">Drive</button>');
+    expect(controlDrawer).toContain('data-value="background"><span class="v13-seg-two"><b>Background</b><small>One app</small></span></button>');
+    expect(controlDrawer).toContain('data-value="drive"><span class="v13-seg-two"><b>Drive</b><small>Full desktop</small></span></button>');
     expect(controlDrawer).not.toContain('data-value="guide"');
     expect(controlDrawer).not.toContain('>Guide<');
 
@@ -785,6 +786,43 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
       expect(count(drawer, 'Press Ctrl+W?')).toBe(1);
       expect(count(drawer, 'data-action="wingsuit-reject">Deny<')).toBe(1);
       expect(count(drawer, 'data-action="wingsuit-confirm">Allow<')).toBe(1);
+    });
+
+    it('offers to turn on accessibility only for an app that shows no buttons', () => {
+      const offer = 'data-action="wingsuit-accessibility"';
+      const shows = (accessibilityOn: boolean | null | undefined, extra: Partial<View> = {}): string => {
+        const view = asking();
+        return renderApp({
+          ...view,
+          ...extra,
+          state: { ...view.state, wingsuit: { ...view.state.wingsuit!, accessibilityOn } },
+        });
+      };
+      const surfaces: Partial<View>[] = [
+        {},
+        { v13ContextCard: { kind: 'alert' } },
+        { v13DrawerTab: 'alerts', v13AlertsOpen: true, v13AlertsFilter: 'actions' },
+      ];
+      for (const extra of surfaces) {
+        expect(count(shows(false, extra), offer)).toBe(1);
+        expect(shows(false, extra)).toContain('Control cannot see the buttons in this app.');
+        // It is on. What is open already has to start again.
+        expect(count(shows(true, extra), offer)).toBe(0);
+        expect(shows(true, extra)).toContain('restart this app');
+        for (const other of [null, undefined]) {
+          expect(shows(other, extra)).not.toContain(offer);
+          expect(shows(other, extra)).not.toContain('restart this app');
+        }
+      }
+      const height = (accessibilityOn: boolean | null): number => {
+        const view = asking();
+        return estimateV13CardHeight({
+          ...view,
+          v13ContextCard: { kind: 'alert' },
+          state: { ...view.state, wingsuit: { ...view.state.wingsuit!, accessibilityOn } },
+        });
+      };
+      expect(height(false)).toBeGreaterThan(height(null));
     });
 
     it('says what it waits for instead of claiming to work', () => {
@@ -1483,7 +1521,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
       expect(appsHtml).toContain(`/apps/automater-logo-120-${id}.webp`);
       expect(appsHtml).toContain(`/apps/${id}.webp`);
     }
-    expect(appsHtml).toContain('Voice dictation');
+    expect(appsHtml).toContain('Control &amp; voice');
     expect(appsHtml).toContain('Agent activity');
     expect(appsHtml).toContain('AI workspace');
     expect(appsHtml).toContain('Remote access');
@@ -1536,28 +1574,6 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     ));
     expect(devWithCore).toContain('<span>CORE</span>');
     expect(devWithCore).toContain('Connected · PID 103316 · :52298 · 48 caps');
-
-    // 7. Control drawer renders Lite-style Active Screenshot & Active App Preview Stage (Screen | App + Refresh)
-    const ctrlStageHtml = renderApp(v13View({
-      hdExpanded: true,
-      barMode: 'wingsuit',
-      v13DrawerTab: 'control',
-      v13ControlPreviewMode: 'app',
-      v13ControlPreview: {
-        dataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
-        width: 640,
-        height: 240,
-        source: 'app',
-        targetLabel: 'Cursor',
-      },
-    }));
-    expect(ctrlStageHtml).toContain('data-render-key="v13-control-stage"');
-    expect(ctrlStageHtml).toContain('class="v13-stage-img"');
-    expect(ctrlStageHtml).toContain('<em>APP</em>');
-    expect(ctrlStageHtml).toContain('<strong>Cursor</strong>');
-    expect(ctrlStageHtml).toContain('data-action="v13-control-preview-mode" data-value="screen"');
-    expect(ctrlStageHtml).toContain('data-action="v13-control-preview-mode" data-value="app"');
-    expect(ctrlStageHtml).toContain('data-action="v13-control-preview-refresh"');
 
     // 4. Left menu pill corner radius tracks parent bar Subtle (10px) vs Pronounced (999px)
     expect(css).toContain('--v13-r-pill: 10px;');
@@ -1825,17 +1841,59 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     expect(mainSrc).toContain("if (kind === 'open' && isV13ShellLayout(resolveBarLayout(view))) return;");
   });
 
-  it('names the app you picked over the preview, not another one that is in front', () => {
-    const named = (privateApp: string | null) => renderApp(v13View(
-      {
-        hdExpanded: true,
-        barMode: 'wingsuit',
-        v13DrawerTab: 'control',
-        v13ControlPreviewMode: 'app',
-        v13ControlPreviewError: 'The app you picked is closed or hidden. Open it and pick it again.',
-      },
-      { activeApp: SAMPLE_ACTIVE_APPS.slack, wingsuit: { ...SAMPLE_V13_WINGSUIT, privateApp } },
-    )).match(/<em>APP<\/em>\s*<strong>(.*?)<\/strong>/)?.[1];
-    expect([named('notes.exe'), named('slack.exe'), named(null)]).toEqual(['notes.exe', 'Slack', 'Slack']);
+  describe('shows what Control works in', () => {
+    const picture = (source: 'app' | 'screen', targetLabel: string) =>
+      ({ dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', width: 640, height: 240, source, targetLabel });
+    const stage = (wingsuit: Partial<WingsuitState>, view: Partial<View> = {}): string => {
+      const html = renderApp(v13View(
+        { hdExpanded: true, barMode: 'wingsuit', v13DrawerTab: 'control', ...view },
+        { activeApp: SAMPLE_ACTIVE_APPS.slack, wingsuit: { ...SAMPLE_V13_WINGSUIT, attentionAgents: 0, bossDots: [], ...wingsuit } },
+      ));
+      return html.slice(html.indexOf('data-render-key="v13-control-stage"'), html.indexOf('v13-live-action-card'));
+    };
+    const oneApp = { mode: 'background', targetScope: 'private-app', privateApp: 'mousepad', privateAppLabel: 'Mousepad' } as const;
+    const desktop = { mode: 'drive', targetScope: 'screen', privateApp: null } as const;
+
+    it('with one switch: no second one, and nothing to refresh', () => {
+      for (const html of [stage(oneApp), stage(desktop)]) {
+        expect(html).not.toMatch(/v13-control-preview|wingsuit-target|refresh/u);
+      }
+    });
+
+    it('is the one app in Background, not another one in front', () => {
+      const html = stage(oneApp, { v13ControlPreview: picture('app', 'Mousepad') });
+      expect(html).toContain('</i>One app</em>');
+      expect(html).toContain('>Mousepad</strong>');
+      expect(html).toContain('alt="Picture of Mousepad"');
+      expect(html).toContain('data-action="wingsuit-choose-app" data-value="on"');
+      expect(html).not.toContain('Slack');
+    });
+
+    it('is everything in Drive', () => {
+      const html = stage(desktop, { v13ControlPreview: picture('screen', 'Primary display') });
+      expect(html).toContain('</i>Full desktop</em><strong>Everything you see</strong>');
+      expect(html).toContain('alt="Picture of your desktop"');
+      expect(html).not.toContain('wingsuit-choose-app');
+    });
+
+    it('never shows a picture of something else', () => {
+      expect(stage(oneApp, { v13ControlPreview: picture('screen', 'Primary display') })).not.toContain('<img');
+      expect(stage(desktop, { v13ControlPreview: picture('app', 'Mousepad') })).not.toContain('<img');
+      expect(stage(oneApp)).toContain('One moment…');
+    });
+
+    it('waits for a click on another window, and can be told to stay', () => {
+      const html = stage({ ...oneApp, choosingApp: true });
+      expect(html).toContain('Click the window you want');
+      expect(html).toMatch(/data-action="wingsuit-choose-app" data-value="off"[^>]*>Keep</u);
+    });
+
+    it('says what to do without an app, or when it is closed', () => {
+      const none = stage({ ...oneApp, privateApp: null, privateAppLabel: null }, { v13ControlPreviewError: 'wingsuit_no_app_yet' });
+      expect(none).toContain('No app yet');
+      expect(none).toContain('Open an app first.');
+      expect(none).not.toContain('wingsuit-choose-app');
+      expect(stage(oneApp, { v13ControlPreviewError: 'wingsuit_app_target_unavailable' })).toContain('That app is closed or hidden.');
+    });
   });
 });

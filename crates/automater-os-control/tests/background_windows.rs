@@ -24,10 +24,16 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use windows::{
-    core::{w, HSTRING, PCWSTR},
+    core::{w, BOOL, HSTRING, PCWSTR},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{CreateSolidBrush, GetWindowRgnBox, MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY, RGN_ERROR},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_NCRENDERING_ENABLED},
+            Gdi::{
+                CreateRectRgn, CreateSolidBrush, GetWindowRgn, GetWindowRgnBox, InvalidateRect, MonitorFromPoint,
+                MONITOR_DEFAULTTOPRIMARY, RGN_ERROR,
+            },
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
@@ -40,7 +46,7 @@ use windows::{
                 GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 MDT_EFFECTIVE_DPI,
             },
-            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU},
+            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_F24},
             WindowsAndMessaging::*,
         },
     },
@@ -67,6 +73,8 @@ const STATUS: i32 = 99;
 const BE_BUSY: u32 = WM_APP;
 /// Sent to the app under test: come to the front, as if the person had clicked on it.
 const BE_USED: u32 = WM_APP + 1;
+/// Sent to the app under test: go away as soon as somebody asks what is in this window.
+const BE_SHY: u32 = WM_APP + 2;
 
 // The colours of the app and of the window over it.
 const GREY: u32 = 0xd0d0d0;
@@ -269,6 +277,8 @@ fn app_under_test() {
     }
 }
 
+static SHY: AtomicBool = AtomicBool::new(false);
+
 /// Writes whatever it notices into its status line, where the tests can read it.
 unsafe extern "system" fn app_proc(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
     let noticed = match message {
@@ -289,6 +299,14 @@ unsafe extern "system" fn app_proc(window: HWND, message: u32, wide: WPARAM, lon
             to_front(window);
             None
         }
+        BE_SHY => {
+            SHY.store(true, Ordering::SeqCst);
+            None
+        }
+        WM_GETOBJECT if SHY.load(Ordering::SeqCst) => {
+            let _ = SetWindowPos(window, None, units(700), units(60), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            None
+        }
         // A key, while no part of the app has the focus.
         WM_CHAR => Some(wide.0 as i32),
         _ => None,
@@ -302,8 +320,15 @@ unsafe extern "system" fn app_proc(window: HWND, message: u32, wide: WPARAM, lon
     DefWindowProcW(window, message, wide, long)
 }
 
+/// While this is set, a window that is done painting begins again.
+static PAINTS: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn plain_proc(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
-    DefWindowProcW(window, message, wide, long)
+    let answer = DefWindowProcW(window, message, wide, long);
+    if message == WM_PAINT && PAINTS.load(Ordering::SeqCst) {
+        let _ = InvalidateRect(Some(window), None, true);
+    }
+    answer
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -394,10 +419,12 @@ fn pointer() -> (i32, i32) {
     (at.x, at.y)
 }
 
-/// Windows lets a program take the front only right after input. A tap on Alt is that.
+/// Windows lets a program take the front only right after input, and an app that was just started
+/// until the person presses a key. No app knows this one. A tap on Alt opens the menu of the app in
+/// front, and on a busy PC that takes the next step.
 fn to_front(window: HWND) {
     for flags in [Default::default(), KEYEVENTF_KEYUP] {
-        let key = KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() };
+        let key = KEYBDINPUT { wVk: VK_F24, dwFlags: flags, ..Default::default() };
         let tap = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } };
         unsafe { SendInput(&[tap], size_of::<INPUT>() as i32) };
     }
@@ -1260,6 +1287,18 @@ fn what_opens_over_the_picked_app_while_it_comes_forward_gets_nothing() {
     }
 }
 
+/// Who asks what is at a place and gets an answer does not know yet that it was still the app.
+#[test]
+#[ignore = "opens windows"]
+fn a_look_during_which_the_picked_app_goes_away_does_not_count() {
+    let stage = Stage::set().picked();
+    let empty = (units(600), units(400));
+    block_on(stage.target.reach(&[empty])).unwrap().expect("an app is picked").unwrap();
+    unsafe { SendMessageW(stage.app, BE_SHY, None, None) };
+    let why = block_on(stage.target.reach(&[empty])).expect_err("the app is not there any more").to_string();
+    assert!(why.contains(automater_os_control::APP_OUT_OF_REACH), "{why}");
+}
+
 /// Windows gives the number of a closed window to a new one, and that can belong to anybody.
 #[test]
 #[ignore = "opens windows"]
@@ -1316,7 +1355,8 @@ fn a_step_goes_through_the_window_of_mini_itself() {
 }
 
 /// Windows decides who gets a click only when the app comes to it. Mini opens after an order or
-/// during it, and lies over the place then.
+/// during it, and lies over the place then. An app with many small jobs seems to be free between
+/// two of them.
 #[test]
 #[ignore = "opens windows"]
 fn a_busy_app_gets_its_click_although_mini_opens_over_the_place() {
@@ -1327,9 +1367,12 @@ fn a_busy_app_gets_its_click_although_mini_opens_over_the_place() {
         let [x, y, w, h] = [left, 40, 300, 500].map(units);
         unsafe { SetWindowPos(HWND(front as *mut _), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
     };
-    for during in [false, true] {
+    let (one, many) = (vec![700], (0..60).map(|job| job * 7 % 25).collect::<Vec<_>>());
+    for (jobs, during) in [(&one, false), (&one, true), (&many, false)] {
         mini_at(700);
-        unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(700), LPARAM(0)) }.unwrap();
+        for job in jobs {
+            unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(*job), LPARAM(0)) }.unwrap();
+        }
         std::thread::sleep(Duration::from_millis(50));
         std::thread::scope(|scope| {
             if during {
@@ -1342,7 +1385,8 @@ fn a_busy_app_gets_its_click_although_mini_opens_over_the_place() {
             mini_at(40);
         });
         std::thread::sleep(Duration::from_millis(1000));
-        assert_eq!(stage.noticed(), format!("[{SAVE}]"), "Mini opened during the step: {during}");
+        let told = format!("{} jobs, Mini opened during the step: {during}", jobs.len());
+        assert_eq!(stage.noticed(), format!("[{SAVE}]"), "{told}");
     }
 }
 
@@ -1364,6 +1408,69 @@ fn a_click_reaches_the_app_although_mini_opens_right_before_it() {
         let there = unsafe { GetAncestor(WindowFromPoint(POINT { x: save.0, y: save.1 }), GA_ROOT) };
         assert_eq!(there, stage.front, "Mini did not open from {bar:?} to {open:?}");
         until("the whole window of Mini", || unsafe { GetWindowRgnBox(stage.front, &mut RECT::default()) } == RGN_ERROR);
+    }
+}
+
+/// Windows draws the frame of a window with a shape itself, and that code gives the window a shape
+/// of its own: over the hole, or after the step. It is at work while Mini paints and whenever Mini
+/// comes to the front or leaves it.
+#[test]
+#[ignore = "opens windows"]
+fn every_step_goes_through_mini_and_leaves_it_whole_while_it_paints() {
+    const STEPS: usize = 30;
+    let stage = Stage::set().picked();
+    let save = stage.find("Save it").bounds.center();
+    let [x, y, w, h] = [40, 40, 700, 500].map(units);
+    unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+    PAINTS.store(true, Ordering::SeqCst);
+    let _ = unsafe { InvalidateRect(Some(stage.front), None, true) };
+    let as_before = || unsafe {
+        let mut frame = BOOL(0);
+        let size = size_of::<BOOL>() as u32;
+        DwmGetWindowAttribute(stage.front, DWMWA_NCRENDERING_ENABLED, &mut frame as *mut _ as *mut _, size).unwrap();
+        frame.as_bool() && GetWindowRgnBox(stage.front, &mut RECT::default()) == RGN_ERROR
+    };
+    for step in 1..=STEPS {
+        assert!(stage.seat.try_claim(now_ms(), true).unwrap());
+        stage.front_comes_back();
+        let there = block_on(stage.target.reach(&[save])).unwrap_or_else(|error| panic!("look {step}: {error}"));
+        let there = there.expect("an app is picked").unwrap();
+        let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
+        assert_eq!(meets, Some("Save it"), "look {step}: {there:#?}");
+        until("Mini to be whole after a look", as_before);
+        stage.front_comes_back();
+        assert!(stage.execute(click(save)).ok, "step {step}");
+        until("Mini to be whole after a step", as_before);
+    }
+    PAINTS.store(false, Ordering::SeqCst);
+    assert_eq!(stage.noticed(), format!("[{SAVE}]").repeat(STEPS));
+}
+
+/// Who asks Windows for the control at a place gets one of Mini if the shape of Mini cannot be read
+/// just then. That happens whenever Mini paints, and here because another one reads it as well.
+#[test]
+#[ignore = "opens windows"]
+fn a_look_through_mini_tells_about_the_app_and_never_about_mini() {
+    let stage = Stage::set().picked();
+    let save = stage.find("Save it").bounds.center();
+    let [x, y, w, h] = [40, 40, 700, 500].map(units);
+    unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+    let (front, done) = (stage.front.0 as usize, AtomicBool::new(false));
+    let looks: Vec<_> = std::thread::scope(|scope| {
+        scope.spawn(|| unsafe {
+            let shape = CreateRectRgn(0, 0, 0, 0);
+            while !done.load(Ordering::SeqCst) {
+                GetWindowRgn(HWND(front as *mut _), shape);
+            }
+        });
+        let looks = (0..100).map(|_| block_on(stage.target.reach(&[save]))).collect();
+        done.store(true, Ordering::SeqCst);
+        looks
+    });
+    for (look, there) in looks.into_iter().enumerate() {
+        let there = there.unwrap().expect("an app is picked").unwrap();
+        let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
+        assert_eq!(meets, Some("Save it"), "look {look}: {there:#?}");
     }
 }
 
@@ -1390,7 +1497,7 @@ fn a_stop_ends_a_step_that_waits_for_the_picked_app() {
     let city = stage.find("City").bounds.center();
     let target = &stage.target;
     let step = || VerifiedCommand { command: click(city), mode: stage.mode, observation_id: None, ax_only: false };
-    for checks in [true, false] {
+    for (checks, stays) in [(true, false), (false, false), (false, true)] {
         let stranger = Stranger::over(place_of(stage.front));
         let stopped = std::thread::scope(|scope| {
             let waits = scope.spawn(|| match checks {
@@ -1399,8 +1506,8 @@ fn a_stop_ends_a_step_that_waits_for_the_picked_app() {
             });
             std::thread::sleep(Duration::from_millis(300));
             block_on(target.stop_all()).unwrap();
-            // From now on the app could be reached.
-            drop(stranger);
+            // From now on the app could be reached, unless the other one stays.
+            let _over = stays.then_some(stranger);
             waits.join().unwrap().expect_err("it went on").to_string()
         });
         assert_eq!(stopped, "Control was stopped before this step was finished.");

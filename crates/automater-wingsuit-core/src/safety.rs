@@ -27,6 +27,20 @@ pub const DEFAULT_DECIDER_CONFIRM_THRESHOLD: f32 = 0.60;
 pub const DEFAULT_BUTTON: &str = "default button";
 /// How the reason begins when Control asks because nobody could look.
 pub const UNSEEN: &str = "the screen cannot be read right now";
+/// The same for an app that shows its buttons and fields to nobody.
+pub const SILENT: &str = "this app does not show its buttons";
+
+/// The error of a look into such an app, with the name of its window.
+#[derive(Clone, Debug)]
+pub struct SilentApp(pub String);
+
+impl std::fmt::Display for SilentApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SILENT)
+    }
+}
+
+impl std::error::Error for SilentApp {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, JsonSerialize, JsonDeserialize)]
 #[json(rename_all = "snake_case")]
@@ -123,8 +137,8 @@ pub struct SafetyContext {
     pub tree: Option<SemanticTree>,
     /// What was there right before the step.
     pub now: Option<SemanticTree>,
-    /// Nobody could tell what was there, or not all of it.
-    pub unseen: bool,
+    /// Nobody could tell what was there, or not all of it: `UNSEEN` or `SILENT`.
+    pub unseen: Option<&'static str>,
     /// What earlier steps hold down.
     pub held: Held,
     pub observation: Option<ObservationId>,
@@ -581,9 +595,9 @@ impl SafetyGate {
             || matches!(cmd, Command::ReleaseMouse) && ctx.held.button.is_some()
             || presses_the_focused(cmd)
             || has_letters(&typed);
-        if ctx.unseen && ctx.mode.allows_mutation() && does_something {
+        if let Some(why) = ctx.unseen.filter(|_| ctx.mode.allows_mutation() && does_something) {
             let what = named.map_or("this step".into(), |el| format!("`{}`", el.label));
-            return confirm(SafetyTier::Tier2AlwaysConfirm, &format!("{UNSEEN}, so nobody can check {what}"));
+            return confirm(SafetyTier::Tier2AlwaysConfirm, &format!("{why}, so nobody can check {what}"));
         }
 
         // --- Tier 3: Microsecond Semantic / AX Fast Path ---

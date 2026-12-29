@@ -514,8 +514,8 @@ describe('Astra Audit Remediation Regressions', () => {
     const rackNoAppHtml = renderApp(barView({ barMode: 'wingsuit', barPopover: 'flight-rack' }, { activeApp: null }));
     expect(rackNoAppHtml).toContain('disabled title="Focus another app first" data-action="wingsuit-target" data-value="private-app"');
 
-    const ctrlNoAppHtml = renderApp(barView({ barPopover: 'controls', controlsTab: 'wingsuit' }, { activeApp: null }));
-    expect(ctrlNoAppHtml).toContain('disabled title="Focus another app first" data-action="wingsuit-target" data-value="private-app"');
+    // The settings page has no second switch for it: Background is one app, Drive is everything.
+    expect(renderApp(barView({ barPopover: 'controls', controlsTab: 'wingsuit' }, { activeApp: null }))).not.toContain('wingsuit-target');
 
     // When VS Code is detected, resolves to Code.exe and displays bound app name
     const withAppView = barView(
@@ -1101,7 +1101,6 @@ describe('Astra Audit Remediation Regressions', () => {
 
     const wsCtrlHtml = renderApp(barView({ windowKind: 'settings', controlsTab: 'wingsuit' }));
     expect(wsCtrlHtml).toContain('Default mode');
-    expect(wsCtrlHtml).toContain('Target scope');
 
     const miniCtrlHtml = renderApp(barView({ windowKind: 'settings', controlsTab: 'mini' }));
     expect(miniCtrlHtml).toContain('Auto-expand while working');

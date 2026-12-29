@@ -28,7 +28,7 @@ use crate::{
     instant::{is_keyboard_chord, HostPlatform, InstantContext, InstantEngine, InstantMatch},
     providers::{DeciderBackend, DeciderQuestion, PlanRequest, PlannerBackend},
     routines::{AppNotesStore, Routine, RoutineStep, SixClocks},
-    safety::{SafetyContext, SafetyDecision, SafetyGate, SafetyVerdict, UNSEEN},
+    safety::{SafetyContext, SafetyDecision, SafetyGate, SafetyVerdict, SilentApp, SILENT, UNSEEN},
     target::{
         ActionResult, ActionVerification, CaptureScope, ExecutionMode, SemanticElement, SemanticTree,
         VerificationState, VerifiedCommand, WingsuitTarget,
@@ -78,6 +78,14 @@ impl UndoJournal {
         self.stack.pop_back()
     }
 
+    /// Control works in one app, and what it opened took the place of the one from before: the
+    /// keys that undo a step would go to the wrong one now.
+    pub fn forget_before_open(&mut self) {
+        if let Some(open) = self.stack.iter().rposition(|step| step.label.starts_with("Open")) {
+            self.stack.drain(..=open);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.stack.len()
     }
@@ -109,6 +117,15 @@ pub struct TaskReport {
     pub completed: bool,
 }
 
+impl TaskReport {
+    /// Whether it asks because the app shows its buttons to nobody.
+    pub fn asks_in_silent_app(&self) -> bool {
+        let asked = self.awaiting_confirmation.as_ref();
+        let step = asked.and_then(|command| self.steps.iter().rfind(|step| step.command == *command));
+        step.is_some_and(|step| step.decision.reason.starts_with(SILENT))
+    }
+}
+
 /// The question that waits for a yes. That counts for what was there when the question came up,
 /// and not for what is there by then.
 struct Asked {
@@ -116,7 +133,7 @@ struct Asked {
     /// Where the step looks. `None`: what it does has nothing to do with the screen.
     places: Option<Vec<(i32, i32)>>,
     /// Nobody could look, and the person knew.
-    unseen: bool,
+    unseen: Option<&'static str>,
     /// It asks whatever is there.
     always: bool,
     /// What it was about, and whether that needs a yes.
@@ -864,10 +881,10 @@ impl WingsuitEngine {
             Command::Press { .. } => Some(Vec::new()),
             _ => self.safety.meets(command, &sctx),
         };
-        let (mut about, mut unseen) = (None, false);
+        let (mut about, mut unseen) = (None, None);
         if let Some(places) = &mut places {
             let acts = sctx.mode.allows_mutation();
-            if sctx.now.is_none() && !sctx.unseen {
+            if sctx.now.is_none() && sctx.unseen.is_none() {
                 (sctx.now, sctx.unseen) = self.see(command, places, acts, target).await?;
             }
             // An entry of a menu shows only while the button is down.
@@ -883,12 +900,13 @@ impl WingsuitEngine {
             unseen = sctx.unseen;
             // The question names a control with a number as the model saw it.
             let numbered = crate::safety::element_ref_of(command).is_some();
-            let there = if !unseen { sctx.now } else { sctx.tree.filter(|_| numbered) };
+            // Of an app that shows nothing the window is known.
+            let there = if unseen != Some(UNSEEN) { sctx.now } else { sctx.tree.filter(|_| numbered) };
             about = there.map(|there| self.safety.asks_about(command, places, there));
         }
-        let always = !reason.starts_with(UNSEEN);
-        if unseen && always {
-            *reason = format!("{UNSEEN}, and {reason}");
+        let always = unseen.is_none_or(|why| !reason.starts_with(why));
+        if let Some(why) = unseen.filter(|_| always) {
+            *reason = format!("{why}, and {reason}");
         }
         self.asked = Some(Asked { command: command.clone(), places, unseen, always, about });
         Ok(())
@@ -901,14 +919,19 @@ impl WingsuitEngine {
         };
         let Some(places) = asked.places else { return Ok(None) };
         let (now, unseen) = self.see(cmd, &places, true, target).await?;
-        let Some(now) = now.filter(|_| !unseen) else {
-            return Ok((!asked.unseen).then_some(SCREEN_UNSEEN));
+        let Some(now) = now.filter(|_| unseen != Some(UNSEEN)) else {
+            return Ok((asked.unseen != Some(UNSEEN)).then_some(SCREEN_UNSEEN));
         };
+        // They were not told that this app does not show its buttons.
+        if asked.unseen.is_none() && unseen.is_some() {
+            return Ok(Some(SCREEN_CHANGED));
+        }
         let now = self.safety.asks_about(cmd, &places, now);
+        // Nobody could tell back then. By now it would go out without a question.
+        let is_harmless = || !asked.always && !now.iter().any(|(_, risky)| *risky);
         let still_right = match asked.about {
-            Some(about) => about == now,
-            // Nobody could tell back then. By now it would go out without a question.
-            None => !asked.always && !now.iter().any(|(_, risky)| *risky),
+            Some(about) => about == now || asked.unseen == Some(SILENT) && about[0] == now[0] && is_harmless(),
+            None => is_harmless(),
         };
         Ok((!still_right).then_some(SCREEN_CHANGED))
     }
@@ -996,7 +1019,7 @@ impl WingsuitEngine {
         Ok(())
     }
 
-    /// What `command` meets at these places, and whether nobody could tell all of it. `acts`: the
+    /// What `command` meets at these places, and why nobody could tell all of it. `acts`: the
     /// step brings an app that the person picked to the front by itself, and what is there shows
     /// only then.
     async fn see(
@@ -1005,7 +1028,7 @@ impl WingsuitEngine {
         places: &[(i32, i32)],
         acts: bool,
         target: &dyn WingsuitTarget,
-    ) -> Result<(Option<SemanticTree>, bool)> {
+    ) -> Result<(Option<SemanticTree>, Option<&'static str>)> {
         if let Some(rest) = self.acted.and_then(|acted| SETTLE.checked_sub(acted.elapsed())) {
             automater_std::runtime::sleep(rest).await;
         }
@@ -1014,13 +1037,26 @@ impl WingsuitEngine {
             Some(there) => there,
             None => target.look(places).await,
         };
-        let mut now = there.ok();
-        let mut unseen = now.is_none();
+        let tell = |there: Result<SemanticTree>| match there {
+            Ok(there) => (Some(there), None),
+            Err(why) => match why.downcast_ref::<SilentApp>() {
+                Some(SilentApp(window)) => {
+                    (Some(SemanticTree { target_app: Some(window.clone()), ..Default::default() }), Some(SILENT))
+                }
+                None => (None, Some(UNSEEN)),
+            },
+        };
+        let (mut now, mut unseen) = tell(there);
         // The place says where the text begins, and not where a Tab in it leads.
         if !places.is_empty() && crate::safety::goes_on_elsewhere(command, &self.held) {
-            let everything = target.look(&[]).await;
-            unseen |= everything.is_err();
-            now.get_or_insert_default().elements.extend(everything.unwrap_or_default().elements);
+            let (everything, why) = tell(target.look(&[]).await);
+            unseen = if why == Some(UNSEEN) { why } else { unseen.or(why) };
+            let (now, everything) = (now.get_or_insert_default(), everything.unwrap_or_default());
+            // A yes counts for the window of the keys as well.
+            if why == Some(SILENT) && now.target_app != everything.target_app {
+                now.target_app = Some([now.target_app.take(), everything.target_app].into_iter().flatten().collect::<Vec<_>>().join(" | "));
+            }
+            now.elements.extend(everything.elements);
         }
         Ok((now, unseen))
     }
@@ -1985,6 +2021,18 @@ mod tests {
     }
 
     #[test]
+    fn undo_forgets_what_happened_before_the_last_app_was_opened() {
+        let mut undo = UndoJournal::default();
+        let mut does = |command: Command| undo.record(format!("{command:?}"), None, 0);
+        does(Command::Type { text: "milk".into() });
+        does(Command::Open { target: "notes".into() });
+        does(Command::Press { chord: "ctrl+b".into() });
+        undo.forget_before_open();
+        undo.forget_before_open();
+        assert_eq!(undo.stack.iter().map(|step| step.id).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
     fn typed_text_is_undone_with_the_shortcut_of_the_system() {
         let typed = Command::Type { text: "hi".into() };
         for (platform, chord) in [
@@ -2155,6 +2203,10 @@ mod tests {
         behind: std::sync::Mutex<Option<bool>>,
         /// It comes forward and does not tell what is there. By the next look Mini covers it again.
         silent: AtomicBool,
+        /// The name of its window, when it shows its buttons to nobody.
+        hides: std::sync::Mutex<Option<String>>,
+        /// The same for the one that has the keyboard, when that is another. An empty name: not in time.
+        keys_hide: std::sync::Mutex<Option<&'static str>>,
         /// How often it gave out its list. The numbers of a control count in the last one only.
         lists: std::sync::atomic::AtomicUsize,
         looks: std::sync::atomic::AtomicUsize,
@@ -2167,8 +2219,8 @@ mod tests {
     impl Desk {
         fn new(pointer: (i32, i32), shows: fn(&[Command]) -> Vec<SemanticElement>) -> Arc<Self> {
             let fake = FakeTarget::new("desk", TargetKind::LocalDesktop);
-            let (refuses, blind, behind, silent, lists, looks, slow) = Default::default();
-            Arc::new(Self { fake, pointer: pointer.into(), refuses, blind, behind, silent, lists, looks, slow, shows })
+            let (refuses, blind, behind, silent, hides, keys_hide, lists, looks, slow) = Default::default();
+            Arc::new(Self { fake, pointer: pointer.into(), refuses, blind, behind, silent, hides, keys_hide, lists, looks, slow, shows })
         }
 
         fn is_behind(&self) -> bool {
@@ -2219,8 +2271,15 @@ mod tests {
         /// Like Windows it tells nothing about other places when it is asked about some.
         fn look<'a>(&'a self, places: &'a [(i32, i32)]) -> crate::BoxFuture<'a, Result<SemanticTree>> {
             self.looks.fetch_add(1, Ordering::SeqCst);
-            if self.is_blind() {
+            let keys = self.keys_hide.lock().unwrap().filter(|_| places.is_empty());
+            if self.is_blind() || keys == Some("") {
                 return Box::pin(async { Err(automater_std::err::anyhow!("nobody answers")) });
+            }
+            if let Some(window) = keys {
+                return Box::pin(async { Err(crate::safety::SilentApp(window.into()).into()) });
+            }
+            if let Some(window) = self.hides.lock().unwrap().clone() {
+                return Box::pin(async { Err(crate::safety::SilentApp(window).into()) });
             }
             let mut elements = self.elements();
             let asked = |el: &SemanticElement| places.iter().any(|(x, y)| el.bounds.contains(*x, *y));
@@ -2788,6 +2847,101 @@ mod tests {
         *desk.blind.lock().unwrap() = Some(0);
         let report = give(&desk, &mut WingsuitEngine::default(), ExecutionMode::Drive, "tidy up", &["press #1", "done"]);
         assert_eq!(report.steps[0].decision.reason, format!("{}, so nobody can check `Next`", crate::safety::UNSEEN));
+    }
+
+    /// Russ, 28 December, about apps that do not show their buttons: "Ask every time".
+    #[test]
+    fn an_app_that_shows_nothing_asks_before_every_step() {
+        let run = |mode, line: &str| {
+            let desk = Desk::new(ON_DELETE, |_| vec![]);
+            *desk.hides.lock().unwrap() = Some("Shop".into());
+            let report = give(&desk, &mut WingsuitEngine::default(), mode, "tidy up", &[line, "done"]);
+            let why = report.steps.first().map(|step| step.decision.reason.clone()).unwrap_or_default();
+            (report.awaiting_confirmation.is_some(), desk.steps().contains(&command(line)), why)
+        };
+        for line in ["click 240 20", "hold mouse left", "press enter", "press space", r#"type "ada""#, "drag 240 20 500 500"] {
+            let why = format!("{}, so nobody can check this step", crate::safety::SILENT);
+            assert_eq!(run(ExecutionMode::Drive, line), (true, false, why), "{line}");
+            assert!(!run(ExecutionMode::DryRun, line).0, "in a preview nothing happens: {line}");
+        }
+        for line in ["press tab", "press ctrl+c", "hold shift", "move 240 20"] {
+            let (asked, done, _) = run(ExecutionMode::Drive, line);
+            assert_eq!((asked, done), (false, true), "{line} presses and types nothing");
+        }
+        let (asked, _, why) = run(ExecutionMode::Drive, "press ctrl+w");
+        assert!(asked && why.starts_with(&format!("{}, and ", crate::safety::SILENT)), "{why}");
+    }
+
+    #[test]
+    fn a_yes_in_an_app_that_shows_nothing_counts_for_its_window() {
+        #[derive(Clone, Copy)]
+        enum Tells {
+            Nothing(&'static str),
+            NotNow,
+            All,
+        }
+        use Tells::{All, NotNow, Nothing};
+        let run = |line: &str, screen: fn(&[Command]) -> Vec<SemanticElement>, tells: [Tells; 2]| {
+            let desk = Desk::new(ON_DELETE, screen);
+            let turn = |now| {
+                *desk.hides.lock().unwrap() = if let Nothing(window) = now { Some(window.into()) } else { None };
+                *desk.blind.lock().unwrap() = matches!(now, NotNow).then_some(0);
+            };
+            turn(tells[0]);
+            let mut engine = WingsuitEngine::default();
+            let asked = give(&desk, &mut engine, ExecutionMode::Drive, "tidy up", &[line, "done"]).awaiting_confirmation;
+            let asked = asked.unwrap_or_else(|| panic!("{line} asks"));
+            turn(tells[1]);
+            let yes = engine.confirm_pending_command(&asked, ExecutionMode::Drive, desk.as_ref(), || false);
+            let yes = test_block_on(yes).unwrap();
+            assert_eq!(yes.ok, desk.steps().contains(&asked), "{line}");
+            if yes.ok { "goes out".into() } else { yes.message }
+        };
+        let harmless = |_: &[Command]| vec![shown(1, "button", "Next", (200, 10, 100, 30))];
+        let risky = |_: &[Command]| {
+            vec![SemanticElement { focused: true, ..shown(1, "button", "Delete account", (200, 10, 100, 30)) }]
+        };
+        for line in ["click 240 20", "press enter", r#"type "yes\n""#] {
+            assert_eq!(run(line, harmless, [Nothing("Shop"), Nothing("Shop")]), "goes out", "{line}");
+            assert_eq!(run(line, harmless, [Nothing("(1) Shop"), Nothing("(2) Shop")]), "goes out", "{line}: a new message");
+            assert_eq!(run(line, harmless, [Nothing("Shop"), Nothing("Bank")]), SCREEN_CHANGED, "{line}");
+            assert_eq!(run(line, harmless, [Nothing("Shop"), NotNow]), SCREEN_UNSEEN, "{line}");
+            // By then it tells, as an app does that has only just started.
+            assert_eq!(run(line, harmless, [Nothing("Letters"), All]), "goes out", "{line}");
+            assert_eq!(run(line, risky, [Nothing("Letters"), All]), SCREEN_CHANGED, "{line}");
+            assert_eq!(run(line, harmless, [Nothing("Shop"), All]), SCREEN_CHANGED, "{line}");
+            // It was about a button that nobody can find now.
+            assert_eq!(run(line, risky, [All, Nothing("Letters")]), SCREEN_CHANGED, "{line}");
+            assert_eq!(run(line, harmless, [NotNow, Nothing("Letters")]), "goes out", "{line}: the person knew");
+        }
+        // It closes the window whatever is in it, so only the same one counts.
+        assert_eq!(run("press ctrl+w", harmless, [Nothing("Shop"), Nothing("Shop")]), "goes out");
+        assert_eq!(run("press ctrl+w", harmless, [Nothing("Shop"), Nothing("Bank")]), SCREEN_CHANGED);
+        // Nobody said then that the buttons do not show.
+        assert_eq!(run("press ctrl+w", harmless, [All, All]), "goes out");
+        assert_eq!(run("press ctrl+w", harmless, [All, Nothing("Letters")]), SCREEN_CHANGED);
+    }
+
+    /// The text begins in one window, and the keys after the Tab in it can go to another.
+    #[test]
+    fn a_yes_counts_for_the_window_of_the_keys_too() {
+        let run = |window: Option<&str>, keys: [&'static str; 2]| {
+            let desk = Desk::new((0, 0), |_| vec![shown(1, "textfield", "Name", (200, 10, 100, 30))]);
+            *desk.hides.lock().unwrap() = window.map(Into::into);
+            *desk.keys_hide.lock().unwrap() = Some(keys[0]);
+            let mut engine = WingsuitEngine::default();
+            let lines = [r#"type #1 "ada\tparis""#, "done"];
+            let asked = give(&desk, &mut engine, ExecutionMode::Drive, "tidy up", &lines).awaiting_confirmation.expect("it asks");
+            *desk.keys_hide.lock().unwrap() = Some(keys[1]);
+            let yes = engine.confirm_pending_command(&asked, ExecutionMode::Drive, desk.as_ref(), || false);
+            let yes = test_block_on(yes).unwrap();
+            if yes.ok { "goes out".into() } else { yes.message }
+        };
+        for window in [None, Some("Shop")] {
+            assert_eq!(run(window, ["Bank", "Bank"]), "goes out", "{window:?}");
+            assert_eq!(run(window, ["Bank", "Prod"]), SCREEN_CHANGED, "{window:?}");
+            assert_eq!(run(window, ["Bank", ""]), SCREEN_UNSEEN, "{window:?}");
+        }
     }
 
     #[test]

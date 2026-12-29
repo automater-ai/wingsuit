@@ -29,7 +29,7 @@ use automater_os_control::{
 use automater_wingsuit_core::FakeTarget;
 use automater_wingsuit_core::{
     build_planner_with_key, detect_configured_api_providers, detect_installed_clis,
-    poll_local_ai_sessions, resolve_at_target_command, safety::UNSEEN, AgentDotState, AgentSessionDot,
+    poll_local_ai_sessions, resolve_at_target_command, safety::{SILENT, UNSEEN}, AgentDotState, AgentSessionDot,
     BossActionPolicy, BossVerb, BoxFuture, CaptureScope, Command, CoordScale, DeciderAnswer,
     DeciderBackend, DeciderQuestion, ExecutionMode, HostPlatform, InstantContext, LineParser,
     LivePhase, LiveProvider, LiveSessionState, LocalHeuristicDecider, MouseButton, ProviderSpec, Routine,
@@ -50,17 +50,21 @@ use std::{
 };
 
 mod background;
+mod one_app;
 use background::Background;
 pub use background::is_quiet;
+use one_app::{Choosing, Front, LastApps, OneApp, Reach};
 
 const MAX_RECENT_TASKS: usize = 25;
 // One line in the Control drawer holds about 46 characters.
 const GUIDE_ONLY_SHOWS: &str = "Pick Background or Drive, then ask again.";
 const NOTHING_DONE: &str = "Mini could not do that.";
 const APP_CHANGED: &str = "The app changed. Please ask again.";
-/// What a model cannot know when the person picked an app.
-const APP_HINT: &str = "The user picked one app. The screenshot shows only this app, with black around it. \
-    A click outside of it is refused and ends the request.";
+const MODE_CHANGED: &str = "The mode changed. Please ask again.";
+const NO_APP_YET: &str = "wingsuit_no_app_yet";
+/// What a model cannot know when Control works in one app.
+const APP_HINT: &str = "Control works in one app. The screenshot shows only this app, with black around it. \
+    What you open takes its place. A click outside of it is refused and ends the request.";
 pub const MAX_RECEIPTS: usize = 3;
 const PROVIDER_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg_attr(test, allow(dead_code))]
@@ -714,6 +718,25 @@ impl BoundPrivateApp {
         Self { app_name, pid: app.process_id, window: app.window, start_time_ns }
     }
 
+    /// With the name of its program.
+    fn seen(app: crate::paste::Target) -> Self {
+        Self::new(crate::paste::foreground_process_name(app).unwrap_or_else(|| "App".into()), app)
+    }
+
+    fn at(&self) -> crate::paste::Target {
+        crate::paste::Target { window: self.window, process_id: self.pid }
+    }
+
+    /// Whether both are the same. A Mac tells apps apart by their program alone.
+    fn is(&self, other: &Self) -> bool {
+        (self.pid, self.start_time_ns) == (other.pid, other.start_time_ns)
+            && (cfg!(target_os = "macos") || self.window == other.window)
+    }
+
+    pub fn scope(&self) -> CaptureScope {
+        CaptureScope::PrivateApp { pid: self.pid, start_time_ns: self.start_time_ns, app_name: self.app_name.clone() }
+    }
+
     /// Sees this app and acts in it, and in no other.
     pub fn target(&self, seat: Arc<WingsuitSeatArbiter>) -> LocalDesktopTarget<NativePlatformDriver> {
         let process = ProcessIdentity { pid: self.pid, start_time_ns: self.start_time_ns };
@@ -746,9 +769,15 @@ pub struct WingsuitSnapshot {
     pub mode: ExecutionMode,
     pub target_scope: TargetScopeKind,
     pub private_app: Option<String>,
+    /// The same by the name that people know.
+    pub private_app_label: Option<String>,
+    /// Tells two windows of one program apart.
+    pub private_app_window: Option<i64>,
+    /// "Change": Control takes the next window that the person uses.
+    pub choosing_app: bool,
     pub provider_spec: String,
     pub provider_label: String,
-    #[cfg(feature = "official")]
+    #[cfg(feature = "hosted-optin")]
     pub hosted: crate::hosted::Wallet,
     pub egress_recipient: String,
     pub local_only: bool,
@@ -786,6 +815,9 @@ pub struct WingsuitSnapshot {
     #[serde(serialize_with = "crate::ipc_json::serialize_json")]
     pub routines: Vec<Routine>,
     pub pending_confirm: Option<String>,
+    /// Only while the open question is about an app that shows no buttons: whether the desktop
+    /// lets apps show them. Off: the person can turn it on. On: the app has to start again.
+    pub accessibility_on: Option<bool>,
     pub undo_depth: usize,
     pub receipts: Vec<WingsuitReceipt>,
     pub has_jev_key: bool,
@@ -805,7 +837,6 @@ struct PersistedWingsuitConfig {
     )]
     mode: ExecutionMode,
     target_scope: TargetScopeKind,
-    private_app: Option<String>,
     provider_spec: String,
     disclosure_accepted: bool,
     #[serde(default = "default_true")]
@@ -835,7 +866,6 @@ enum PendingConfirm {
     Command {
         command: Command,
         reason: String,
-        asked_in: ExecutionMode,
     },
     TriageReply {
         session_id: String,
@@ -892,16 +922,19 @@ fn pending_label(command: &Command, reason: &str) -> String {
         _ => format!("{command:?}"),
     };
     // Nobody but the person can look now.
-    if reason.starts_with(UNSEEN) { format!("{step} (cannot read the screen)") } else { step }
+    match reason {
+        _ if reason.starts_with(UNSEEN) => format!("{step} (cannot read the screen)"),
+        _ if reason.starts_with(SILENT) => format!("{step} ({SILENT})"),
+        _ => step,
+    }
 }
 
 struct Inner {
     mode: ExecutionMode,
     target_scope: TargetScopeKind,
-    private_app: Option<String>,
-    bound_private_app: Option<BoundPrivateApp>,
-    /// Sees the picked app and acts in it alone.
-    app_target: Option<Arc<dyn WingsuitTarget>>,
+    /// The app that Control works in. In Background always there, even if no app is open.
+    one_app: Option<Arc<OneApp>>,
+    choosing: Option<Choosing>,
     provider_spec: String,
     disclosure_accepted: bool,
     speak_replies: bool,
@@ -920,6 +953,10 @@ struct Inner {
     attention_agents: usize,
     undo_depth: usize,
     pending_confirm: Option<PendingConfirm>,
+    /// Where the step of the open question would go, and the app there. Only there a yes counts.
+    asked_at: Option<(Arc<dyn WingsuitTarget>, Option<BoundPrivateApp>)>,
+    /// `WingsuitSnapshot::accessibility_on`, for the last question about a step.
+    accessibility_on: Option<bool>,
     next_task_id: u64,
     manual_takeover: bool,
     owns_seat: bool,
@@ -938,7 +975,7 @@ struct Inner {
 }
 
 pub struct MiniWingsuit {
-    #[cfg(feature = "official")]
+    #[cfg(feature = "hosted-optin")]
     pub hosted: Arc<crate::hosted::Account>,
     config_path: PathBuf,
     key_store: Arc<dyn WingsuitKeyStore>,
@@ -953,6 +990,10 @@ pub struct MiniWingsuit {
     local_target: Arc<dyn WingsuitTarget>,
     /// Background's own way of acting, on systems that have one.
     background: Option<Background>,
+    /// What is in front, and how to act in one app (injectable in tests).
+    front: Front,
+    reach: Reach,
+    last_apps: LastApps,
     /// The target that works right now, or did last. Only changed while the engine is locked.
     worked_in: Mutex<Option<Arc<dyn WingsuitTarget>>>,
     /// Prevents stacking duplicate speculative frame pre-capture threads.
@@ -969,6 +1010,8 @@ pub struct MiniWingsuit {
     target_alive: Box<dyn Fn(&BoundPrivateApp) -> bool + Send + Sync>,
     /// Whether the system lets Mini read names and press things (injectable in tests).
     input_allowed: fn() -> bool,
+    /// Whether the desktop lets apps show their buttons, and how to turn that on (injectable in tests).
+    accessibility: (fn() -> Option<bool>, fn() -> automater_std::err::Result<()>),
     /// Opt-in BYOK TypeSafe Jev micro-decision client (offline transport during `cargo test`).
     jev: Arc<JevClient>,
     /// What Claude and Codex wait with. It stays on this computer: the page
@@ -977,8 +1020,7 @@ pub struct MiniWingsuit {
 }
 
 fn default_bound_target_alive(bound: &BoundPrivateApp) -> bool {
-    let target = crate::paste::Target { window: bound.window, process_id: bound.pid };
-    started_at(bound.pid) == bound.start_time_ns && crate::paste::is_target_live(target)
+    started_at(bound.pid) == bound.start_time_ns && crate::paste::is_target_live(bound.at())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1040,14 +1082,21 @@ fn build_local_target(kind: TargetKind, seat: Arc<WingsuitSeatArbiter>, hand: &A
     }
 }
 
-fn build_app_target(app: &BoundPrivateApp, seat: Arc<WingsuitSeatArbiter>, hand: &Arc<OwnHand>) -> Arc<dyn WingsuitTarget> {
+fn front_of_this_system() -> Front {
     #[cfg(test)]
-    {
-        let _ = (app, seat);
-        hand.on(FakeTarget::new("mini-app", TargetKind::LocalDesktop))
-    }
+    return Arc::new(|| crate::paste::ForegroundObservation::Unavailable);
     #[cfg(not(test))]
-    hand.on(Arc::new(app.target(seat)))
+    Arc::new(crate::paste::observe_foreground)
+}
+
+fn reach_on_this_system(seat: Arc<WingsuitSeatArbiter>, hand: Arc<OwnHand>) -> Reach {
+    #[cfg(test)]
+    return Arc::new(move |_| {
+        let _ = &seat;
+        hand.on(FakeTarget::new("mini-app", TargetKind::LocalDesktop))
+    });
+    #[cfg(not(test))]
+    Arc::new(move |app| hand.on(Arc::new(app.target(Arc::clone(&seat)))))
 }
 
 fn merge_api_providers(
@@ -1152,9 +1201,9 @@ fn prewarm_codex_for_mode(spec: &str, mode: ExecutionMode) {
 fn prewarm_codex_for_mode(_spec: &str, _mode: ExecutionMode) {}
 
 fn is_fast(spec: &str) -> bool {
-    #[cfg(feature = "official")]
+    #[cfg(feature = "hosted-optin")]
     return matches!(ProviderSpec::parse(spec), Ok(ProviderSpec::AutomaterFast));
-    #[cfg(not(feature = "official"))]
+    #[cfg(not(feature = "hosted-optin"))]
     { let _ = spec; false }
 }
 
@@ -1190,9 +1239,9 @@ impl MiniWingsuit {
                     }
                     #[cfg(not(test))]
                     {
-                        if cfg!(feature = "official") {
-                            "automater:fast".into()
-                        } else if detected_clis.get("codex").copied().unwrap_or(false) {
+                        // Identical neutral local-first defaults in both Official & Community builds.
+                        // Automater Fast stays dormant/opt-in until the user explicitly chooses it.
+                        if detected_clis.get("codex").copied().unwrap_or(false) {
                             "cli:codex".to_string()
                         } else if let Some(opt) = configured_api_providers.first() {
                             opt.spec.clone()
@@ -1204,9 +1253,8 @@ impl MiniWingsuit {
                     }
                 };
                 PersistedWingsuitConfig {
-                    mode: ExecutionMode::Guide,
+                    mode: ExecutionMode::Background,
                     target_scope: TargetScopeKind::Screen,
-                    private_app: None,
                     provider_spec: default_provider,
                     disclosure_accepted: false,
                     speak_replies: true,
@@ -1239,18 +1287,21 @@ impl MiniWingsuit {
         };
         prewarm_ollama_model(&active_provider_spec);
 
-        Self {
-            #[cfg(feature = "official")]
+        let mini = Self {
+            #[cfg(feature = "hosted-optin")]
             hosted: Arc::default(),
             config_path,
             key_store,
             seat: Arc::clone(&seat),
             inner: Mutex::new(Inner {
                 mode: saved.mode,
-                target_scope: saved.target_scope,
-                private_app: saved.private_app,
-                bound_private_app: None,
-                app_target: None,
+                // Nobody knows by now which app that was.
+                target_scope: match saved.target_scope {
+                    TargetScopeKind::PrivateApp => TargetScopeKind::Screen,
+                    scope => scope,
+                },
+                one_app: None,
+                choosing: None,
                 provider_spec: active_provider_spec,
                 disclosure_accepted: saved.disclosure_accepted,
                 speak_replies: saved.speak_replies,
@@ -1269,6 +1320,8 @@ impl MiniWingsuit {
                 attention_agents: 0,
                 undo_depth: 0,
                 pending_confirm: None,
+                asked_at: None,
+                accessibility_on: None,
                 next_task_id: 1,
                 manual_takeover: false,
                 owns_seat,
@@ -1284,6 +1337,9 @@ impl MiniWingsuit {
             }),
             engine: Mutex::new(engine),
             background: Background::of_this_system(&seat, &hand),
+            front: front_of_this_system(),
+            reach: reach_on_this_system(Arc::clone(&seat), Arc::clone(&hand)),
+            last_apps: Arc::default(),
             worked_in: Mutex::default(),
             local_target: build_local_target(TargetKind::LocalDesktop, seat, &hand),
             hand,
@@ -1293,9 +1349,14 @@ impl MiniWingsuit {
             at_work: Arc::default(),
             target_alive: Box::new(default_bound_target_alive),
             input_allowed: automater_os_control::input_allowed,
+            accessibility: (automater_os_control::accessibility_on, automater_os_control::turn_on_accessibility),
             jev: Arc::new(JevClient::default_for_runtime()),
             answers: Arc::default(),
+        };
+        if saved.mode == ExecutionMode::Background {
+            mini.follow_the_mode(&mut lock(&mini.inner), saved.mode);
         }
+        mini
     }
 
     pub fn disclosure_accepted(&self) -> bool {
@@ -1592,33 +1653,19 @@ impl MiniWingsuit {
     /// Single host-owned scope resolver applied identically to prewarming,
     /// ordinary execution, and Live Mode. Refuses `PrivateApp` whenever the
     /// bound external window/process is missing, stale, or points to Mini itself.
+    /// `NO_APP_YET`: Background has none to work in, but can open one.
     fn resolve_capture_scope_locked(&self, g: &Inner) -> Result<CaptureScope, String> {
         match g.target_scope {
             TargetScopeKind::Screen => Ok(CaptureScope::WholeDisplay { display_index: 0 }),
             TargetScopeKind::AiFleet => Ok(CaptureScope::AiFleetOnly),
             TargetScopeKind::PrivateApp => {
-                let Some(app_name) = g
-                    .private_app
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Err("wingsuit_app_target_unavailable".into());
-                };
-                let Some(bound) = g.bound_private_app.as_ref() else {
-                    return Err("wingsuit_app_target_unavailable".into());
-                };
-                if bound.pid == 0 || bound.pid == std::process::id() || bound.window == 0 {
-                    return Err("wingsuit_app_target_unavailable".into());
+                let app = g.app();
+                if app.is_none() && g.mode == ExecutionMode::Background {
+                    return Err(NO_APP_YET.into());
                 }
-                if !(self.target_alive)(bound) {
-                    return Err("wingsuit_app_target_unavailable".into());
-                }
-                Ok(CaptureScope::PrivateApp {
-                    pid: bound.pid,
-                    start_time_ns: bound.start_time_ns,
-                    app_name: app_name.to_string(),
-                })
+                app.filter(|app| crate::paste::is_usable(&app.at()) && (self.target_alive)(app))
+                    .map(|app| app.scope())
+                    .ok_or_else(|| "wingsuit_app_target_unavailable".into())
             }
         }
     }
@@ -1632,7 +1679,7 @@ impl MiniWingsuit {
             let g = lock(&self.inner);
             match self.resolve_capture_scope_locked(&g) {
                 Ok(scope @ CaptureScope::WholeDisplay { .. }) if g.disclosure_accepted => {
-                    (scope, self.target_in(&g, g.mode))
+                    (scope, self.target_in(&g))
                 }
                 _ => return,
             }
@@ -1676,13 +1723,15 @@ impl MiniWingsuit {
     }
 
     pub fn set_mode(&self, mode: ExecutionMode) -> Result<(), String> {
+        self.look_in_front(mode);
         let (saved, spec) = {
             let mut g = lock(&self.inner);
-            // Neither can undo what the other did.
-            if self.quiet(g.mode).is_some() != self.quiet(mode).is_some() {
+            let (before, target) = (std::mem::replace(&mut g.mode, mode), self.target_in(&g));
+            self.follow_the_mode(&mut g, before);
+            // What was done somewhere else cannot be undone from here.
+            if !Arc::ptr_eq(&target, &self.target_in(&g)) {
                 g.undo_depth = 0;
             }
-            g.mode = mode;
             (self.save_locked(&g), g.provider_spec.clone())
         };
         if saved.is_ok() {
@@ -1695,9 +1744,10 @@ impl MiniWingsuit {
         lock(&self.inner).mode
     }
 
-    /// Sets Wingsuit's target scope. For `TargetScopeKind::PrivateApp`, binds
-    /// strictly to a validated external window/process (never Mini's own PID)
-    /// and rejects missing/stale targets with `"wingsuit_app_target_unavailable"`.
+    /// Sets Wingsuit's target scope, for the older looks: in the others the mode decides it.
+    /// For `TargetScopeKind::PrivateApp`, binds strictly to a validated external window/process
+    /// (never Mini's own PID) and rejects missing/stale targets with
+    /// `"wingsuit_app_target_unavailable"`.
     pub fn set_target(
         &self,
         scope: TargetScopeKind,
@@ -1705,8 +1755,8 @@ impl MiniWingsuit {
         external_target: Option<crate::paste::Target>,
     ) -> Result<(), String> {
         let mut g = lock(&self.inner);
-        let (before, picked) = (self.target_in(&g, g.mode), g.bound_private_app.clone());
-        match scope {
+        let in_background = g.mode == ExecutionMode::Background;
+        let app = match scope {
             TargetScopeKind::PrivateApp => {
                 let Some(target) = external_target.filter(crate::paste::is_usable) else {
                     return Err("wingsuit_app_target_unavailable".into());
@@ -1720,44 +1770,30 @@ impl MiniWingsuit {
                 let Some(app_name) = app_name else {
                     return Err("wingsuit_app_target_unavailable".into());
                 };
-                let bound = BoundPrivateApp::new(app_name.clone(), target);
-                if bound.pid == 0
-                    || bound.pid == std::process::id()
-                    || bound.window == 0
-                    || !(self.target_alive)(&bound)
-                {
+                let bound = BoundPrivateApp::new(app_name, target);
+                if !(self.target_alive)(&bound) {
                     return Err("wingsuit_app_target_unavailable".into());
                 }
-                g.target_scope = TargetScopeKind::PrivateApp;
-                g.private_app = Some(app_name);
-                g.app_target = Some(build_app_target(&bound, Arc::clone(&self.seat), &self.hand));
-                g.bound_private_app = Some(bound);
+                Some(bound)
             }
-            TargetScopeKind::Screen | TargetScopeKind::AiFleet => {
-                g.target_scope = scope;
-                g.private_app = None;
-                g.app_target = None;
-                g.bound_private_app = None;
-            }
-        }
-        // A yes and an undo are about what was picked before.
-        if !Arc::ptr_eq(&before, &self.target_in(&g, g.mode)) {
-            g.undo_depth = 0;
-        }
-        // To Background all apps are the same place, and the mode can change before the yes.
-        if picked != g.bound_private_app
-            && !matches!(g.pending_confirm, Some(PendingConfirm::TriageReply { .. }))
-        {
-            Self::take_pending(&mut g);
-        }
+            // It works in one app whatever it looks at.
+            TargetScopeKind::Screen | TargetScopeKind::AiFleet if in_background => self.app_used_last(),
+            TargetScopeKind::Screen | TargetScopeKind::AiFleet => None,
+        };
+        g.choosing = None;
+        g.target_scope = match scope {
+            TargetScopeKind::Screen if in_background => TargetScopeKind::PrivateApp,
+            scope => scope,
+        };
+        self.change_app(&mut g, app);
         self.save_locked(&g)
     }
 
-    /// The app that the person picked, if they picked one. An error if it is gone.
+    /// The app that Control works in, if it is one app. An error if that is gone.
     pub fn picked_app(&self) -> Result<Option<BoundPrivateApp>, String> {
         let g = lock(&self.inner);
         self.resolve_capture_scope_locked(&g)?;
-        Ok(g.bound_private_app.clone())
+        Ok(g.app())
     }
 
     pub fn set_provider(&self, spec: String) -> Result<(), String> {
@@ -1859,7 +1895,12 @@ impl MiniWingsuit {
                 }
                 let jev_key = {
                     let g = lock(&self.inner);
-                    Self::resolve_jev_key_locked(&g)
+                    let spec = ProviderSpec::parse(&g.provider_spec).unwrap_or(ProviderSpec::Demo);
+                    if !g.jev_enabled || spec.is_local_only() {
+                        None
+                    } else {
+                        Self::resolve_jev_key_locked(&g)
+                    }
                 };
                 if let Some(key) = jev_key {
                     match self.jev.classify_voice_intent(&key, trimmed, active_app) {
@@ -2142,10 +2183,12 @@ impl MiniWingsuit {
         Ok((mode, scope))
     }
 
-    /// What live voice looks at right now, with the target that sees it if an app is picked.
+    /// What live voice looks at right now, with the target that sees it if that is one app.
     pub fn view(&self) -> Option<(CaptureScope, Option<Arc<dyn WingsuitTarget>>)> {
         let g = lock(&self.inner);
-        Some((self.resolve_capture_scope_locked(&g).ok()?, g.app_target.clone()))
+        let scope = self.resolve_capture_scope_locked(&g).ok()?;
+        let app = matches!(scope, CaptureScope::PrivateApp { .. }).then(|| self.target_in(&g));
+        Some((scope, app))
     }
 
     /// Live voice carries out its steps one by one, so what one of them holds down stays down
@@ -2279,25 +2322,24 @@ impl MiniWingsuit {
         if self.stopped_since(stops) {
             return (false, "Stopped.".into(), None);
         }
-        let (mode, frame_scale, manual_takeover) = {
+        self.look_in_front(self.current_mode());
+        let (mode, frame_scale, manual_takeover, target) = {
             let g = lock(&self.inner);
             if !g.disclosure_accepted {
                 return (false, "wingsuit_disclosure_required".into(), None);
             }
-            if let Err(err) = self.resolve_capture_scope_locked(&g) {
+            // Without any app, a step can still open one.
+            if let Some(err) = self.resolve_capture_scope_locked(&g).err().filter(|err| err != NO_APP_YET) {
                 return (false, err, None);
             }
-            (g.mode, g.live_frame_scale, g.manual_takeover)
+            // Together: nothing that began in Background gets the real mouse after a switch.
+            (g.mode, g.live_frame_scale, g.manual_takeover, self.target_in(&g))
         };
         if manual_takeover {
             let _ = self.seat.try_claim(now_ms(), true);
         }
-        let target = self.target_for(mode);
         // Waits for an order that runs, and only then looks at the controls.
         let mut eng = self.engine_for(&target);
-        if let Some(background) = self.quiet(mode) {
-            background.app.set(self.app_to_work_in(background));
-        }
         let used_at_target = command_line.contains("@\"");
         let mut names = None;
         let resolved_line = if used_at_target {
@@ -2409,7 +2451,8 @@ impl MiniWingsuit {
 
     /// Instant `<5 ms` accessibility tree element finder for Live Mode `wingsuit_find`.
     pub fn find_live_target(&self, query: &str) -> (bool, String) {
-        let mode = {
+        self.look_in_front(self.current_mode());
+        let (mode, target) = {
             let g = lock(&self.inner);
             if !g.disclosure_accepted {
                 return (false, "wingsuit_disclosure_required".into());
@@ -2417,11 +2460,11 @@ impl MiniWingsuit {
             if let Err(err) = self.resolve_capture_scope_locked(&g) {
                 return (false, err);
             }
-            g.mode
+            (g.mode, self.target_in(&g))
         };
         let tree = self.names_from(|| match self.quiet(mode) {
-            Some(background) => self.look(background),
-            None => block_on_safe(self.target_for(mode).query_semantic_tree()),
+            Some(background) => self.look(background, &target),
+            None => block_on_safe(target.query_semantic_tree()),
         });
         match tree {
             Ok(tree) => {
@@ -3037,11 +3080,10 @@ impl MiniWingsuit {
         if self.stopped_since(stops) {
             return Err("wingsuit_stopped".into());
         }
-        let share = self.target_scope() == TargetScopeKind::Screen && self.disclosure_accepted();
+        let share = self.shares_orders();
         let outcome = self.execute_turn(stops, utterance, active_app, jev_enabled, skip_veto, on_stage, on_step)?;
         if let Some(grant) = turn.filter(|_| {
-            share && !self.stopped_since(stops) && self.disclosure_accepted()
-                && self.target_scope() == TargetScopeKind::Screen
+            share && !self.stopped_since(stops) && self.shares_orders()
                 && outcome.0.completed && outcome.0.awaiting_confirm.is_none()
         }) {
             let mode = automater_json::to_value(outcome.0.mode).unwrap_or_default();
@@ -3069,7 +3111,8 @@ impl MiniWingsuit {
         }
         let started = Instant::now();
 
-        let (mode, target_scope, private_app, picked, provider_spec, explicit_key, jev_key, boss_dots) = {
+        self.look_in_front(self.current_mode());
+        let (mode, scope, target, app_name, provider_spec, explicit_key, jev_key, boss_dots) = {
             let g = lock(&self.inner);
             if !g.disclosure_accepted {
                 return Err("wingsuit_disclosure_required".into());
@@ -3077,17 +3120,18 @@ impl MiniWingsuit {
             let spec = ProviderSpec::parse(&g.provider_spec).unwrap_or(ProviderSpec::Demo);
             let key = Self::resolve_api_key_locked(&g, &spec);
             (
+                // Together: no order from Background gets the real mouse after a switch to Drive.
                 g.mode,
-                g.target_scope,
-                g.private_app.clone(),
-                g.bound_private_app.clone(),
+                self.resolve_capture_scope_locked(&g),
+                self.target_in(&g),
+                g.app().map(|app| app.app_name),
                 g.provider_spec.clone(),
                 key,
                 Self::resolve_jev_key_locked(&g),
                 g.boss_dots.clone(),
             )
         };
-        let target_app_hint = private_app
+        let target_app_hint = app_name
             .clone()
             .or_else(|| active_app.map(ToOwned::to_owned));
 
@@ -3235,11 +3279,7 @@ impl MiniWingsuit {
                 }
                 LocalFastAction::Scroll { dy, label } if mode == ExecutionMode::Drive => {
                     // Validate capture scope (PrivateApp must remain live & bound).
-                    let target = {
-                        let g = lock(&self.inner);
-                        let _ = self.resolve_capture_scope_locked(&g)?;
-                        self.target_in(&g, mode)
-                    };
+                    scope?;
                     let (x, y) = target.pointer_position().ok().flatten().unwrap_or((640, 360));
                     let cmd = Command::Scroll { x, y, dx: 0, dy };
                     let (outcome, undo_before, undo_depth) = {
@@ -3324,17 +3364,18 @@ impl MiniWingsuit {
         }
 
         // Validate capture scope for all non-fast-path commands.
-        let (scope, target) = {
-            let mut g = lock(&self.inner);
-            let scope = self.resolve_capture_scope_locked(&g)?;
-            let spec = ProviderSpec::parse(&g.provider_spec).unwrap_or(ProviderSpec::Demo);
-            g.run_stage = Some(format!("Looking at your screen & asking {}…", spec.display_label()));
-            (scope, self.target_in(&g, mode))
+        let scope = match scope {
+            // Without any app, there is nothing to see, but an order can still open one.
+            Err(code) if code == NO_APP_YET => {
+                CaptureScope::PrivateApp { pid: 0, start_time_ns: 0, app_name: String::new() }
+            }
+            scope => scope?,
         };
-        let quiet = self.quiet(mode).map(|background| (background, self.app_to_work_in(background)));
+        let spec = ProviderSpec::parse(&provider_spec).unwrap_or(ProviderSpec::Demo);
+        lock(&self.inner).run_stage = Some(format!("Looking at your screen & asking {}…", spec.display_label()));
+        let quiet = self.quiet(mode);
         on_stage();
 
-        let spec = ProviderSpec::parse(&provider_spec).unwrap_or(ProviderSpec::Demo);
         let jev_active = jev_enabled && !spec.is_local_only() && jev_key.is_some();
         let mut jev_latency_ms: Option<u64> = None;
         let mut jev_routed_instant = false;
@@ -3452,6 +3493,7 @@ impl MiniWingsuit {
                             utterance: trimmed.to_string(),
                             reason: reason.clone(),
                         });
+                        g.asked_at = Some((target, g.app()));
                         g.next_task_id += 1;
                         let item = WingsuitTaskItem {
                             id: format!("ws-{}", g.next_task_id),
@@ -3501,13 +3543,15 @@ impl MiniWingsuit {
         };
         let ctx = InstantContext {
             platform,
-            frontmost_app: private_app,
-            private_mode: target_scope == TargetScopeKind::PrivateApp,
+            // The keys that this makes of "new tab" need Drive there. A button does it as well.
+            frontmost_app: app_name.filter(|_| quiet.is_none()),
+            // Somebody kept Control to one app in an older look.
+            private_mode: matches!(scope, CaptureScope::PrivateApp { .. }) && mode != ExecutionMode::Background,
             ..Default::default()
         };
 
         let built = match &spec {
-            #[cfg(feature = "official")]
+            #[cfg(feature = "hosted-optin")]
             ProviderSpec::AutomaterFast => Ok(Box::new(crate::hosted::FastPlanner(Arc::clone(&self.hosted)))
                 as Box<dyn automater_wingsuit_core::PlannerBackend>),
             _ => build_planner_with_key(&spec, explicit_key),
@@ -3552,9 +3596,6 @@ impl MiniWingsuit {
                 break 'turn (Err(automater_std::err::anyhow!("stopped")), None, 0, eng.undo.len());
             }
             self.take_over(&mut eng, &target);
-            if let Some((background, app)) = quiet {
-                background.app.set(app);
-            }
             let undo_before = eng.undo.len();
             let mut res = block_on_safe(eng.run_utterance_streaming(
                 trimmed,
@@ -3576,16 +3617,21 @@ impl MiniWingsuit {
             ));
             // Before somebody else looks at the app: the question is about what this order saw.
             let question = match (&mut res, quiet) {
-                (Ok(report), Some((background, _))) => background.own_up(report),
+                (Ok(report), Some(background)) => background.own_up(report),
                 _ => None,
             };
+            if matches!(scope, CaptureScope::PrivateApp { .. }) {
+                eng.undo.forget_before_open();
+            }
             (res, question, undo_before, eng.undo.len())
         };
+        let is_silent = report_res.as_ref().is_ok_and(TaskReport::asks_in_silent_app);
+        let accessibility_on = is_silent.then(self.accessibility.0).flatten();
 
         // With the lock: a stop takes the open question away, and none may follow it.
         let mut g = lock(&self.inner);
         let ended = self.stopped_since(stops);
-        let moved = !Arc::ptr_eq(&target, &self.target_in(&g, mode));
+        let moved = !Arc::ptr_eq(&target, &self.target_in(&g));
         let undo_depth = if moved { 0 } else { undo_depth };
         let report = match report_res {
             // Not done, however far it came, and there is nothing left to ask.
@@ -3596,8 +3642,8 @@ impl MiniWingsuit {
                 ..r
             },
             // Nobody could tell which app the yes is for.
-            Ok(r) if picked != g.bound_private_app && r.awaiting_confirmation.is_some() => TaskReport {
-                spoken_replies: vec![APP_CHANGED.into()],
+            Ok(r) if moved && r.awaiting_confirmation.is_some() => TaskReport {
+                spoken_replies: vec![if g.mode == mode { APP_CHANGED } else { MODE_CHANGED }.into()],
                 awaiting_confirmation: None,
                 completed: false,
                 ..r
@@ -3671,7 +3717,9 @@ impl MiniWingsuit {
             let reason = asked.map_or("", |step| step.decision.reason.as_str());
             let (command, reason) =
                 question.unwrap_or_else(|| (pending.clone(), pending_label(pending, reason)));
-            g.pending_confirm = Some(PendingConfirm::Command { command, reason, asked_in: mode });
+            g.pending_confirm = Some(PendingConfirm::Command { command, reason });
+            g.accessibility_on = accessibility_on;
+            g.asked_at = Some((target, g.app()));
         } else if !ended {
             g.pending_confirm = None;
         }
@@ -3744,6 +3792,27 @@ impl MiniWingsuit {
         Some((pending, asked))
     }
 
+    /// The person turned it on, next to the question about an app that shows no buttons. Without
+    /// that question it does nothing.
+    pub fn turn_on_accessibility(&self) -> Result<(), String> {
+        let is_offered = |g: &Inner| g.accessibility_on.is_some() && matches!(g.pending_confirm, Some(PendingConfirm::Command { .. }));
+        if !is_offered(&lock(&self.inner)) {
+            return Ok(());
+        }
+        if self.hand.may_have_pressed(Instant::now()) {
+            return Err("wingsuit_own_click".into());
+        }
+        let (is_on, turn_on) = self.accessibility;
+        turn_on().map_err(|_| "wingsuit_accessibility_failed".to_string())?;
+        let is_on = is_on();
+        let mut g = lock(&self.inner);
+        // Another question can have come by now.
+        if is_offered(&g) {
+            g.accessibility_on = is_on;
+        }
+        Ok(())
+    }
+
     pub fn confirm_pending(&self) -> Result<bool, String> {
         self.confirm_with_turn(automater_wingsuit_core::session::wingsuit)
     }
@@ -3762,7 +3831,7 @@ impl MiniWingsuit {
             (pending.clone(), g.mode, g.next_task_id)
         };
         let turn = acquire()?;
-        let (pending, asked, mode, jev_enabled, target) = {
+        let (pending, asked, mode, jev_enabled, target, void) = {
             let mut g = lock(&self.inner);
             if self.stopped_since(stops) || g.next_task_id != task_id
                 || g.mode != expected_mode || g.pending_confirm.as_ref() != Some(&expected)
@@ -3772,30 +3841,46 @@ impl MiniWingsuit {
             let Some((pending, asked)) = Self::take_pending(&mut g) else {
                 return Ok(false);
             };
-            (pending, asked, g.mode, g.jev_enabled, self.target_in(&g, g.mode))
+            let target = self.target_in(&g);
+            // A step names its control by a number or a place that only counts there.
+            let void = match g.asked_at.take() {
+                _ if matches!(pending, PendingConfirm::TriageReply { .. }) => None,
+                Some((at, app)) if Arc::ptr_eq(&at, &target) => (app != g.app()).then_some(APP_CHANGED),
+                _ => Some(MODE_CHANGED),
+            };
+            (pending, asked, g.mode, g.jev_enabled, target, void)
         };
-        match pending {
-            PendingConfirm::Command { command, asked_in, .. } => {
-                if let Some(done) = self.confirm_quietly(&command, asked.as_deref(), asked_in, mode, stops) {
-                    return done;
+        let answer = |ok: bool, why: String| {
+            let mut g = lock(&self.inner);
+            if let Some(task) = g.recent_tasks.iter_mut().find(|t| Some(&t.id) == asked.as_ref()) {
+                task.completed = ok;
+                if !ok {
+                    task.answer = Some(why);
                 }
+            }
+            Ok(ok)
+        };
+        if let Some(why) = void {
+            return answer(false, why.into());
+        }
+        match pending {
+            PendingConfirm::Command { command, .. } => {
                 let (res, undo_depth) = {
                     let mut eng = self.engine_for(&target);
-                    let res = block_on_safe(
-                        eng.confirm_pending_command(&command, mode, target.as_ref(), || self.stopped_since(stops)),
-                    )
+                    let res = match self.quiet(mode) {
+                        // The question named one control, and only that one is pressed.
+                        Some(_) if !self.stopped_since(stops) => {
+                            block_on_safe(eng.carry_out(&command, mode, target.as_ref()))
+                        }
+                        _ => block_on_safe(
+                            eng.confirm_pending_command(&command, mode, target.as_ref(), || self.stopped_since(stops)),
+                        ),
+                    }
                     .map_err(|err| step_error(&err, "wingsuit_confirm_failed"))?;
                     (res, eng.undo.len())
                 };
-                let mut g = lock(&self.inner);
-                g.undo_depth = undo_depth;
-                if let Some(task) = g.recent_tasks.iter_mut().find(|t| Some(&t.id) == asked.as_ref()) {
-                    task.completed = res.ok;
-                    if !res.ok {
-                        task.answer = Some(res.message);
-                    }
-                }
-                Ok(res.ok)
+                lock(&self.inner).undo_depth = undo_depth;
+                answer(res.ok, res.message)
             }
             PendingConfirm::TriageReply {
                 session_id,
@@ -3863,12 +3948,17 @@ impl MiniWingsuit {
         let stops = self.stops.load(Ordering::SeqCst);
         let _at_work = Arc::clone(&self.at_work);
         let _turn = automater_wingsuit_core::session::wingsuit()?;
-        let mode = lock(&self.inner).mode;
-        let target = self.target_for(mode);
+        let (mode, target, in_one_app) = {
+            let g = lock(&self.inner);
+            (g.mode, self.target_in(&g), g.one_app.is_some())
+        };
         let (undone, undo_depth) = {
             let mut eng = self.engine_for(&target);
             if self.stopped_since(stops) {
                 return Ok(false);
+            }
+            if in_one_app {
+                eng.undo.forget_before_open();
             }
             let ok = block_on_safe(eng.undo_last(mode, target.as_ref()))
                 .map_err(|err| step_error(&err, "wingsuit_undo_failed"))?;
@@ -3903,7 +3993,7 @@ impl MiniWingsuit {
             (LivePhase::Off, _) => None,
             (_, Some(LiveProvider::GeminiLive)) => Some("Live · Gemini 1".into()),
             (_, Some(LiveProvider::GeminiDuplex)) => Some("Live · Gemini Duplex".into()),
-            #[cfg(feature = "official")]
+            #[cfg(feature = "hosted-optin")]
             (_, Some(LiveProvider::AutomaterAudio)) => Some("Automater · Direct voice".into()),
             (_, Some(LiveProvider::OpenAiRealtime)) => Some("Live · GPT 2.1".into()),
             _ => Some(format!("Live · Hands-Free ({})", spec.display_label())),
@@ -3931,15 +4021,19 @@ impl MiniWingsuit {
 
         let asks = self.answers.waiting();
         let boss_dots = lay_over(g.boss_dots.clone(), &asks);
+        let app = g.app();
 
         WingsuitSnapshot {
             protocol: automater_wingsuit_core::PROTOCOL_VERSION.into(),
             mode: g.mode,
             target_scope: g.target_scope,
-            private_app: g.private_app.clone(),
+            private_app_label: app.as_ref().map(|app| crate::paste::app_label(&app.app_name)),
+            private_app_window: app.as_ref().map(|app| app.window as i64),
+            private_app: app.map(|app| app.app_name),
+            choosing_app: g.choosing.is_some(),
             provider_spec: g.provider_spec.clone(),
             provider_label: spec.display_label(),
-            #[cfg(feature = "official")]
+            #[cfg(feature = "hosted-optin")]
             hosted: self.hosted.snapshot(),
             egress_recipient: spec.egress_recipient(),
             local_only: spec.is_local_only(),
@@ -3968,12 +4062,13 @@ impl MiniWingsuit {
             boss_dots,
             asks,
             supervisor_policy: g.supervisor_policy,
-            recent_tasks: if g.disclosure_accepted && g.target_scope == TargetScopeKind::Screen {
+            recent_tasks: if Self::shares(&g) {
                 automater_wingsuit_core::session::merge(&g.recent_tasks, |v|
                     serde_json::from_slice(&automater_json::to_vec(&v).ok()?).ok(), |t| &t.utterance)
             } else { g.recent_tasks.clone() },
             routines: g.routines.clone(),
             pending_confirm: g.pending_confirm.as_ref().map(PendingConfirm::display_reason),
+            accessibility_on: g.accessibility_on.filter(|_| matches!(g.pending_confirm, Some(PendingConfirm::Command { .. }))),
             undo_depth: g.undo_depth,
             receipts: g.receipts.clone(),
             has_jev_key,
@@ -3989,7 +4084,6 @@ impl MiniWingsuit {
         let cfg = PersistedWingsuitConfig {
             mode: g.mode,
             target_scope: g.target_scope,
-            private_app: g.private_app.clone(),
             provider_spec: g.provider_spec.clone(),
             disclosure_accepted: g.disclosure_accepted,
             speak_replies: g.speak_replies,
@@ -4081,6 +4175,8 @@ mod tests {
         // Without a name the number has to do.
         assert_eq!(pending_label(&Command::PressElement { ref_id: 12 }, "decider risk score 0.85 >= 0.70"), "PressElement { ref_id: 12 }");
         // The person has to look, because nobody else can.
+        let silent = pending_label(&Command::Press { chord: "enter".into() }, &format!("{SILENT}, so nobody can check this step"));
+        assert_eq!(silent, "Press Enter (this app does not show its buttons)");
         let unseen = |command, what| pending_label(&command, &format!("{UNSEEN}, so nobody can check {what}"));
         assert_eq!(unseen(Command::Press { chord: "enter".into() }, "this step"), "Press Enter (cannot read the screen)");
         assert_eq!(unseen(Command::PressElement { ref_id: 12 }, "`Send`"), "Press “Send” (cannot read the screen)");
@@ -4130,9 +4226,10 @@ mod tests {
     fn automater_account_is_official_only_and_switch_requires_consent() {
         let dir = crate::paths::tests::Scratch::new("hosted-availability");
         let ws = MiniWingsuit::new(&dir.0, &dir.0.join("shared"));
+        ws.set_mode(ExecutionMode::Drive).unwrap();
         ws.accept_disclosure().unwrap();
         let result = ws.set_provider("automater:fast".into());
-        if cfg!(feature = "official") {
+        if cfg!(feature = "hosted-optin") {
             result.unwrap();
             assert!(!ws.disclosure_accepted());
             assert!(ws.resolve_live_mode().is_err());
@@ -4227,6 +4324,7 @@ mod tests {
     fn local_only_and_cli_brains_never_implicitly_activate_gemini_live() {
         let dir = crate::paths::tests::Scratch::new("wingsuit-local-live");
         let ws = MiniWingsuit::new(&dir.0, &dir.0.join("shared"));
+        ws.set_mode(ExecutionMode::Drive).unwrap();
         ws.accept_disclosure().unwrap();
         ws.set_api_key("gemini", "gem-secret").unwrap();
         ws.set_api_key("openai", "oai-secret").unwrap();
@@ -4350,6 +4448,7 @@ mod tests {
 
         // Valid external window binds its actual PID (never Mini's own PID!) and the start of
         // its program: a picture of any other one is refused.
+        ws.set_mode(ExecutionMode::Drive).unwrap();
         let mut program = sleeper();
         let editor = crate::paste::Target { window: 0xBEEF, process_id: program.id() };
         ws.set_target(TargetScopeKind::PrivateApp, Some("code".into()), Some(editor))
@@ -4942,6 +5041,7 @@ mod tests {
             assert!(ws.run_utterance("press enter").unwrap().awaiting_confirm.is_some());
             let screen = shows(by_then);
             ws.local_target = Arc::new(automater_os_control::LocalDesktopTarget::new("mini-local", screen.clone()));
+            lock(&ws.inner).asked_at = Some((Arc::clone(&ws.local_target), None));
             assert_eq!(ws.confirm_pending(), Ok(says.is_none()), "{by_then}");
             assert_eq!(lock(&screen.steps).len(), usize::from(says.is_none()), "{by_then}");
             let last = ws.snapshot().recent_tasks[0].clone();
@@ -4958,6 +5058,8 @@ mod tests {
         /// Set in the middle of the next step, which then fails.
         stopped: Option<Arc<AtomicBool>>,
         names: automater_wingsuit_core::SemanticTree,
+        /// The app shows its buttons to nobody.
+        is_silent: bool,
         /// Says that somebody looks, and waits until it may tell.
         slow: Option<Arc<Mutex<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>,
         steps: Arc<Mutex<Vec<Command>>>,
@@ -4985,7 +5087,8 @@ mod tests {
                 looks.send(()).unwrap();
                 let _ = may_tell.recv();
             }
-            Box::pin(async { Ok(self.names.clone()) })
+            let silent = self.is_silent.then(|| automater_wingsuit_core::safety::SilentApp("Shop".into()));
+            Box::pin(async { silent.map_or_else(|| Ok(self.names.clone()), |silent| Err(silent.into())) })
         }
         fn dispatch<'a>(
             &'a self,
@@ -5026,6 +5129,55 @@ mod tests {
         (dir, ws)
     }
 
+    /// Russ, 28 December: ask every time, and offer to switch the setting on.
+    #[test]
+    fn a_question_about_an_app_that_shows_nothing_comes_with_an_offer() {
+        static IS_ON: AtomicBool = AtomicBool::new(false);
+        let keys = Keys { is_silent: true, ..Keys::default() };
+        let (_dir, mut ws) = mini_with("wingsuit-silent-app", &keys);
+        ws.accessibility = (|| Some(IS_ON.load(Ordering::SeqCst)), || {
+            IS_ON.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let shows = |ws: &MiniWingsuit| {
+            let now = ws.snapshot();
+            (now.pending_confirm, now.accessibility_on)
+        };
+        assert_eq!(shows(&ws), (None, None));
+        ws.turn_on_accessibility().unwrap();
+        assert!(!IS_ON.load(Ordering::SeqCst), "nobody was asked");
+        assert!(ws.run_utterance("press enter").unwrap().awaiting_confirm.is_some());
+        let asks = Some("Press Enter (this app does not show its buttons)".to_string());
+        assert_eq!(shows(&ws), (asks.clone(), Some(false)));
+        // Control itself clicked there, as an order by voice can.
+        let hand = std::mem::take(&mut ws.hand);
+        tauri::async_runtime::block_on(hand.on(Arc::clone(&ws.local_target)).stop_all()).unwrap();
+        ws.hand = hand;
+        assert_eq!(ws.turn_on_accessibility(), Err("wingsuit_own_click".into()));
+        assert_eq!((shows(&ws), IS_ON.load(Ordering::SeqCst)), ((asks.clone(), Some(false)), false));
+        ws.hand = Arc::default();
+        // The person turns it on. The question stays, and the app has to start again.
+        ws.turn_on_accessibility().unwrap();
+        assert_eq!(shows(&ws), (asks, Some(true)));
+        assert_eq!(*lock(&keys.steps), []);
+        ws.reject_pending();
+        assert_eq!(shows(&ws), (None, None));
+        // A question about an app that shows them comes without it.
+        let silent = Arc::clone(&ws.local_target);
+        ws.local_target = Arc::new(automater_os_control::LocalDesktopTarget::new("mini-local", Keys::default()));
+        assert!(ws.run_utterance("press cmd+w").unwrap().awaiting_confirm.is_some());
+        assert_eq!(shows(&ws), (Some("Press Cmd+W".into()), None));
+        ws.turn_on_accessibility().unwrap();
+        assert_eq!(shows(&ws).1, None, "a late click");
+        // It could not be turned on.
+        ws.reject_pending();
+        ws.local_target = silent;
+        ws.accessibility = (|| Some(false), || Err(automater_std::err::anyhow!("no")));
+        assert!(ws.run_utterance("press enter").unwrap().awaiting_confirm.is_some());
+        assert_eq!(ws.turn_on_accessibility(), Err("wingsuit_accessibility_failed".into()));
+        assert_eq!(shows(&ws).1, Some(false));
+    }
+
     #[test]
     fn waiting_for_core_cannot_consume_a_question_or_approve_its_replacement() {
         let keys = Keys::default();
@@ -5033,9 +5185,9 @@ mod tests {
         let pending = PendingConfirm::Command {
             command: Command::Press { chord: "cmd+w".into() },
             reason: "close window".into(),
-            asked_in: ExecutionMode::Drive,
         };
         lock(&ws.inner).pending_confirm = Some(pending.clone());
+        lock(&ws.inner).asked_at = Some((Arc::clone(&ws.local_target), None));
         assert_eq!(ws.confirm_with_turn(|| Err("busy".into())), Err("busy".into()));
         assert_eq!(lock(&ws.inner).pending_confirm.as_ref(), Some(&pending));
         // A later order can ask exactly the same question.
@@ -5114,8 +5266,8 @@ mod tests {
                 lock(&ws.inner).pending_confirm = Some(PendingConfirm::Command {
                     command: Command::Press { chord: "cmd+w".into() },
                     reason: "close the window".into(),
-                    asked_in: ExecutionMode::Drive,
                 });
+                lock(&ws.inner).asked_at = Some((Arc::clone(&ws.local_target), None));
             }
             let turn = lock(&ws.engine);
             let active = std::thread::scope(|scope| {
@@ -5206,6 +5358,7 @@ mod tests {
             let ((looks, looked), (tell, may_tell)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
             let keys = Keys { slow: Some(Arc::new(Mutex::new((looks, may_tell)))), ..Keys::default() };
             ws.local_target = Arc::new(automater_os_control::LocalDesktopTarget::new("mini-local", keys.clone()));
+            lock(&ws.inner).asked_at = Some((Arc::clone(&ws.local_target), None));
             std::thread::scope(|scope| {
                 let yes = scope.spawn(|| ws.confirm_pending());
                 looked.recv().unwrap();

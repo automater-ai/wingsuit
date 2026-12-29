@@ -955,10 +955,18 @@ impl MiniHost {
     /// - `External(t)` refreshes the timestamped cache and app context.
     /// - `SelfApp` retains the cached external target ONLY while within 15 s TTL.
     /// - `Unavailable` IMMEDIATELY clears the cached target so stale apps never receive pastes.
+    /// `true`: the page has something new to show.
     pub fn record_foreground(&self, obs: paste::ForegroundObservation, now: Instant) -> bool {
+        let moved = match obs {
+            paste::ForegroundObservation::External(target) => self.wingsuit.saw_app(target),
+            _ => self.wingsuit.saw_no_app(),
+        };
+        self.record_app_context(obs, now) || moved
+    }
+
+    fn record_app_context(&self, obs: paste::ForegroundObservation, now: Instant) -> bool {
         match obs {
             paste::ForegroundObservation::External(target) if paste::is_usable(&target) => {
-                self.wingsuit.saw_app(target);
                 *lock(&self.last_external_target) = Some((target, now));
                 let next = if self.current_settings().app_context_enabled {
                     paste::foreground_process_name(target).and_then(|name| paste::classify_app(&name))
@@ -1433,10 +1441,7 @@ impl MiniHost {
     /// `always_own_shortcut` or manual `take_over` is active), and keeps the
     /// engine warm while armed. True when it armed or disarmed.
     pub fn poll_seat(&self) -> bool {
-        let session_changed = automater_wingsuit_core::session::refresh(
-            self.wingsuit.disclosure_accepted()
-                && self.wingsuit.target_scope() == crate::wingsuit::TargetScopeKind::Screen,
-        );
+        let session_changed = automater_wingsuit_core::session::refresh(self.wingsuit.shares_orders());
         if automater_wingsuit_core::session::microphone_lost() {
             self.cancel_take();
             self.cancel_wingsuit_voice();
@@ -1903,9 +1908,7 @@ impl MiniHost {
                 lock(&self.public_news).clear();
                 return local;
             }
-            let should_fetch_public = force_public_news
-                || (local.len() < model_speeds::MAX_PUBLIC_NEWS_ITEMS
-                    && lock(&self.public_news).due(now));
+            let should_fetch_public = force_public_news;
             if should_fetch_public {
                 if let Some(fetched) = model_speeds::fetch_public_news(
                     self.official,

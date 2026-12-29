@@ -6,10 +6,13 @@
 //! detection ([`is_all_black_rgba`]), [`ReadinessReport`] diagnostics, secret
 //! redaction, and the [`PlatformDriver`] seam for Windows, macOS, and Linux.
 
+mod accessibility;
 mod background;
 pub mod driver;
 #[cfg(any(windows, target_os = "linux", test))]
 mod held;
+#[cfg(target_os = "linux")]
+mod linux_keys;
 #[cfg(any(target_os = "linux", test))]
 mod linux_tree;
 #[cfg(any(target_os = "macos", test))]
@@ -21,6 +24,7 @@ mod picked_app;
 pub mod platforms;
 pub mod privacy;
 
+pub use accessibility::{accessibility_on, turn_on_accessibility};
 pub use background::BackgroundApp;
 pub use picked_app::APP_OUT_OF_REACH;
 pub use driver::{
@@ -28,6 +32,8 @@ pub use driver::{
 };
 #[cfg(target_os = "macos")]
 pub use mac_input::escape_is_down;
+#[cfg(target_os = "linux")]
+pub use linux_keys::escape_is_down;
 pub use native_driver::{
     decode_png_to_rgba, normalize_xdotool_chord, parse_linux_proc_starttime, probe_live_readiness,
     process_identity, read_linux_process_identity, NativePlatformDriver,

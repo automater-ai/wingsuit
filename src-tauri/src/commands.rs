@@ -121,6 +121,7 @@ pub fn mini_open_news_item(app: AppHandle, index: usize) -> Result<(), String> {
 pub fn emit_state(app: &AppHandle, host: &MiniHost) -> MiniState {
     let state = host.snapshot();
     let _ = app.emit(STATE_EVENT, &state);
+    crate::wingsuit_overlay::end_question(app, state.wingsuit.pending_confirm.is_some());
     state
 }
 
@@ -734,55 +735,19 @@ pub struct WingsuitPreviewFrame {
     pub target_label: String,
 }
 
-/// Captures a single privacy-guarded JPEG preview thumbnail of either the primary
-/// display (`screen`) or one app (`app`: the picked one, else the active external one)
-/// for the Control card.
+/// Captures a single privacy-guarded JPEG preview thumbnail of what Control works in, for
+/// the Control card: its one app (`app`), or the primary display (`screen`).
 #[tauri::command]
-pub async fn mini_wingsuit_preview_frame(
-    app: AppHandle,
-    mode: Option<String>,
-) -> Result<WingsuitPreviewFrame, String> {
+pub async fn mini_wingsuit_preview_frame(app: AppHandle) -> Result<WingsuitPreviewFrame, String> {
     let host = app.state::<MiniHost>();
-    let want_app = mode.as_deref() == Some("app");
+    // The page asks every few seconds. In the tray, nobody sees the picture.
+    if app.get_webview_window("main").is_some_and(|window| matches!(window.is_visible(), Ok(false))) {
+        return Err("wingsuit_preview_unavailable".into());
+    }
     let seat = host.wingsuit.seat();
-    let (scope, source, target_label, target) = if want_app {
-        let picked = host
-            .wingsuit
-            .picked_app()
-            .map_err(|_| "The app you picked is closed or hidden. Open it and pick it again.")?;
-        let shown = if let Some(picked) = picked {
-            picked
-        } else {
-            let external = host.fresh_external_target().or_else(|| {
-                match crate::paste::observe_foreground() {
-                    crate::paste::ForegroundObservation::External(target) => Some(target),
-                    _ => None,
-                }
-            });
-            let app_label = host
-                .snapshot()
-                .active_app
-                .map(|a| a.label)
-                .or_else(|| host.active_app_process())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Active app".to_string());
-            let target = external
-                .filter(|t| t.process_id != 0 && t.process_id != std::process::id())
-                .ok_or("Focus an app window, then tap Refresh to preview it.")?;
-            crate::wingsuit::BoundPrivateApp::new(app_label, target)
-        };
-        let label = crate::paste::classify_app(&shown.app_name)
-            .map_or_else(|| shown.app_name.clone(), |known| known.label);
-        (
-            automater_wingsuit_core::CaptureScope::PrivateApp {
-                pid: shown.pid,
-                start_time_ns: shown.start_time_ns,
-                app_name: label.clone(),
-            },
-            "app".to_string(),
-            label,
-            shown.target(seat),
-        )
+    let (scope, source, target_label, target) = if let Some(shown) = host.wingsuit.picked_app()? {
+        let label = crate::paste::app_label(&shown.app_name);
+        (shown.scope(), "app".to_string(), label, shown.target(seat))
     } else {
         (
             automater_wingsuit_core::CaptureScope::WholeDisplay { display_index: 0 },
@@ -795,11 +760,7 @@ pub async fn mini_wingsuit_preview_frame(
         )
     };
 
-    let captured = target
-        .refresh_hot_frame(&scope)
-        .await
-        .map_err(|_| "Screen preview unavailable.".to_string())?
-        .ok_or_else(|| "No preview frame available.".to_string())?;
+    let captured = target.refresh_hot_frame(&scope).await.ok().flatten().ok_or("wingsuit_preview_unavailable")?;
     let b64 = automater_std::base64::encode_standard(&captured.jpeg_bytes);
     Ok(WingsuitPreviewFrame {
         data_url: format!("data:image/jpeg;base64,{b64}"),
@@ -829,16 +790,24 @@ pub fn mini_wingsuit_set_target(
     Ok(emit_state(&app, &host))
 }
 
+/// "Change": in Background, Control works in the next window that the person uses.
+#[tauri::command(async)]
+pub fn mini_wingsuit_choose_app(app: AppHandle, on: bool) -> Result<MiniState, String> {
+    let host = app.state::<MiniHost>();
+    host.wingsuit.choose_app(on);
+    Ok(emit_state(&app, &host))
+}
+
 #[tauri::command(async)]
 pub fn mini_wingsuit_account(
     window: tauri::WebviewWindow, app: AppHandle, action: String, input: String,
 ) -> Result<MiniState, String> {
-    #[cfg(not(feature = "official"))]
+    #[cfg(not(feature = "hosted-optin"))]
     {
         let _ = (window, app, action, input);
         Err("mini_hosted_unavailable".into())
     }
-    #[cfg(feature = "official")]
+    #[cfg(feature = "hosted-optin")]
     {
         if !matches!(window.label(), "settings" | "main") {
             return Err("mini_hosted_unavailable".into());
@@ -1049,12 +1018,16 @@ pub fn mini_wingsuit_toggle_live(app: AppHandle, direct: Option<bool>) -> Result
     }
 
     let (live_mode, capture_scope) = host.wingsuit.resolve_live_mode()?;
-    let live_mode = if direct == Some(true) {
-        #[cfg(not(feature = "official"))]
+    let snap_before_live = host.wingsuit.snapshot();
+    // Explicit HandsFree selection is never overridden to cloud Direct Voice.
+    let live_mode = if snap_before_live.live_voice_mode == crate::wingsuit::LiveVoiceMode::HandsFree {
+        crate::wingsuit::EffectiveLiveMode::HandsFreeLoop
+    } else if direct == Some(true) {
+        #[cfg(not(feature = "hosted-optin"))]
         return Err("mini_hosted_unavailable".into());
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         {
-            if host.wingsuit.snapshot().provider_spec != "automater:fast" {
+            if snap_before_live.provider_spec != "automater:fast" {
                 return Err("mini_hosted_unavailable".into());
             }
             let bearer = host.wingsuit.hosted.audio_bearer().map_err(str::to_owned)?;
@@ -1064,11 +1037,10 @@ pub fn mini_wingsuit_toggle_live(app: AppHandle, direct: Option<bool>) -> Result
             }
         }
     } else if direct.is_none() {
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         {
-            let snap = host.wingsuit.snapshot();
-            if snap.provider_spec == "automater:fast"
-                && snap.live_voice_mode == crate::wingsuit::LiveVoiceMode::Auto
+            if snap_before_live.provider_spec == "automater:fast"
+                && snap_before_live.live_voice_mode == crate::wingsuit::LiveVoiceMode::Auto
             {
                 if let Ok(bearer) = host.wingsuit.hosted.audio_bearer() {
                     crate::wingsuit::EffectiveLiveMode::CloudRealtime {
@@ -1084,7 +1056,7 @@ pub fn mini_wingsuit_toggle_live(app: AppHandle, direct: Option<bool>) -> Result
                 live_mode
             }
         }
-        #[cfg(not(feature = "official"))]
+        #[cfg(not(feature = "hosted-optin"))]
         {
             live_mode
         }
@@ -1123,13 +1095,13 @@ pub fn mini_wingsuit_toggle_live(app: AppHandle, direct: Option<bool>) -> Result
         automater_wingsuit_core::LiveProvider::GeminiLive => "Live · Gemini 1",
         automater_wingsuit_core::LiveProvider::GeminiDuplex => "Live · Gemini Duplex",
         automater_wingsuit_core::LiveProvider::OpenAiRealtime => "Live · GPT 2.1",
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         automater_wingsuit_core::LiveProvider::AutomaterAudio => "Automater · Direct voice",
         automater_wingsuit_core::LiveProvider::LocalLoop => "Live · Hands-Free",
     };
 
     let res = host.wingsuit_live.start(crate::wingsuit_live::LiveBridgeConfig {
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         hosted: (provider == automater_wingsuit_core::LiveProvider::AutomaterAudio)
             .then(|| std::sync::Arc::clone(&host.wingsuit.hosted)),
         provider,
@@ -1164,7 +1136,7 @@ pub fn mini_wingsuit_toggle_live(app: AppHandle, direct: Option<bool>) -> Result
                 return;
             }
             let h = phase_app.state::<MiniHost>();
-            #[cfg(feature = "official")]
+            #[cfg(feature = "hosted-optin")]
             if provider == automater_wingsuit_core::LiveProvider::AutomaterAudio && phase == automater_wingsuit_core::LivePhase::Off {
                 h.wingsuit.hosted.audio_finished();
             }
@@ -1324,7 +1296,6 @@ pub fn perform_wingsuit_panic_stop(app: &AppHandle) {
 
 /// Routes a physical Escape press through Wingsuit's `1× Esc` clear / `2× Esc`
 /// panic kill-switch ONLY while Wingsuit is active (zero impact when idle).
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn handle_wingsuit_escape(
     app: &AppHandle,
     injected: bool,
@@ -1383,6 +1354,18 @@ pub fn mini_wingsuit_reject(app: AppHandle) -> Result<MiniState, String> {
     let _ = host.wingsuit.reject_pending();
     crate::wingsuit_overlay::clear_overlay(&app);
     Ok(emit_state(&app, &host))
+}
+
+/// Linux: lets browsers show Control their buttons. The person's own click, never a step.
+#[tauri::command]
+pub async fn mini_wingsuit_turn_on_accessibility(app: AppHandle) -> Result<MiniState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<MiniHost>();
+        host.wingsuit.turn_on_accessibility()?;
+        Ok(emit_state(&app, &host))
+    })
+    .await
+    .map_err(|_| "wingsuit_accessibility_failed".to_string())?
 }
 
 #[tauri::command]

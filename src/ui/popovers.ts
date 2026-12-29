@@ -253,6 +253,7 @@ export function renderClipboardPopover(view: View): string {
 export function boundAppDisplayName(state: MiniState): string | null {
   const bound = state.wingsuit?.privateApp?.trim();
   if (!bound) return null;
+  if (state.wingsuit?.privateAppLabel) return state.wingsuit.privateAppLabel;
   if (state.activeApp && state.activeApp.process.toLowerCase() === bound.toLowerCase()) {
     return state.activeApp.label;
   }

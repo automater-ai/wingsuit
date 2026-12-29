@@ -33,6 +33,7 @@ import type {
   WingsuitAsk,
   WingsuitLiveVoiceMode,
   WingsuitQuestionItem,
+  WingsuitState,
 } from '../contracts/ipc';
 import { shortcutParts } from '../shortcut';
 import {
@@ -58,7 +59,7 @@ import {
   type View,
 } from './app';
 import { askAi, askButtons, askHurry, askLinesShown, renderAskText } from './ask';
-import { errorSentence, escapeHtml, formatElapsed, highlightMatches } from './parts';
+import { errorSentence, escapeHtml, formatElapsed, highlightMatches, renderAccessibilityOffer } from './parts';
 import { boundAppDisplayName, renderCatchPadHeader } from './popovers';
 import { fullerWindow } from './usage';
 import {
@@ -291,19 +292,16 @@ function formatFirstTokenSec(ms: number | null | undefined): string {
 }
 
 export function renderSparklineSvg(color: string, history?: readonly ModelSpeedPoint[], w = 36): string {
-  const pts = history && history.length >= 2
-    ? (() => {
-      const vals = history.map((p) => p.tokensPerSecond);
-      const min = Math.min(...vals);
-      const max = Math.max(...vals);
-      const span = Math.max(1, max - min);
-      return vals.map((v, i) => {
-        const x = 2 + (i / (vals.length - 1)) * 32;
-        const y = 12 - ((v - min) / span) * 10;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      }).join(' ');
-    })()
-    : '2,9 12,8 22,8.5 34,7';
+  if (!history || history.length < 2) return '';
+  const vals = history.map((p) => p.tokensPerSecond);
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(1, max - min);
+  const pts = vals.map((v, i) => {
+    const x = 2 + (i / (vals.length - 1)) * 32;
+    const y = 12 - ((v - min) / span) * 10;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
   return `<svg viewBox="0 0 36 14" width="${w}" height="14" class="v13-spark" aria-hidden="true"><polyline fill="none" stroke="${color}" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/></svg>`;
 }
 
@@ -1175,8 +1173,11 @@ function resolveControlLiveAction(view: View): { action: string; liveActive: boo
   const { state } = view;
   const ws = state.wingsuit;
   const liveActive = Boolean(ws && ws.livePhase !== 'off');
-  const isHostedFast = Boolean(state.official && ws?.hosted && ws.providerSpec === 'automater:fast');
-  const hostedDirectReady = Boolean(isHostedFast && ws?.hosted?.connected && ws.hosted.audioAllowed && (ws.hosted.credits ?? 0) >= 20);
+  const isHostedFast = Boolean(ws?.hosted && ws.providerSpec === 'automater:fast');
+  const wantsHandsFree = ws?.liveVoiceMode === 'hands-free';
+  const hostedDirectReady = Boolean(
+    isHostedFast && !wantsHandsFree && ws?.hosted?.connected && ws.hosted.audioAllowed && (ws.hosted.credits ?? 0) >= 20,
+  );
   if (liveActive) {
     return {
       action: 'wingsuit-toggle-live',
@@ -1768,6 +1769,7 @@ export function renderV13ContextCard(view: View): string {
         <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close alert card">${V13_ICONS.closeBig}</button>
       </div>
       <div class="v13-cmd-code">${escapeHtml(cmdText)}<small>${escapeHtml(subline)}</small></div>
+      ${renderAccessibilityOffer(ws)}
       ${!isPendingConfirm && sessionId
         ? `<input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Reply to ${escapeHtml(providerName)} instead of approving…" aria-label="Reply to ${escapeHtml(providerName)}" data-session="${escapeHtml(sessionId)}" value="${escapeHtml(replyDraft(view, sessionId))}" />`
         : ''}
@@ -1847,8 +1849,8 @@ function renderDrawerSubnavHeader(view: View, activeTab: V13DrawerTab, alertCoun
       <svg class="v13-cue-arr is-right" width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2 6h7.5M6.8 3.2L9.6 6 6.8 8.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </span>`;
     leftHtml = `${cueArrows}<div class="v13-seg v13-subnav-seg" role="group" aria-label="Control execution mode">
-      <button type="button" class="v13-seg-btn${activeMode === 'background' ? ' is-active-g' : ''}" aria-pressed="${activeMode === 'background'}" data-action="wingsuit-mode" data-value="background">Background</button>
-      <button type="button" class="v13-seg-btn${activeMode === 'drive' ? ' is-active-g' : ''}" aria-pressed="${activeMode === 'drive'}" data-action="wingsuit-mode" data-value="drive">Drive</button>
+      <button type="button" class="v13-seg-btn${activeMode === 'background' ? ' is-active-g' : ''}" aria-pressed="${activeMode === 'background'}" data-action="wingsuit-mode" data-value="background"><span class="v13-seg-two"><b>Background</b><small>One app</small></span></button>
+      <button type="button" class="v13-seg-btn${activeMode === 'drive' ? ' is-active-g' : ''}" aria-pressed="${activeMode === 'drive'}" data-action="wingsuit-mode" data-value="drive"><span class="v13-seg-two"><b>Drive</b><small>Full desktop</small></span></button>
     </div>`;
   } else if (activeTab === 'search') {
     const activeFilter: HorizonSearchFilter = view.searchFilter ?? 'all';
@@ -2096,52 +2098,43 @@ function renderTabSearch(view: View): string {
     </div>`;
 }
 
-function renderControlPreviewStage(view: View): string {
-  const { state } = view;
-  const ws = state.wingsuit;
-  const mode: 'screen' | 'app' = view.v13ControlPreviewMode
-    ?? (ws?.targetScope === 'private-app' ? 'app' : 'screen');
-  const preview = view.v13ControlPreview ?? null;
-  const hasFrame = Boolean(preview && preview.dataUrl);
-  const loading = Boolean(view.v13ControlPreviewLoading);
-  const targetLabel = (preview && preview.source === mode && preview.targetLabel)
-    ? preview.targetLabel
-    : mode === 'app'
-      ? (boundAppDisplayName(state) || state.activeApp?.label || 'Active app')
-      : 'Primary display';
-  const modeTag = mode === 'app' ? 'APP' : 'SCREEN';
-  const mediaHtml = hasFrame
-    ? `<img class="v13-stage-img" src="${escapeHtml(preview!.dataUrl)}" alt="Live ${mode === 'app' ? 'active app' : 'screen'} preview — ${escapeHtml(targetLabel)}" draggable="false" />`
-    : `<div class="v13-stage-empty">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2.5"></rect><path d="M8 20h8M12 17v3"></path></svg>
-        <span>${escapeHtml(view.v13ControlPreviewError || (loading ? 'Capturing preview…' : 'Tap refresh to preview active view'))}</span>
-      </div>`;
-
-  return `<div class="v13-stage${loading ? ' is-loading' : ''}${hasFrame ? ' has-frame' : ''}" data-render-key="v13-control-stage">
-    <div class="v13-stage-media">${mediaHtml}</div>
-    <div class="v13-stage-overlay">
-      <span class="v13-stage-pill" title="${escapeHtml(`${modeTag} · ${targetLabel}`)}">
-        <i class="v13-stage-dot" aria-hidden="true"></i>
-        <em>${modeTag}</em>
-        <strong>${escapeHtml(targetLabel)}</strong>
-      </span>
-      <div class="v13-stage-ctrls" role="group" aria-label="Control preview source">
-        <button type="button" class="v13-stage-btn${mode === 'screen' ? ' is-on' : ''}" aria-pressed="${mode === 'screen'}" data-action="v13-control-preview-mode" data-value="screen" title="Preview primary display">Screen</button>
-        <button type="button" class="v13-stage-btn${mode === 'app' ? ' is-on' : ''}" aria-pressed="${mode === 'app'}" data-action="v13-control-preview-mode" data-value="app" title="Preview active app window">App</button>
-        <button type="button" class="v13-stage-refresh${loading ? ' is-spin' : ''}" data-action="v13-control-preview-refresh" title="Refresh live preview" aria-label="Refresh live preview">${V13_ICONS.refresh}</button>
-      </div>
-    </div>
+/** What Control works in, in a picture and in words: one app, or the whole desktop. */
+function renderControlStage(view: View): string {
+  const ws = view.state.wingsuit;
+  const oneApp = ws?.targetScope === 'private-app';
+  const frame = view.v13ControlPreview?.source === (oneApp ? 'app' : 'screen') ? view.v13ControlPreview : null;
+  const name = oneApp ? frame?.targetLabel || boundAppDisplayName(view.state) : null;
+  const why = view.v13ControlPreviewError;
+  const shot = frame
+    ? `<img class="v13-stage-img" src="${escapeHtml(frame.dataUrl)}" alt="Picture of ${escapeHtml(name ?? 'your desktop')}" draggable="false" />`
+    : `<span class="v13-stage-none">${escapeHtml(why ? errorSentence(why) : 'One moment…')}</span>`;
+  const button = (label: string, value: 'on' | 'off', help: string): string =>
+    `<button type="button" class="v13-stage-change" data-action="wingsuit-choose-app" data-value="${value}" title="${help}">${label}</button>`;
+  let says = '<strong>Everything you see</strong>';
+  if (oneApp && ws.choosingApp) {
+    says = `<strong>Click the window you want</strong>${name ? button('Keep', 'off', `Stay in ${escapeHtml(name)}`) : ''}`;
+  } else if (oneApp) {
+    // An older look can keep Drive to one app, and there "Change" does nothing.
+    const change = name && normalizeHorizonMode(ws.mode) === 'background';
+    says = `<strong title="${escapeHtml(name ?? '')}">${escapeHtml(name ?? 'No app yet')}</strong>${change ? button('Change', 'on', 'Work in another app') : ''}`;
+  }
+  return `<div class="v13-stage" data-render-key="v13-control-stage">
+    <div class="v13-stage-shot">${shot}</div>
+    <div class="v13-stage-says"><em><i class="v13-stage-dot" aria-hidden="true"></i>${oneApp ? 'One app' : 'Full desktop'}</em>${says}</div>
   </div>`;
 }
 
-/** Tab 2 — Control (Emerald): Active Screenshot Stage + 2-way Background | Drive + Go Live + Live Timeline / Recent Run */
+/** Tab 2 — Control (Emerald): Background | Drive + what it works in + Go Live + Live Timeline / Recent Run */
 function renderTabControl(view: View): string {
   const { state } = view;
   const ws = state.wingsuit;
   const activeMode = normalizeHorizonMode(ws?.mode);
   const liveActive = Boolean(ws && ws.livePhase !== 'off');
-  const isHostedFast = Boolean(state.official && ws?.hosted && ws.providerSpec === 'automater:fast');
-  const hostedDirectReady = Boolean(isHostedFast && ws?.hosted?.connected && ws.hosted.audioAllowed && (ws.hosted.credits ?? 0) >= 20);
+  const isHostedFast = Boolean(ws?.hosted && ws.providerSpec === 'automater:fast');
+  const wantsHandsFree = ws?.liveVoiceMode === 'hands-free';
+  const hostedDirectReady = Boolean(
+    isHostedFast && !wantsHandsFree && ws?.hosted?.connected && ws.hosted.audioAllowed && (ws.hosted.credits ?? 0) >= 20,
+  );
   const liveAction = liveActive ? 'wingsuit-toggle-live' : (hostedDirectReady ? 'mini-hosted-direct' : 'wingsuit-toggle-live');
 
   const liveBtn = (() => {
@@ -2183,7 +2176,7 @@ function renderTabControl(view: View): string {
           <button type="button" class="v13-ghost-pill is-xs" data-action="wingsuit-reject">Deny</button>
           <button type="button" class="v13-gold-solid is-xs" data-action="wingsuit-confirm">Allow</button>
         </div>
-      </div>`
+      </div>${renderAccessibilityOffer(ws)}`
     : '';
   let timelineHtml = '';
   if (liveActive && ws) {
@@ -2307,7 +2300,7 @@ function renderTabControl(view: View): string {
   return `${activeTopRow}
     ${liveErrorBanner}
     ${replyBanner}
-    ${renderControlPreviewStage(view)}
+    ${renderControlStage(view)}
     ${timelineHtml}
     <div class="v13-card-foot">
       ${renderDrawerFooterTools(view, 'Sound on')}
@@ -2563,6 +2556,7 @@ function renderTabAlerts(view: View): string {
     let approvalBlock = '';
     if (hasPending) {
       approvalBlock = `<div class="v13-cmd-code">${escapeHtml(ws!.pendingConfirm!)}<small>${escapeHtml(ws?.goal || 'Control')} · Needs confirmation</small></div>
+        ${renderAccessibilityOffer(ws)}
         <div class="v13-foot-actions is-end">
           <button type="button" class="v13-ghost-pill" data-action="wingsuit-reject">Deny</button>
           <button type="button" class="v13-gold-solid" data-action="wingsuit-confirm">Approve</button>
@@ -2741,6 +2735,11 @@ export function renderV13Drawer(view: View): string {
   </section>`;
 }
 
+/** What the offer to turn accessibility on needs. */
+function offerRoom(ws: WingsuitState | null | undefined): number {
+  return renderAccessibilityOffer(ws) ? 56 : 0;
+}
+
 /** What a whole command needs beyond the one line of an ordinary alert. */
 function askRoom(ask: WingsuitAsk | undefined): number {
   return ask && ask.kind !== 'question' ? 24 + askLinesShown(ask) * 16 : 0;
@@ -2776,7 +2775,7 @@ export function estimateV13CardHeight(view: View): number {
         const noticeExtra = (view.v13QaNotice || view.v13QaBusy) ? 38 : 0;
         base = Math.min(560, Math.max(hasPrev ? 432 : 0, 224 + q.options.length * 46 + descExtra + noticeExtra));
       } else {
-        base = (!ws?.pendingConfirm && replyNoticeFor(view, dot) ? 246 + 56 : 246) + askRoom(ws?.pendingConfirm ? undefined : askOf(ws, dot?.sessionId));
+        base = (!ws?.pendingConfirm && replyNoticeFor(view, dot) ? 246 + 56 : 246) + askRoom(ws?.pendingConfirm ? undefined : askOf(ws, dot?.sessionId)) + offerRoom(ws);
       }
     } else if (ctx.kind === 'news') {
       const count = Math.max(1, Math.min(5, view.state.newsHeadlines?.length ?? 3));
@@ -2793,7 +2792,7 @@ export function estimateV13CardHeight(view: View): number {
       base = filter === 'usage-speeds'
         ? 382
         : filter === 'actions'
-          ? 386 + actionsQaExtra + askRoom(askOf(view.state.wingsuit, topAttn?.sessionId))
+          ? 386 + actionsQaExtra + askRoom(askOf(view.state.wingsuit, topAttn?.sessionId)) + offerRoom(view.state.wingsuit)
           : filter === 'voice'
             ? 416
             : filter === 'news'
@@ -2803,6 +2802,7 @@ export function estimateV13CardHeight(view: View): number {
       const ws = view.state.wingsuit;
       if (ws && ws.livePhase !== 'off') base = ws.pendingConfirm ? 450 : 410;
       else base = isWingsuitWorking(view) ? 442 : 372;
+      base += offerRoom(ws);
     } else if (tab === 'dictate') {
       base = 296;
     } else if (view.searchPeek ?? view.searchChatPreview) {

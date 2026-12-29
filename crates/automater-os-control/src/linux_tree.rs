@@ -598,7 +598,10 @@ mod native {
         dbus::{encode_method_call, Connection, DbusError, Value},
         err::{bail, Context as _, Result},
     };
-    use automater_wingsuit_core::{safety::DEFAULT_BUTTON, SemanticTree};
+    use automater_wingsuit_core::{
+        safety::{SilentApp, DEFAULT_BUTTON},
+        SemanticTree,
+    };
     use std::{
         collections::HashMap,
         time::{Duration, Instant},
@@ -1397,13 +1400,16 @@ mod native {
     }
 
     /// The same, and exactly what is at these places, whichever window lies there. Without a
-    /// place it is what has the keyboard. An error: nobody can tell right now.
+    /// place it is what has the keyboard. An error: nobody can tell right now, or `SilentApp`.
     pub(crate) fn look(places: &[(i32, i32)], picked: Option<(u32, &[u32])>) -> Result<SemanticTree> {
         let screen = Screen::open().context("no screen to look at")?;
         let front_window = picked.map(|(window, _)| window).or_else(|| screen.front());
         let (mut tree, mut front) = seen(&screen, front_window, picked)?;
         let program = |window: u32| screen.told(window, "_NET_WM_PID").first().copied();
         let front_app = front_window.and_then(program);
+        // This program never asks itself what it shows. Any other one that does not tell is silent.
+        let is_not_own = |window: Option<u32>| window.is_some_and(|window| program(window) != Some(std::process::id()));
+        let mut is_silent = false;
         // What a step meets, by name. Without a place that is the one in front.
         let mut windows = if places.is_empty() { Vec::from_iter(front_window) } else { Vec::new() };
         let (mut met, mut on_enter) = (Vec::new(), Vec::new());
@@ -1424,6 +1430,15 @@ mod native {
             let is_tip = |tip: &Rect| tip.contains(x, y);
             let is_tip = there.is_some_and(|there| screen.is_tooltip(there)) || front.as_ref().is_some_and(|front| front.tips.iter().any(is_tip));
             let is_gone = is_covered || is_small && is_tip;
+            // Next to its window the click is for whatever lies there.
+            let is_beside = || front_window.and_then(|window| screen.place(window)).is_none_or(|window| !window.contains(x, y));
+            if is_gone && !is_covered && is_beside() {
+                bail!(NOT_IN_TIME);
+            }
+            if front.is_none() && (is_small || is_covered || there == front_window) {
+                is_silent |= is_not_own(front_window);
+                continue;
+            }
             if let Some(front) = front.as_ref().filter(|_| is_small && !is_gone) {
                 let over = there.and_then(|there| screen.place(there)).and_then(|window| front.over(window, (x, y)));
                 if over.is_none() && front.blind.iter().any(|popup| popup.contains(x, y)) {
@@ -1444,11 +1459,13 @@ mod native {
                     on_enter.extend(front.on_enter(exact.as_ref()));
                     exact.into_iter().map(|(element, _)| element).collect()
                 }
-                _ if is_gone => continue,
                 _ => {
                     // The front one has nothing there that a click would reach.
                     tree.elements.retain(|el| !here(el));
-                    let Some(mut other) = there.map_or(Ok(None), |window| Reader::open(&screen, window))? else { continue };
+                    let Some(mut other) = there.map_or(Ok(None), |window| Reader::open(&screen, window))? else {
+                        is_silent |= is_not_own(there);
+                        continue;
+                    };
                     let exact = other.at((x, y))?;
                     on_enter.extend(other.on_enter(exact.as_ref()));
                     let listed = || other.elements().into_iter().filter(here).collect();
@@ -1463,6 +1480,7 @@ mod native {
         tree.elements.splice(0..0, met);
         if places.is_empty() {
             let mut front = front?;
+            is_silent = front.is_none() && is_not_own(front_window);
             // While a menu is open, the keys go there.
             if let Some(front) = front.as_ref().filter(|front| front.active) {
                 let menus = program(front.window).map(|app| screen.menus(app)).unwrap_or_default();
@@ -1488,7 +1506,11 @@ mod native {
         let owner = |window| screen.told(window, "WM_TRANSIENT_FOR").first().and_then(|owner| screen.title(*owner));
         let name = |window| screen.title(window).unwrap_or_else(|| format!("window-{window}"));
         let named = windows.into_iter().flat_map(|window| [Some(name(window)), owner(window)]).flatten();
-        tree.target_app = Some(named.collect::<Vec<_>>().join(" | "));
+        let named = named.collect::<Vec<_>>().join(" | ");
+        if is_silent {
+            return Err(SilentApp(named).into());
+        }
+        tree.target_app = Some(named);
         count(&mut tree);
         Ok(tree)
     }

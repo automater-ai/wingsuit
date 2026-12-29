@@ -48,6 +48,7 @@ import {
   percent,
   productLine,
   relativeTime,
+  renderAccessibilityOffer,
   shortcutRegistered,
 } from './parts';
 import {
@@ -291,10 +292,9 @@ export interface View {
   dictationStarting?: boolean;
   /** True when user switched to Speak/Dictate mode from nav without auto-starting the microphone. */
   dictateReadyMode?: boolean;
-  /** Lite-style live desktop/active-app screenshot preview inside Control drawer. */
+  /** Picture of what Control works in, for the Control drawer. */
   v13ControlPreview?: WingsuitPreviewFrame | null;
-  v13ControlPreviewMode?: 'screen' | 'app';
-  v13ControlPreviewLoading?: boolean;
+  /** Why there is none, as a code. */
   v13ControlPreviewError?: string | null;
   /** Structured Q&A interactive state for Claude AskUserQuestion / Codex request_user_input / Gemini ask_user. */
   v13QaIndex?: number;
@@ -420,7 +420,7 @@ export function backgroundMouse(state: MiniState): string {
 export function horizonModeHelper(mode: WingsuitMode | string | undefined, state: MiniState): string {
   switch (normalizeHorizonMode(mode)) {
     case 'drive': return 'Uses your mouse and keyboard to complete the task.';
-    case 'background': return `Works step by step in your apps. ${backgroundMouse(state)}.`;
+    case 'background': return `Works step by step in one app. ${backgroundMouse(state)}.`;
     case 'guide':
     default:
       return 'Shows you what to do. You make the clicks.';
@@ -1670,7 +1670,7 @@ function renderWorkingCard(view: View): string {
           <button type="button" class="hd-pill-btn is-ghost" data-action="wingsuit-reject">Cancel</button>
           <button type="button" class="hd-pill-btn is-gold-solid" data-action="wingsuit-confirm">Allow</button>
         </div>
-      </div>`
+      </div>${renderAccessibilityOffer(ws)}`
     : '';
 
   return `<section class="hd-card is-working" aria-label="Working task" data-render-key="hd-now-card">

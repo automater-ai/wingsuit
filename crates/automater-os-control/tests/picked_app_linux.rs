@@ -8,7 +8,8 @@ use automater_os_control::{
 };
 use automater_std::runtime::block_on;
 use automater_wingsuit_core::{
-    CaptureScope, Command, ExecutionMode, MouseButton, VerifiedCommand, WingsuitSeatArbiter, WingsuitTarget,
+    safety::SilentApp, CaptureScope, Command, ExecutionMode, MouseButton, SemanticTree, VerifiedCommand,
+    WingsuitSeatArbiter, WingsuitTarget,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -323,15 +324,20 @@ fn the_list_has_only_the_windows_of_the_picked_app() {
     assert_eq!((tree.target_app.as_deref(), windows), (Some("Notes"), vec![("Notes", 100, 100)]));
 }
 
+/// The window that a look was about. The apps of these tests show no buttons.
+fn seen(there: Result<SemanticTree, automater_std::err::Error>) -> String {
+    let why = there.expect_err("it has no buttons to show");
+    let SilentApp(window) = why.downcast_ref().unwrap_or_else(|| panic!("{why}"));
+    window.clone()
+}
+
 /// Right before a step the safety check asks what is there.
 #[test]
 fn a_look_tells_about_the_picked_app_and_nothing_that_lies_over_it() {
     let Some(stage) = Stage::set() else { return };
     // At the last place lies the other one.
     for places in [&[][..], &[(120, 130)], &[(350, 250)]] {
-        let tree = block_on(stage.target.look(places)).unwrap();
-        let windows: Vec<_> = tree.elements.iter().map(|el| el.label.as_str()).collect();
-        assert_eq!(windows, ["Notes"], "{places:?}");
+        assert_eq!(seen(block_on(stage.target.look(places))), "Notes", "{places:?}");
     }
 }
 
@@ -358,8 +364,7 @@ fn the_picked_app_is_reached_before_the_check_of_a_step() {
     let has_the_keyboard = || stage.app.conn.get_input_focus().unwrap().reply().unwrap().focus;
     let reach = |places: &[(i32, i32)]| {
         let there = block_on(stage.target.reach(places)).map_err(|why| why.to_string())?;
-        let there = there.expect("an app is picked").unwrap().elements;
-        Ok::<_, String>(there.into_iter().map(|el| el.label).collect::<Vec<_>>())
+        Ok::<_, String>(seen(there.expect("an app is picked")))
     };
     for (places, in_front) in [
         (&[][..], stage.window),
@@ -370,7 +375,7 @@ fn the_picked_app_is_reached_before_the_check_of_a_step() {
     ] {
         stage.other.bring_forward(stage.front);
         assert_eq!(has_the_keyboard(), stage.front);
-        assert_eq!(reach(places), Ok(vec!["Notes".to_string()]), "{places:?}");
+        assert_eq!(reach(places), Ok(vec!["Notes"; places.len().max(1)].join(" | ")), "{places:?}");
         assert_eq!(has_the_keyboard(), in_front, "{places:?}");
     }
     assert_eq!(reach(&[(700, 500)]), Err(APP_OUT_OF_REACH.into()));
@@ -394,7 +399,7 @@ fn without_a_picked_app_keys_go_to_the_one_behind_this_program() {
     };
     let has_the_keyboard = || mini.conn.get_input_focus().unwrap().reply().unwrap().focus;
     let target = LocalDesktopTarget::new("local", NativePlatformDriver::for_seat(stage.seat.clone()));
-    let reach = |places: &[(i32, i32)]| block_on(target.reach(places)).unwrap().map(|there| there.unwrap().target_app.unwrap());
+    let reach = |places: &[(i32, i32)]| block_on(target.reach(places)).unwrap().map(seen);
     let press = || {
         let command = Command::Press { chord: "a".into() };
         let step = VerifiedCommand { command, mode: ExecutionMode::Drive, observation_id: None, ax_only: false };

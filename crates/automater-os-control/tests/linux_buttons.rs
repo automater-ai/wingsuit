@@ -5,16 +5,18 @@
 //! Xvfb and xdotool they are skipped.
 #![cfg(target_os = "linux")]
 
-use automater_os_control::{process_identity, LocalDesktopTarget, NativePlatformDriver, PlatformDriver};
+use automater_os_control::{
+    accessibility_on, process_identity, turn_on_accessibility, LocalDesktopTarget, NativePlatformDriver, PlatformDriver,
+};
 use automater_std::{
     dbus::{encode_error_reply, encode_method_reply, read_message, Message, Value},
     err::Result,
     runtime::block_on,
 };
 use automater_wingsuit_core::{
-    safety::DEFAULT_BUTTON,
+    safety::{SilentApp, DEFAULT_BUTTON},
     BoxFuture, CaptureScope, Command, ExecutionMode, InstantContext, LocalHeuristicDecider, MouseButton, PlanRequest,
-    PlannerBackend, Rect, SemanticElement, WingsuitEngine, WingsuitSeatArbiter,
+    PlannerBackend, Rect, SemanticElement, SemanticTree, WingsuitEngine, WingsuitSeatArbiter,
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -116,6 +118,8 @@ struct Told {
     finds: Option<Duration>,
     /// What it was asked for the elements in.
     asked: Vec<usize>,
+    /// The switch of the desktop. `None`: this one has none.
+    is_on: Option<bool>,
 }
 
 type Shared = Arc<Mutex<Told>>;
@@ -176,6 +180,7 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
         }
         "Get" => Value::Variant(Box::new(match args.nth(1)? {
             Value::String(name) => match &name[..] {
+                "IsEnabled" => Value::Bool(told.is_on?),
                 "Name" => text(element?.name),
                 "ToolkitName" => text(told.kit),
                 "Description" => text(""),
@@ -189,6 +194,7 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
             },
             _ => return None,
         })),
+        "Set" if told.is_on.is_some() => text(""),
         _ => return None,
     })
 }
@@ -228,6 +234,10 @@ fn serve(mut stream: UnixStream, told: Shared, address: String) -> std::io::Resu
         let mut told = told.lock().unwrap();
         if let (Some("GetChildren"), Some(id)) = (message.member.as_deref(), element_of(&message)) {
             told.asked.push(id);
+        }
+        if let (Some("Set"), [_, Value::String(name), Value::Variant(to)]) = (message.member.as_deref(), &message.body[..]) {
+            assert_eq!((&name[..], message.path.as_deref()), ("IsEnabled", Some("/org/a11y/bus")));
+            told.is_on = told.is_on.map(|_| **to == Value::Bool(true));
         }
         let of_the_service = message.destination.as_deref() == Some("org.a11y.atspi.Registry");
         told.hangs |= told.breaks_on.is_some() && told.breaks_on == about(&message);
@@ -306,6 +316,7 @@ impl Stage {
             is_lost: false,
             finds: Some(Duration::ZERO),
             asked: vec![],
+            is_on: Some(false),
         };
         let told = Arc::new(Mutex::new(told));
         let (listener, shared) = (UnixListener::bind(&socket).unwrap(), told.clone());
@@ -399,6 +410,12 @@ impl Stage {
         block_on(NativePlatformDriver::for_seat(self.seat.clone()).look(places)).is_ok()
     }
 
+    /// The window of the app that shows nothing there. `None`: it tells, or not in time.
+    fn hidden(&self, places: &[(i32, i32)]) -> Option<String> {
+        self.conn.sync().unwrap();
+        hidden(block_on(NativePlatformDriver::for_seat(self.seat.clone()).look(places)))
+    }
+
     /// What it knows of the place where the click goes, or without one of the keyboard.
     fn first(&self, place: Option<(i32, i32)>) -> (String, bool) {
         let seen = self.look(place.as_slice());
@@ -442,6 +459,10 @@ impl Stage {
         }
         (report.unwrap().awaiting_confirmation, heard)
     }
+}
+
+fn hidden(there: Result<SemanticTree>) -> Option<String> {
+    there.err()?.downcast_ref().map(|SilentApp(window)| window.clone())
 }
 
 /// A model that always answers the same lines.
@@ -621,7 +642,7 @@ fn what_another_window_covers_is_not_what_a_click_meets() {
     let over = stage.open("Notes", stage.programs[1].0.id(), [100, 100, 300, 200]);
     stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, over]);
     assert!(names(&stage.read()).contains(&"Delete account"));
-    assert!(!names(&stage.look(&[(220, 135)])).contains(&"Delete account"));
+    assert_eq!(stage.hidden(&[(220, 135)]).as_deref(), Some("Notes"));
     // The other way round, the button is in a window that is not in front.
     stage.bring_forward(over);
     stage.bring_forward(stage.window);
@@ -641,7 +662,8 @@ fn an_app_that_hangs_does_not_hold_up_the_order() {
     assert!(!stage.tells(&[(220, 175)]) && !stage.tells(&[]));
     assert!(started.elapsed() < Duration::from_millis(2_000), "{:?}", started.elapsed());
     // Beside it is an app that tells nothing at all, and it does not wait for this one.
-    assert_eq!(names(&stage.look(&[(600, 200)])), ["Notes", "Account"]);
+    assert_eq!(stage.hidden(&[(600, 200)]).as_deref(), Some("Notes"));
+    assert_eq!(stage.hidden(&[(220, 175)]), None, "this one only takes too long");
     // Once it answers again, it is asked again.
     stage.told.lock().unwrap().hangs = false;
     assert_eq!(names(&stage.read()), ["Save", "Notes", "Account"]);
@@ -1016,6 +1038,12 @@ fn what_is_under_a_tooltip_is_asked_for() {
     let popup = stage.pop_up([200, 200, 100, 20]);
     stage.is(popup, "TOOLTIP");
     assert_eq!(stage.first(Some((220, 215))).0, "button Delete account");
+    // It goes, and then the click is for the app next to this one.
+    assert!(stage.tells(&[(220, 215)]));
+    let popup = stage.pop_up([380, 200, 200, 20]);
+    stage.is(popup, "TOOLTIP");
+    assert!(stage.tells(&[(390, 215)]));
+    assert!(!stage.tells(&[(560, 215)]));
 }
 
 /// It comes to the front before the step, and then nothing covers it any more.
@@ -1054,7 +1082,8 @@ fn the_entry_of_a_list_with_the_keyboard_is_found() {
 fn both_ends_of_a_drag_are_known() {
     let Some(stage) = Stage::set() else { return };
     stage.put(BUTTON, "Delete account", DELETE);
-    let over = stage.open("Notes", stage.programs[1].0.id(), [250, 100, 150, 200]);
+    stage.put_in(APP, FRAME, "Notes", [250, 100, 150, 200]);
+    let over = stage.open("Notes", stage.programs[0].0.id(), [250, 100, 150, 200]);
     stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, over]);
     assert_eq!(names(&stage.look(&[(130, 135), (300, 135)]))[0], "Delete account");
     assert!(!names(&stage.look(&[(300, 135)])).contains(&"Delete account"));
@@ -1095,7 +1124,11 @@ fn a_look_names_the_window_that_a_step_meets() {
     assert_eq!(name(&[(550, 385)]), "Sure?");
     stage.list("WM_TRANSIENT_FOR", AtomEnum::WINDOW, asks, &[stage.window]);
     assert_eq!(name(&[(550, 385)]), "Sure? | Account");
+    let account = stage.programs[0].0.id();
+    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.other, &[account]);
+    let notes = stage.put_in(APP, FRAME, "Notes", [500, 100, 200, 200]);
     assert_eq!(name(&[(220, 175), (600, 200)]), "Account | Notes");
+    stage.told.lock().unwrap().elements.truncate(notes);
     // A menu has no name of its own.
     let menu = stage.put_in(APP, MENU, "", [200, 150, 100, 60]);
     stage.put_in(menu, MENU_ITEM, "Open", [200, 150, 100, 60]);
@@ -1107,7 +1140,7 @@ fn a_look_names_the_window_that_a_step_meets() {
     let two = [0, 1].map(|_| {
         let asks = stage.open("", stage.programs[1].0.id(), [500, 350, 200, 100]);
         stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, asks]);
-        name(&[(600, 400)])
+        stage.hidden(&[(600, 400)]).expect("it shows nothing")
     });
     assert!(!two[0].is_empty() && two[0] != two[1], "{two:?}");
 }
@@ -1210,7 +1243,8 @@ fn the_button_that_enter_presses_is_named() {
     stage.focus(field);
     // A window that is not in front has one as well. The click brings it there.
     stage.bring_forward(stage.other);
-    assert_eq!((on_enter(None), on_enter(Some((220, 175)))), (vec![], named.to_vec()));
+    assert_eq!(on_enter(Some((220, 175))), named);
+    assert_eq!(stage.hidden(&[]).as_deref(), Some("Notes"));
     stage.bring_forward(stage.window);
     // In a text of several lines, Enter only begins the next one.
     stage.told.lock().unwrap().elements[field].states |= MULTI_LINE;
@@ -1236,7 +1270,104 @@ fn without_the_service_there_are_the_windows() {
     std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nowhere/bus");
     assert_eq!(names(&stage.read()), ["Notes", "Account"]);
     std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
-    assert_eq!(names(&stage.look(&[(220, 175)])), ["Notes", "Account"]);
+    // Nobody can tell the buttons then.
+    assert_eq!(stage.hidden(&[(220, 175)]).as_deref(), Some("Account"));
+    assert_eq!(stage.hidden(&[]).as_deref(), Some("Account"));
+}
+
+/// Russ, 28 December: "Ask every time".
+#[test]
+fn an_app_that_shows_nothing_is_not_one_without_buttons() {
+    let Some(stage) = Stage::set() else { return };
+    let save = stage.put(BUTTON, "Save", SAVE);
+    stage.focus(save);
+    let beside = (600, 200);
+    // For the list there are its windows, as ever.
+    assert_eq!(names(&stage.read()), ["Save", "Notes", "Account"]);
+    for line in ["click 600 200", "hold mouse left", "drag 600 200 620 220"] {
+        let (asked, heard) = stage.give("tidy up", &["move 600 200", line, "done"]);
+        assert!(asked.is_some() && !heard.contains(&"click"), "{line}: {asked:?} {heard:?}");
+    }
+    assert_eq!(stage.hidden(&[beside]).as_deref(), Some("Notes"));
+    // Also when only one end of a drag is in it.
+    assert_eq!(stage.hidden(&[(220, 175), beside]).as_deref(), Some("Account | Notes"));
+    assert_eq!(stage.hidden(&[beside, (220, 175)]).as_deref(), Some("Notes | Account"));
+    // The keys go to the one in front, and that tells.
+    assert!(stage.tells(&[]));
+    stage.bring_forward(stage.other);
+    assert_eq!(stage.hidden(&[]).as_deref(), Some("Notes"));
+    for line in ["press enter", "press space", r#"type "ada""#] {
+        let (asked, heard) = stage.give("tidy up", &[line, "done"]);
+        assert!(asked.is_some() && heard.is_empty(), "{line}: {asked:?} {heard:?}");
+    }
+    assert!(stage.give("tidy up", &["press tab", "done"]).0.is_none(), "it presses nothing");
+    // The one behind it still tells.
+    assert_eq!(names(&stage.look(&[(220, 175)]))[0], "Save");
+}
+
+/// Browsers ask for this once, when they start.
+#[test]
+fn the_person_can_turn_on_what_browsers_wait_for() {
+    let Some(stage) = Stage::set() else { return };
+    assert_eq!(accessibility_on(), Some(false));
+    turn_on_accessibility().unwrap();
+    assert_eq!((accessibility_on(), stage.told.lock().unwrap().is_on), (Some(true), Some(true)));
+    // Without the service there is nothing to offer.
+    stage.told.lock().unwrap().is_on = None;
+    assert!(accessibility_on().is_none() && turn_on_accessibility().is_err());
+    std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
+    assert!(accessibility_on().is_none() && turn_on_accessibility().is_err());
+}
+
+#[test]
+fn a_menu_and_a_tooltip_of_an_app_that_shows_nothing_ask_as_well() {
+    let Some(stage) = Stage::set() else { return };
+    let pid = stage.programs[1].0.id();
+    stage.bring_forward(stage.other);
+    let of = stage.conn.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+    for kind in ["POPUP_MENU", "TOOLTIP", ""] {
+        let small = stage.pop_up([520, 150, 100, 60]);
+        stage.list("_NET_WM_PID", AtomEnum::CARDINAL, small, &[pid]);
+        if !kind.is_empty() {
+            stage.is(small, kind);
+        }
+        assert_eq!(stage.hidden(&[(560, 180)]).as_deref(), Some("Notes"), "{kind}");
+        assert_eq!(stage.hidden(&[]).as_deref(), Some("Notes"), "{kind}");
+        // Many a program does not say whose it is.
+        stage.conn.delete_property(small, of).unwrap();
+        assert!(stage.hidden(&[(560, 180)]).is_some(), "{kind}");
+        stage.conn.destroy_window(small).unwrap();
+    }
+}
+
+#[test]
+fn the_empty_desktop_and_this_program_itself_do_not_ask() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    assert!(stage.tells(&[(50, 550)]), "there is nothing to press");
+    let own = [std::process::id()];
+    assert!(!stage.tells(&[(600, 200)]) && !stage.tells(&[(520, 120)]), "it is another program");
+    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.other, &own);
+    assert!(stage.tells(&[(600, 200)]));
+    // It is the only one, so the keys would go to it.
+    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.window, &own);
+    stage.bring_forward(stage.window);
+    assert!(stage.tells(&[]));
+    stage.list("_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, stage.root, &[0]);
+    assert!(stage.tells(&[]), "nobody has the keyboard");
+}
+
+#[test]
+fn a_picked_app_that_shows_nothing_says_so() {
+    let Some(stage) = Stage::set() else { return };
+    let save = stage.put(BUTTON, "Save", SAVE);
+    stage.focus(save);
+    let pid = stage.programs[1].0.id();
+    let driver = NativePlatformDriver::for_app(stage.seat.clone(), stage.other.into(), process_identity(pid).unwrap());
+    // At the last place lies the other app, and the step brings this one forward.
+    for places in [&[][..], &[(600, 200)], &[(220, 175)]] {
+        assert_eq!(hidden(block_on(driver.look(places))).as_deref(), Some("Notes"), "{places:?}");
+    }
 }
 
 #[test]

@@ -57,7 +57,7 @@ impl PickedApp {
     pub(crate) fn look(&self, places: &[(i32, i32)]) -> Result<SemanticTree> {
         #[cfg(windows)]
         if self.gets(&like(places)) {
-            return crate::native_driver::win::look(places);
+            return crate::native_driver::win::look(places, Some(self));
         }
         #[cfg(target_os = "linux")]
         return self.look_at(places);
@@ -139,10 +139,14 @@ mod native {
         mem::size_of,
         time::{Duration, Instant},
     };
+    use windows::core::{w, PCWSTR};
     use windows::Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE},
+            Dwm::{
+                DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_ENABLED,
+                DWMWINDOWATTRIBUTE,
+            },
             Gdi::{
                 CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn, DeleteDC, DeleteObject,
                 SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt, HALFTONE, HDC, RGN_DIFF, SRCCOPY,
@@ -150,6 +154,7 @@ mod native {
         },
         Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
         UI::{
+            Controls::SetWindowTheme,
             HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
             WindowsAndMessaging::{
@@ -199,7 +204,7 @@ mod native {
         }
 
         /// Whether a window is part of the app: a question or a menu of it is one, too.
-        fn owns(&self, window: HWND) -> bool {
+        pub(crate) fn owns(&self, window: HWND) -> bool {
             let owner = |window| unsafe { GetAncestor(window, GA_ROOTOWNER) };
             let root = unsafe { GetAncestor(window, GA_ROOT) };
             if root.0.is_null() || self.handle().0.is_null() {
@@ -260,6 +265,23 @@ mod native {
         }
     }
 
+    /// Windows changes the way it draws the frame of a window that has a shape, even of a frame
+    /// that nobody sees, and gives the window a shape of its own then: over our hole, or once ours
+    /// is gone. It leaves a window without a theme alone.
+    fn cut(window: HWND, place: RECT, holes: &[(i32, i32)]) {
+        unsafe {
+            let _ = SetWindowTheme(window, w!(" "), w!(" "));
+            let shape = CreateRectRgn(0, 0, place.right - place.left, place.bottom - place.top);
+            for (x, y) in holes.iter().map(|(x, y)| (x - place.left, y - place.top)) {
+                let hole = CreateRectRgn(x - 1, y - 1, x + 2, y + 2);
+                CombineRgn(Some(shape), Some(shape), Some(hole), RGN_DIFF);
+                let _ = DeleteObject(hole.into());
+            }
+            // From here on Windows owns the shape.
+            SetWindowRgn(window, Some(shape), true);
+        }
+    }
+
     /// How long a busy app may take.
     const BUSY: Duration = Duration::from_secs(2);
 
@@ -278,16 +300,7 @@ mod native {
                 if self.windows.contains(&(window, place)) {
                     continue;
                 }
-                unsafe {
-                    let shape = CreateRectRgn(0, 0, place.right - place.left, place.bottom - place.top);
-                    for (x, y) in self.places.iter().map(|(x, y)| (x - place.left, y - place.top)) {
-                        let hole = CreateRectRgn(x - 1, y - 1, x + 2, y + 2);
-                        CombineRgn(Some(shape), Some(shape), Some(hole), RGN_DIFF);
-                        let _ = DeleteObject(hole.into());
-                    }
-                    // From here on Windows owns the shape.
-                    SetWindowRgn(window, Some(shape), true);
-                }
+                cut(window, place, &self.places);
                 self.windows.retain(|(own, _)| *own != window);
                 self.windows.push((window, place));
             }
@@ -322,8 +335,19 @@ mod native {
 
     impl Drop for Way {
         fn drop(&mut self) {
-            for (window, _) in &self.windows {
-                unsafe { SetWindowRgn(*window, None, true) };
+            for &(window, place) in &self.windows {
+                // If the window paints just then, Windows may not draw its frame as before. Only
+                // another cut helps, and one in four of those fails as well while it goes on.
+                for tried in 0..10 {
+                    if tried > 0 {
+                        cut(window, place, &[]);
+                    }
+                    unsafe { SetWindowRgn(window, None, true) };
+                    let _ = unsafe { SetWindowTheme(window, PCWSTR::null(), PCWSTR::null()) };
+                    if attribute(window, DWMWA_NCRENDERING_ENABLED) != Some(0) {
+                        break;
+                    }
+                }
             }
         }
     }

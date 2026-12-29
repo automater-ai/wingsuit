@@ -3,7 +3,7 @@
 
 import type { MiniState, WingsuitMode, WingsuitState, WingsuitTargetScope } from '../contracts/ipc';
 import { backgroundMouse } from './app';
-import { errorSentence, escapeHtml, formatElapsed, icons } from './parts';
+import { errorSentence, escapeHtml, formatElapsed, icons, renderAccessibilityOffer } from './parts';
 
 const ALL_MODES: { id: WingsuitMode; label: string; title: string }[] = [
   { id: 'guide', label: 'Guide', title: 'Shows and explains on screen — never clicks' },
@@ -37,7 +37,7 @@ function modeHelperCopy(mode: WingsuitMode, state: MiniState): string {
   switch (mode) {
     case 'drive': return 'Clicks, types, and scrolls for you · Press Esc twice anytime to stop';
     case 'dry-run': return 'Preview only — plans actions without touching your screen';
-    case 'background': return `Quiet mode — works step by step in your apps · ${backgroundMouse(state)}`;
+    case 'background': return `Quiet mode — works step by step in one app · ${backgroundMouse(state)}`;
     case 'guide':
     default:
       return 'Shows and explains on your screen — never clicks without you';
@@ -52,7 +52,7 @@ export function providerOptions(ws: WingsuitState): { spec: string; label: strin
     }
   };
 
-  if (ws.hosted) pushUnique('automater:fast', 'Automater Fast · included credits');
+  if (ws.hosted) pushUnique('automater:fast', 'Automater Fast · Credits');
   // Put installed `CLI · codex` and Local GPU Ollama models right near the top
   // for 1-click switching between zero-key Codex and Local GPU vision models.
   if (ws.detectedClis.codex) {
@@ -125,8 +125,8 @@ export function hostedVoice(ws: WingsuitState, surface: 'settings' | 'page' | 'r
     const code = account.codeSent;
     const inputClass = inSettings ? 'ws-key-input sp-input' : 'ws-key-input';
     buttons = `<input class="${inputClass}" data-hosted-input id="hosted-${surface}-${code ? 'code' : 'email'}"
-      type="${code ? 'password' : 'email'}" autocomplete="off" spellcheck="false"
-      ${code ? 'maxlength="6" inputmode="numeric"' : 'maxlength="254"'}
+      type="${code ? 'text' : 'email'}" autocomplete="${code ? 'one-time-code' : 'off'}" spellcheck="false"
+      ${code ? 'maxlength="6" inputmode="numeric" pattern="[0-9]*"' : 'maxlength="254"'}
       placeholder="${code ? '6-digit code' : 'you@company.com'}" aria-label="${code ? 'Email sign-in code' : 'Automater email'}">
       ${btn(code ? 'Sign in' : 'Email code', code ? 'verify' : 'send', true)}
       ${code ? btn('Cancel', 'cancel') : btn('Reconnect', 'refresh')}`;
@@ -217,6 +217,7 @@ export function renderWingsuit(
           <h3 class="card-title">Confirm before Wingsuit acts</h3>
         </div>
         <p class="card-copy">Pending action: <code>${escapeHtml(ws.pendingConfirm)}</code></p>
+        ${renderAccessibilityOffer(ws)}
         <div class="button-row">
           <button type="button" class="chip-button is-primary" data-action="wingsuit-confirm">Allow once</button>
           <button type="button" class="chip-button" data-action="wingsuit-reject">Cancel</button>

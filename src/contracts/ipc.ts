@@ -587,6 +587,12 @@ export interface WingsuitState {
   mode: WingsuitMode;
   targetScope: WingsuitTargetScope;
   privateApp: string | null;
+  /** The name that people know `privateApp` by. */
+  privateAppLabel?: string | null;
+  /** Tells two windows of one program apart. */
+  privateAppWindow?: number | null;
+  /** Control works in the next window that the person uses. */
+  choosingApp?: boolean;
   providerSpec: string;
   providerLabel: string;
   egressRecipient: string;
@@ -627,6 +633,9 @@ export interface WingsuitState {
   recentTasks: WingsuitTaskItem[];
   routines: WingsuitRoutine[];
   pendingConfirm?: string | null;
+  /** Linux, while the question is about an app that shows Control no buttons: `false` offers to
+   * turn accessibility on, `true` means the app has to start again. */
+  accessibilityOn?: boolean | null;
   undoDepth: number;
   /** Last up to 3 concise Wingsuit action receipts (with target app, route, and undoability). */
   receipts?: WingsuitReceipt[];
@@ -877,8 +886,9 @@ export interface Commands {
   mini_wingsuit_voice_cancel: [undefined, void];
   mini_wingsuit_set_speak_replies: [{ enabled: boolean }, MiniState];
   mini_wingsuit_set_mode: [{ mode: WingsuitMode }, MiniState];
-  mini_wingsuit_preview_frame: [{ mode?: 'screen' | 'app' | null }, WingsuitPreviewFrame];
+  mini_wingsuit_preview_frame: [undefined, WingsuitPreviewFrame];
   mini_wingsuit_set_target: [{ scope: WingsuitTargetScope; privateApp?: string | null }, MiniState];
+  mini_wingsuit_choose_app: [{ on: boolean }, MiniState];
   mini_wingsuit_set_provider: [{ spec: string }, MiniState];
   mini_wingsuit_set_live_voice_mode: [{ mode: WingsuitLiveVoiceMode }, MiniState];
   mini_wingsuit_accept_disclosure: [undefined, MiniState];
@@ -889,6 +899,7 @@ export interface Commands {
   mini_wingsuit_stop: [undefined, MiniState];
   mini_wingsuit_confirm: [undefined, MiniState];
   mini_wingsuit_reject: [undefined, MiniState];
+  mini_wingsuit_turn_on_accessibility: [undefined, MiniState];
   mini_wingsuit_refresh_watchtower: [undefined, MiniState];
   mini_wingsuit_preview_overlay: [undefined, void];
   mini_wingsuit_overlay_ready: [undefined, OverlayPayload | null];

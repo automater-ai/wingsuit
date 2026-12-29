@@ -295,7 +295,7 @@ impl LiveMicGate {
         }
     }
 
-    #[cfg_attr(not(any(feature = "official", test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "hosted-optin", test)), allow(dead_code))]
     fn is_speech_active(&self) -> bool {
         self.phase == MicGatePhase::ActiveSpeech
     }
@@ -481,7 +481,7 @@ pub type LiveFollowupSender = Arc<dyn Fn(String) + Send + Sync>;
 pub type LiveView = Option<(CaptureScope, Option<Arc<dyn WingsuitTarget>>)>;
 
 pub struct LiveBridgeConfig {
-    #[cfg(feature = "official")]
+    #[cfg(feature = "hosted-optin")]
     pub hosted: Option<Arc<crate::hosted::Account>>,
     pub provider: LiveProvider,
     pub api_key: String,
@@ -981,21 +981,21 @@ impl WingsuitLiveBridge {
             }
         };
 
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let last_speech = Arc::new(Mutex::new(None::<std::time::Instant>));
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let response_clock = Arc::clone(&last_speech);
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let hosted = cfg.hosted;
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let manual_stop: Option<Arc<dyn Fn() + Send + Sync>> = hosted.clone().map(|account| {
             Arc::new(move || account.audio_finished()) as Arc<dyn Fn() + Send + Sync>
         });
-        #[cfg(not(feature = "official"))]
+        #[cfg(not(feature = "hosted-optin"))]
         let manual_stop = None;
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let receiving = Arc::new(AtomicBool::new(false));
-        #[cfg(feature = "official")]
+        #[cfg(feature = "hosted-optin")]
         let playing_response = Arc::clone(&receiving);
 
         let on_event = move |ev: LiveServerEvent| {
@@ -1008,7 +1008,7 @@ impl WingsuitLiveBridge {
                     on_phase(LivePhase::Listening, None);
                 }
                 LiveServerEvent::AudioPcm24k(bytes) => {
-                    #[cfg(feature = "official")]
+                    #[cfg(feature = "hosted-optin")]
                     if let Some(account) = &hosted {
                         if !playing_response.swap(true, Ordering::SeqCst) {
                             if let Some(start) = response_clock.lock().ok().and_then(|mut t| t.take()) {
@@ -1035,7 +1035,7 @@ impl WingsuitLiveBridge {
                     // OpenAI Realtime emits `input_audio_buffer.speech_started` even while idle/listening
                     // (normal user turn start). Only flush playback when AI audio is actually active.
                     if ev_playback.is_ai_speaking() {
-                        #[cfg(feature = "official")]
+                        #[cfg(feature = "hosted-optin")]
                         playing_response.store(false, Ordering::SeqCst);
                         ev_playback.server_turn_active.store(false, Ordering::SeqCst);
                         ev_barge.store(true, Ordering::SeqCst);
@@ -1062,7 +1062,7 @@ impl WingsuitLiveBridge {
                     on_transcript(text, false);
                 }
                 LiveServerEvent::TurnComplete => {
-                    #[cfg(feature = "official")]
+                    #[cfg(feature = "hosted-optin")]
                     playing_response.store(false, Ordering::SeqCst);
                     ev_playback.server_turn_active.store(false, Ordering::SeqCst);
                     // Only return UI to `Listening` immediately when no local audio remains to play;
@@ -1072,13 +1072,13 @@ impl WingsuitLiveBridge {
                     }
                 }
                 LiveServerEvent::HostedTrace(trace) => {
-                    #[cfg(feature = "official")]
+                    #[cfg(feature = "hosted-optin")]
                     if let Some(account) = &hosted {
                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&trace.to_string()) {
                             account.record_live_trace(&parsed);
                         }
                     }
-                    #[cfg(not(feature = "official"))]
+                    #[cfg(not(feature = "hosted-optin"))]
                     let _ = trace;
                 }
                 LiveServerEvent::ToolCall { id, name, args } => {
@@ -1107,7 +1107,7 @@ impl WingsuitLiveBridge {
                 LiveStreamHandle::start_gemini_duplex(cfg.api_key, cfg.model, on_event)
                     .map_err(|e| format!("wingsuit_live_failed: {e}"))?
             }
-            #[cfg(feature = "official")]
+            #[cfg(feature = "hosted-optin")]
             LiveProvider::AutomaterAudio => {
                 LiveStreamHandle::start_automater_audio(cfg.api_key, on_event)
                     .map_err(|_| "mini_hosted_unavailable".to_string())?
@@ -1171,7 +1171,7 @@ impl WingsuitLiveBridge {
                         let echo_guarded = mic_playback.is_echo_guarded(now_ms);
                         let outbound = gate.process(&samples, now_ms, echo_guarded);
                         if !outbound.is_empty() {
-                            #[cfg(feature = "official")]
+                            #[cfg(feature = "hosted-optin")]
                             if gate.is_speech_active() && !receiving.load(Ordering::SeqCst) {
                                 if let Ok(mut t) = last_speech.lock() {
                                     *t = Some(std::time::Instant::now());

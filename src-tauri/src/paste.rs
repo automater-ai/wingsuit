@@ -59,6 +59,18 @@ pub struct ActiveAppContext {
     pub quick_prompt: String,
 }
 
+/// The name that people know an app by, else that of its program: "Mousepad" for `mousepad`.
+pub fn app_label(process_name: &str) -> String {
+    if let Some(known) = classify_app(process_name) {
+        return known.label;
+    }
+    let name = process_name.trim();
+    let end = name.len().saturating_sub(4);
+    let name = if name.get(end..).is_some_and(|ending| ending.eq_ignore_ascii_case(".exe")) { &name[..end] } else { name };
+    let mut letters = name.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
 /// Pure classifier mapping a foreground process name to a lightweight app context.
 pub fn classify_app(process_name: &str) -> Option<ActiveAppContext> {
     let trimmed = process_name.trim().to_ascii_lowercase();
@@ -214,7 +226,21 @@ pub fn is_target_live(target: Target) -> bool {
     }
 }
 
-/// False for what Windows itself puts in front: the taskbar, the tray, Start, the desktop.
+/// Whether it is still there, but as a button in the taskbar only. Just Windows tells.
+pub fn is_minimized(target: Target) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
+        unsafe { IsIconic(HWND(target.window as *mut _)) }.as_bool() && target_of(target.window) == Some(target)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        false
+    }
+}
+
+/// False for what the system itself puts in front: the taskbar, the tray, Start, the desktop.
 pub fn is_app_window(target: Target) -> bool {
     #[cfg(windows)]
     {
@@ -238,7 +264,24 @@ pub fn is_app_window(target: Target) -> bool {
                 | "WorkerW"
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Here they are programs like any other. A name missing here is picked with "Change" only.
+        !foreground_process_name(target).is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "xfdesktop"
+                    | "xfce4-panel"
+                    | "gnome-shell"
+                    | "plasmashell"
+                    | "cinnamon"
+                    | "nemo-desktop"
+                    | "mate-panel"
+                    | "lxqt-panel"
+            )
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = target;
         true
@@ -1037,6 +1080,8 @@ mod tests {
         assert_eq!(notes.quick_action, "Clean notes");
 
         assert_eq!(classify_app("unknown-game.exe"), None);
+        let labels = ["msedge.exe", "Notepad.EXE", "mousepad", ".exe", ""].map(app_label);
+        assert_eq!(labels, ["Browser", "Notepad", "Mousepad", "", ""]);
         assert_eq!(classify_app("   "), None);
     }
 

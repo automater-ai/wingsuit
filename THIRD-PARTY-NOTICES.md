@@ -16,6 +16,7 @@ and `pnpm licenses list --json` after installing dependencies.
 A community build contains no speech worker or model weights. Mini launches
 a separately supplied `automater-voice`
 worker. Consult that worker's notices before redistributing it. Its default binary
-links native code including GPL-3.0 espeak-ng. The shared voice-model crate
-catalogues the upstream locations and hashes of downloads. Each downloaded
-model has its own upstream terms.
+links native code including GPL-3.0 `espeak-ng`. The shared voice-model crate
+catalogues the upstream locations and hashes of downloads (including NVIDIA
+Parakeet TDT 0.6B v3 under CC BY 4.0, Streaming Zipformer, Silero VAD, and Kokoro 82M).
+Each downloaded model has its own upstream terms.

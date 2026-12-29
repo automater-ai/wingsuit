@@ -509,6 +509,8 @@ export const SAMPLE_V13_NEWS: TickerNewsItem[] = [
 
 export const SAMPLE_V13_WINGSUIT: WingsuitState = {
   ...SAMPLE_WINGSUIT,
+  targetScope: 'private-app',
+  privateApp: 'Cursor',
   localOnly: false,
   providerSpec: 'automater:fast',
   providerLabel: 'Automater Fast',

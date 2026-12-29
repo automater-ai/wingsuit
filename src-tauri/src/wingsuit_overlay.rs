@@ -29,6 +29,10 @@ impl OverlayState {
     pub fn current(&self) -> Option<OverlayPayload> {
         self.latest.lock().ok().and_then(|g| g.clone())
     }
+
+    fn outlived_its_question(&self, is_open: bool) -> bool {
+        !is_open && self.current().is_some_and(|shown| shown.tone == "confirm")
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -419,6 +423,13 @@ pub fn show_live_caption(app: &AppHandle, tone: &str, status_label: &str, captio
     show_payload(app, &payload);
 }
 
+/// The frame of a question stays until somebody answers. When the app or the mode changes, nobody does.
+pub fn end_question(app: &AppHandle, is_open: bool) {
+    if app.try_state::<OverlayState>().is_some_and(|shown| shown.outlived_its_question(is_open)) {
+        clear_overlay(app);
+    }
+}
+
 pub fn clear_overlay(app: &AppHandle) {
     if let Some(st) = app.try_state::<OverlayState>() {
         st.set(None);
@@ -455,6 +466,30 @@ mod tests {
             assert_eq!(is_shown(&command, ExecutionMode::Background), !cfg!(windows));
         }
         assert!(is_shown(&Command::Say { text: "Done".into() }, ExecutionMode::Background));
+    }
+
+    /// When the app or the mode changes, a question ends without an answer. Its frame has to go as well.
+    #[test]
+    fn a_question_leaves_the_screen_once_it_is_no_longer_open() {
+        let shown = |tone: &str| {
+            let state = OverlayState::default();
+            state.set(Some(OverlayPayload {
+                visible: true,
+                tone: tone.into(),
+                status_label: String::new(),
+                cursor: None,
+                caption: None,
+                shapes: Vec::new(),
+                auto_clear_ms: None,
+            }));
+            state
+        };
+        assert!(shown("confirm").outlived_its_question(false));
+        assert!(!shown("confirm").outlived_its_question(true));
+        assert!(!shown("drive").outlived_its_question(false));
+        assert!(!OverlayState::default().outlived_its_question(false));
+        let every_change = include_str!("commands.rs").split("pub fn emit_state(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(every_change.contains("wingsuit_overlay::end_question(app, state.wingsuit.pending_confirm.is_some());"));
     }
 
     /// Control clicks at the very moment the overlay appears, so it must let the mouse through before

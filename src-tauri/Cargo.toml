@@ -2,7 +2,7 @@
 [package]
 name = "automater-mini"
 version = "0.1.0"
-description = "Automater Mini: hotkey dictation and agents that talk back, on your own hardware"
+description = "Automater Mini (Wingsuit): voice desktop control, local dictation, AI agent monitor & Recall MCP"
 edition = "2021"
 license = "MPL-2.0"
 publish = false
@@ -15,8 +15,14 @@ name = "automater_mini_lib"
 [features]
 # Production (embedded dist/) by default; `tauri dev` passes
 # --no-default-features itself to get the devUrl build.
-default = ["custom-protocol"]
+default = ["custom-protocol", "hosted-optin"]
 custom-protocol = ["tauri/custom-protocol"]
+# Opt-in Automater Fast hosted planner & Direct Voice (dormant by default).
+# Strip cleanly with: --no-default-features --features custom-protocol
+hosted-optin = ["automater-wingsuit-core/hosted-planner"]
+# The official build: product name "Automater Mini" (with
+# tauri.official.conf.json). Branding & signing only — same local-first defaults.
+official = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -70,4 +76,4 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 tauri = { version = "2", features = ["macos-private-api"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("official", "private-updater"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("private-updater"))'] }

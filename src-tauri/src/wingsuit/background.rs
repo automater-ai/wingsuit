@@ -2,15 +2,13 @@
 //! Background on Windows: an order works inside another app and leaves the mouse, the
 //! keyboard and the window in front to the person.
 //!
-//! `automater_os_control` carries out the steps. Here is what they mean for an order: which
-//! app it works in, that it ends at a step only Drive can do, and that nothing crosses over
-//! to Drive or to another app. On other systems Background acts like Drive.
+//! `automater_os_control` carries out the steps. Here is what they mean for an order: that it
+//! ends at a step only Drive can do, and that nothing crosses over to Drive or to another app.
+//! On other systems Background uses the real mouse. The one app that it works in is the matter
+//! of `one_app`, on all of them.
 
-use super::{block_on_safe, lock, BoundPrivateApp, Inner, MiniWingsuit};
-use crate::{
-    own_hand::OwnHand,
-    paste::{self, ForegroundObservation, Target},
-};
+use super::{block_on_safe, lock, MiniWingsuit};
+use crate::{own_hand::OwnHand, paste::Target};
 use automater_os_control::BackgroundApp;
 #[cfg(any(windows, test))]
 use automater_os_control::{LocalDesktopTarget, PlatformDriver};
@@ -18,14 +16,14 @@ use automater_std::err::Result;
 use automater_wingsuit_core::{
     Command, ExecutionMode, SemanticTree, TaskReport, WingsuitEngine, WingsuitSeatArbiter, WingsuitTarget,
 };
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, MutexGuard, TryLockError};
 
 /// What a model cannot know from the mode's name alone.
 pub(super) const HINT: &str = "Background leaves the mouse and the keyboard to the user. \
     Only these work: press #N, type #N \"text\" (into an empty field), scroll, open. \
     Everything else that clicks or types fails and ends the request: say that it needs Drive. \
-    The listed elements belong to the target app, which can be behind other windows.";
-const MODE_CHANGED: &str = "The mode changed. Please ask again.";
+    The listed elements belong to the target app, which can be behind other windows. \
+    The screenshot shows only this app, with black around it. What you open takes its place.";
 
 /// True where a step in `mode` leaves mouse and keyboard alone.
 pub fn is_quiet(mode: ExecutionMode) -> bool {
@@ -33,12 +31,12 @@ pub fn is_quiet(mode: ExecutionMode) -> bool {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone)]
 pub(super) struct Background {
     pub(super) target: Arc<dyn WingsuitTarget>,
     pub(super) app: Arc<BackgroundApp>,
-    /// The other app that the person used last.
-    last: Mutex<Option<BoundPrivateApp>>,
-    front: Box<dyn Fn() -> ForegroundObservation + Send + Sync>,
+    /// Tells the program that a window belongs to.
+    pub(super) owner: fn(u64) -> Option<Target>,
 }
 
 impl Background {
@@ -47,7 +45,7 @@ impl Background {
     pub(super) fn of_this_system(seat: &Arc<WingsuitSeatArbiter>, hand: &Arc<OwnHand>) -> Option<Self> {
         let app = Arc::<BackgroundApp>::default();
         let driver = automater_os_control::NativePlatformDriver::for_background(Arc::clone(seat), Arc::clone(&app));
-        Some(Self::new(driver, app, Box::new(paste::observe_foreground), hand))
+        Some(Self::new(driver, app, |window| crate::paste::target_of(window as isize), hand))
     }
 
     #[cfg(not(all(windows, not(test))))]
@@ -60,15 +58,10 @@ impl Background {
     fn new(
         driver: impl PlatformDriver + 'static,
         app: Arc<BackgroundApp>,
-        front: Box<dyn Fn() -> ForegroundObservation + Send + Sync>,
+        owner: fn(u64) -> Option<Target>,
         hand: &Arc<OwnHand>,
     ) -> Self {
-        Self {
-            target: hand.on(Arc::new(LocalDesktopTarget::new("mini-background", driver))),
-            app,
-            last: Mutex::default(),
-            front,
-        }
+        Self { target: hand.on(Arc::new(LocalDesktopTarget::new("mini-background", driver))), app, owner }
     }
 
     /// An order that came to a step which did not work is not done, and the reason is its
@@ -98,30 +91,9 @@ impl Background {
 }
 
 impl MiniWingsuit {
-    /// Another app was seen in front.
-    pub fn saw_app(&self, app: Target) {
-        let Some(background) = &self.background else { return };
-        let seen = BoundPrivateApp::new(String::new(), app);
-        if paste::is_app_window(app) && (self.target_alive)(&seen) {
-            *lock(&background.last) = Some(seen);
-        }
-    }
-
     /// `Some` if `mode` leaves mouse and keyboard alone.
     pub(super) fn quiet(&self, mode: ExecutionMode) -> Option<&Background> {
         self.background.as_ref().filter(|_| mode == ExecutionMode::Background)
-    }
-
-    /// Where the steps in `mode` go. In Drive, that is the picked app alone.
-    pub(super) fn target_in(&self, g: &Inner, mode: ExecutionMode) -> Arc<dyn WingsuitTarget> {
-        Arc::clone(match self.quiet(mode) {
-            Some(background) => &background.target,
-            None => g.app_target.as_ref().unwrap_or(&self.local_target),
-        })
-    }
-
-    pub(super) fn target_for(&self, mode: ExecutionMode) -> Arc<dyn WingsuitTarget> {
-        self.target_in(&lock(&self.inner), mode)
     }
 
     /// The target that works right now, or did last.
@@ -151,92 +123,47 @@ impl MiniWingsuit {
         *lock(&self.worked_in) = Some(Arc::clone(target));
     }
 
-    /// The app to work in: the one the person picked, else the one in front, else the one
-    /// they used last. Mini itself is in front while somebody types an order.
-    pub(super) fn app_to_work_in(&self, background: &Background) -> Option<u64> {
-        if let ForegroundObservation::External(app) = (background.front)() {
-            self.saw_app(app);
-        }
-        let picked = lock(&self.inner).bound_private_app.clone();
-        let app = picked.or_else(|| lock(&background.last).clone())?;
-        (self.target_alive)(&app).then_some(app.window as u64)
-    }
-
-    /// Where live voice finds things: in the app in front. While an order runs, only in what
-    /// that order saw last. Its next step counts on that.
-    pub(super) fn look(&self, background: &Background) -> Result<SemanticTree> {
-        let app = self.app_to_work_in(background);
+    /// Where live voice finds things: in the app that Control works in. While an order runs, only
+    /// in what that order saw there last. Its next step counts on that.
+    pub(super) fn look(&self, background: &Background, target: &Arc<dyn WingsuitTarget>) -> Result<SemanticTree> {
         let mut engine = match self.engine.try_lock() {
             Ok(engine) => engine,
             Err(TryLockError::Poisoned(crashed)) => crashed.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                return Ok(SemanticTree { elements: background.app.shown(), ..Default::default() });
+                let is_here = Arc::ptr_eq(&self.busy_target(), target);
+                let elements = if is_here { background.app.shown() } else { Vec::new() };
+                return Ok(SemanticTree { elements, ..Default::default() });
             }
         };
-        self.take_over(&mut engine, &background.target);
-        background.app.set(app);
-        block_on_safe(background.target.query_semantic_tree())
-    }
-
-    /// Carries out the step that the person allowed. `None`: that is up to Drive.
-    pub(super) fn confirm_quietly(
-        &self,
-        command: &Command,
-        asked_by: Option<&str>,
-        asked_in: ExecutionMode,
-        mode: ExecutionMode,
-        stops: u64,
-    ) -> Option<Result<bool, String>> {
-        let ways = (self.quiet(asked_in), self.quiet(mode));
-        if let (None, None) = ways {
-            return None;
-        }
-        let mut engine = self.engine_for(&self.target_for(mode));
-        let (ok, said) = match ways {
-            (Some(_), Some(_)) if self.stopped_since(stops) => (false, "Stopped.".into()),
-            // The question named one control, and only that one is pressed.
-            (Some(_), Some(background)) => {
-                match block_on_safe(engine.carry_out(command, mode, background.target.as_ref())) {
-                    Ok(result) => (result.ok, result.message),
-                    Err(_) => return Some(Err("wingsuit_confirm_failed".into())),
-                }
-            }
-            // The step names its control by a number or a place that only counts there.
-            _ => (false, MODE_CHANGED.into()),
-        };
-        let undo_depth = engine.undo.len();
-        drop(engine);
-        let mut g = lock(&self.inner);
-        g.undo_depth = undo_depth;
-        if let Some(task) = g.recent_tasks.iter_mut().find(|task| asked_by == Some(task.id.as_str())) {
-            task.completed = ok;
-            if !ok {
-                task.answer = Some(said);
-            }
-        }
-        Some(Ok(ok))
+        self.take_over(&mut engine, target);
+        block_on_safe(target.query_semantic_tree())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{paths::tests::Scratch, wingsuit::TargetScopeKind};
+    use crate::{
+        paste::ForegroundObservation,
+        paths::tests::Scratch,
+        wingsuit::TargetScopeKind,
+    };
     use automater_os_control::RawFrame;
     use automater_wingsuit_core::{
         ActionResult, ActionVerification, BoxFuture, CaptureScope, FakeTarget, LivePhase, MouseButton, Rect,
         SemanticElement, SemanticTree, TargetCapabilities, TargetKind, VerificationState, VerifiedCommand,
     };
+    use std::collections::HashMap;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier,
+        Barrier, Mutex,
     };
     use std::time::{Duration, Instant};
     use ExecutionMode::{Background as Quiet, Drive, Guide};
 
-    const MAIL: Target = Target { window: 11, process_id: 55_511 };
-    const NOTES: Target = Target { window: 12, process_id: 55_512 };
-    const CHAT: Target = Target { window: 13, process_id: 55_513 };
+    pub(in crate::wingsuit) const MAIL: Target = Target { window: 11, process_id: 55_511 };
+    pub(in crate::wingsuit) const NOTES: Target = Target { window: 12, process_id: 55_512 };
+    pub(in crate::wingsuit) const CHAT: Target = Target { window: 13, process_id: 55_513 };
 
     /// Every app looks like this: three buttons and two fields, one of them without a name.
     fn controls() -> SemanticTree {
@@ -260,7 +187,7 @@ mod tests {
         SemanticTree { elements, ..Default::default() }
     }
 
-    fn press(ref_id: i32) -> Command {
+    pub(in crate::wingsuit) fn press(ref_id: i32) -> Command {
         Command::Click { x: 140, y: 100 * ref_id + 10, button: MouseButton::Left, count: 1 }
     }
 
@@ -275,14 +202,17 @@ mod tests {
         /// The next read waits here twice: once it has begun, and before it goes on.
         slow: Arc<Mutex<Option<Arc<Barrier>>>>,
         reads: Arc<AtomicUsize>,
-        steps: Arc<Mutex<Vec<Command>>>,
+        /// With the window that it was told to work in.
+        steps: Arc<Mutex<Vec<(Option<u64>, Command)>>>,
         /// What it says to every step, if it takes none.
         refuses: Arc<Mutex<Option<&'static str>>>,
+        /// The window that comes up once something was opened.
+        comes: Arc<Mutex<Option<Target>>>,
     }
 
     impl App {
         fn steps(&self) -> Vec<Command> {
-            lock(&self.steps).clone()
+            lock(&self.steps).iter().map(|(_, step)| step.clone()).collect()
         }
 
         fn reads_slowly(&self) -> Arc<Barrier> {
@@ -324,6 +254,10 @@ mod tests {
                     (tree.elements[1].ref_id, tree.elements[1].label) = (7, "Delete".into());
                 }
                 self.place.saw(&tree.elements);
+                // The real one waits here for a new window.
+                if self.place.window().is_none() {
+                    self.place.set(lock(&self.comes).take().map(|app| app.window as u64));
+                }
                 Ok(tree)
             })
         }
@@ -333,7 +267,10 @@ mod tests {
                 let needs_drive = self.place.control_for(&step.command).err().filter(|_| !self.drives);
                 let why = needs_drive.or(lock(&self.refuses).filter(|_| acts));
                 if why.is_none() && acts {
-                    lock(&self.steps).push(step.command.clone());
+                    lock(&self.steps).push((self.place.window(), step.command.clone()));
+                }
+                if matches!(step.command, Command::Open { .. }) {
+                    self.place.set(None);
                 }
                 Ok(ActionResult {
                     ok: why.is_none(),
@@ -348,37 +285,102 @@ mod tests {
         }
     }
 
-    struct Stage {
-        ws: MiniWingsuit,
+    /// Sees and controls one app with the real mouse, one for each window.
+    type Apps = Arc<Mutex<HashMap<isize, Arc<FakeTarget>>>>;
+
+    pub(in crate::wingsuit) struct Stage {
+        pub(in crate::wingsuit) ws: MiniWingsuit,
         app: App,
+        apps: Apps,
         /// Where Drive moves the real mouse and types on the real keyboard.
         desktop: Arc<FakeTarget>,
-        front: Arc<Mutex<ForegroundObservation>>,
-        closed: Arc<Mutex<Vec<u32>>>,
+        pub(in crate::wingsuit) front: Arc<Mutex<ForegroundObservation>>,
+        pub(in crate::wingsuit) closed: Arc<Mutex<Vec<u32>>>,
+        /// The window that comes up, and to the front, once something was opened.
+        pub(in crate::wingsuit) comes: Arc<Mutex<Option<Target>>>,
         _dir: Scratch,
     }
 
     impl Stage {
         /// Mini in Background, with the mail app in front.
-        fn new() -> Self {
+        pub(in crate::wingsuit) fn new() -> Self {
+            Self::with(true)
+        }
+
+        /// The same where Background uses the real mouse.
+        pub(in crate::wingsuit) fn real() -> Self {
+            Self::with(false)
+        }
+
+        fn with(own_way: bool) -> Self {
             let dir = Scratch::new("wingsuit-background");
             let mut ws = MiniWingsuit::new(&dir.0, &dir.0.join("shared"));
             let (app, desktop) = (App::default(), FakeTarget::new("mini-local", TargetKind::LocalDesktop));
             desktop.set_tree(controls());
             ws.local_target = desktop.clone();
             let front = Arc::new(Mutex::new(ForegroundObservation::External(MAIL)));
-            let closed = Arc::<Mutex<Vec<u32>>>::default();
-            let (seen, gone) = (Arc::clone(&front), Arc::clone(&closed));
+            let (closed, apps) = (Arc::<Mutex<Vec<u32>>>::default(), Apps::default());
+            let (gone, all) = (Arc::clone(&closed), Arc::clone(&apps));
             ws.target_alive = Box::new(move |app| !lock(&gone).contains(&app.pid));
-            let place = Arc::clone(&app.place);
-            ws.background = Some(Background::new(app.clone(), place, Box::new(move || *lock(&seen)), &ws.hand));
+            ws.reach = Arc::new(move |app| {
+                let mut all = lock(&all);
+                let target = all.entry(app.window).or_insert_with(|| {
+                    let target = FakeTarget::new("mini-app", TargetKind::LocalDesktop);
+                    target.set_tree(controls());
+                    target
+                });
+                Arc::clone(target) as Arc<dyn WingsuitTarget>
+            });
+            let (seen, comes, opener) = (Arc::clone(&front), Arc::clone(&app.comes), Arc::clone(&desktop));
+            ws.front = Arc::new(move || {
+                // The own way finds the new window itself.
+                let opened = || opener.executed_commands().iter().any(|step| matches!(step.command, Command::Open { .. }));
+                if let Some(app) = (!own_way && opened()).then(|| lock(&comes).take()).flatten() {
+                    *lock(&seen) = ForegroundObservation::External(app);
+                }
+                *lock(&seen)
+            });
+            if own_way {
+                let owner = |window| [MAIL, NOTES, CHAT].into_iter().find(|app| app.window as u64 == window);
+                ws.background = Some(Background::new(app.clone(), Arc::clone(&app.place), owner, &ws.hand));
+            }
             ws.accept_disclosure().unwrap();
             ws.set_mode(Quiet).unwrap();
-            Self { ws, app, desktop, front, closed, _dir: dir }
+            let comes = Arc::clone(&app.comes);
+            Self { ws, app, apps, desktop, front, closed, comes, _dir: dir }
         }
 
-        fn window(&self) -> Option<isize> {
-            self.ws.background.as_ref().unwrap().app.window().map(|window| window as isize)
+        /// The person works in this app. `true`: the page has something new to show.
+        pub(in crate::wingsuit) fn uses(&self, app: Target) -> bool {
+            *lock(&self.front) = ForegroundObservation::External(app);
+            self.ws.saw_app(app)
+        }
+
+        /// Control works in this app from now on.
+        fn picks(&self, app: Target) {
+            self.ws.set_target(TargetScopeKind::PrivateApp, Some("app".into()), Some(app)).unwrap();
+        }
+
+        /// How many steps changed something in this app, whichever way they went.
+        pub(in crate::wingsuit) fn steps_in(&self, app: Target) -> usize {
+            let there = |(window, step): &&(Option<u64>, Command)| {
+                *window == Some(app.window as u64) && !matches!(step, Command::Open { .. })
+            };
+            lock(&self.app.steps).iter().filter(there).count() + lock(&self.apps).get(&app.window).map_or(0, |app| steps(app))
+        }
+
+        pub(in crate::wingsuit) fn steps_on_the_desktop(&self) -> usize {
+            steps(&self.desktop)
+        }
+
+        /// How often Background's own way has read an app.
+        pub(in crate::wingsuit) fn reads(&self) -> usize {
+            self.app.reads.load(Ordering::SeqCst)
+        }
+
+        /// The window that Control works in.
+        pub(in crate::wingsuit) fn window(&self) -> Option<isize> {
+            lock(&self.ws.inner).one_app.as_ref()?.app().map(|app| app.window)
         }
 
         fn last_answer(&self) -> (bool, Option<String>) {
@@ -395,6 +397,7 @@ mod tests {
             assert!(stage.ws.run_utterance("press Save").unwrap().completed);
             assert_eq!(stage.app.steps(), [press(4)], "{scope:?}");
             assert!(stage.desktop.executed_commands().is_empty(), "{scope:?}");
+            assert!(lock(&stage.apps).values().all(|app| app.executed_commands().is_empty()), "{scope:?}");
         }
         let stage = Stage::new();
         stage.ws.set_mode(Drive).unwrap();
@@ -411,36 +414,6 @@ mod tests {
         assert_eq!(stage.app.reads.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn an_order_works_in_the_app_you_picked_or_have_in_front_or_used_last() {
-        use ForegroundObservation::{External, SelfApp, Unavailable};
-        let stage = Stage::new();
-        let works_in = |front| {
-            *lock(&stage.front) = front;
-            // Whatever comes to the front meanwhile, the order stays in its app.
-            let (_, report) =
-                stage.ws.run_utterance_with_stream("press Save", || *lock(&stage.front) = External(CHAT), |_, _| {}).unwrap();
-            assert!(report.completed);
-            stage.window()
-        };
-        assert_eq!(works_in(SelfApp), None);
-        assert_eq!(works_in(External(MAIL)), Some(MAIL.window));
-        // Mini itself is in front while somebody types an order.
-        assert_eq!(works_in(SelfApp), Some(MAIL.window));
-        stage.ws.saw_app(NOTES);
-        assert_eq!(works_in(SelfApp), Some(NOTES.window));
-        assert_eq!(works_in(Unavailable), Some(NOTES.window));
-        // A window that is gone again by now takes nobody's place.
-        let gone = Target { window: 14, process_id: 55_514 };
-        lock(&stage.closed).push(gone.process_id);
-        stage.ws.saw_app(gone);
-        assert_eq!(works_in(SelfApp), Some(NOTES.window));
-        lock(&stage.closed).push(NOTES.process_id);
-        assert_eq!(works_in(SelfApp), None);
-        stage.ws.set_target(TargetScopeKind::PrivateApp, Some("mail".into()), Some(MAIL)).unwrap();
-        assert_eq!(works_in(External(CHAT)), Some(MAIL.window));
-    }
-
     /// Windows puts its taskbar in front when somebody opens Mini from the tray.
     #[cfg(windows)]
     #[test]
@@ -451,15 +424,15 @@ mod tests {
         };
         let stage = Stage::new();
         let works_in = |front: Target| {
-            stage.ws.saw_app(front);
-            *lock(&stage.front) = ForegroundObservation::External(front);
-            assert!(stage.ws.run_utterance("press Save").unwrap().completed);
+            stage.ws.set_mode(Drive).unwrap();
+            stage.uses(front);
+            stage.ws.set_mode(Quiet).unwrap();
             stage.window()
         };
         assert_eq!(works_in(NOTES), Some(NOTES.window));
         for class in [w!("Shell_TrayWnd"), w!("Progman")] {
             let window = unsafe { FindWindowW(class, None) }.unwrap();
-            assert_eq!(works_in(paste::target_of(window.0 as isize).unwrap()), Some(NOTES.window));
+            assert_eq!(works_in(crate::paste::target_of(window.0 as isize).unwrap()), Some(NOTES.window));
         }
         // The small frame that the taskbar has too says nothing: apps with it are apps.
         let small = unsafe {
@@ -487,13 +460,22 @@ mod tests {
     #[test]
     fn nobody_is_asked_about_a_step_that_only_drive_can_do() {
         let stage = Stage::new();
-        // In a browser "close tab" is Ctrl+W, which Mini always asks about.
+        let (_, mut report) = stage.ws.run_utterance_with_stream("press Send", || {}, |_, _| {}).unwrap();
+        // A model wants to close the tab. Mini always asks about that.
+        let close = Command::Press { chord: "ctrl+w".into() };
+        report.awaiting_confirmation = Some(close.clone());
+        assert_eq!(stage.ws.background.as_ref().unwrap().own_up(&mut report), None);
+        assert!(report.awaiting_confirmation.is_none() && !report.completed);
+        assert_eq!(report.spoken_replies, [stage.app.place.control_for(&close).unwrap_err()]);
+    }
+
+    /// Its keys would need Drive, and Control has a button for it.
+    #[test]
+    fn background_presses_no_keys_for_a_new_tab() {
+        let stage = Stage::new();
         stage.ws.set_target(TargetScopeKind::PrivateApp, Some("chrome".into()), Some(MAIL)).unwrap();
-        let item = stage.ws.run_utterance("close tab").unwrap();
-        assert!(item.awaiting_confirm.is_none() && !item.completed);
-        let why = stage.app.place.control_for(&Command::Press { chord: "ctrl+w".into() });
-        assert_eq!(item.answer.as_deref(), why.err());
-        assert!(stage.ws.snapshot().pending_confirm.is_none());
+        let (_, report) = stage.ws.run_utterance_with_stream("new tab", || {}, |_, _| {}).unwrap();
+        assert!(!report.steps.iter().any(|step| matches!(step.command, Command::Press { .. })), "{:?}", report.steps);
     }
 
     #[test]
@@ -662,7 +644,7 @@ mod tests {
         let stage = Stage::new();
         let asks_next = || {
             stage.ws.panic_stop();
-            *lock(&stage.front) = ForegroundObservation::External(CHAT);
+            stage.picks(CHAT);
             stage.ws.run_utterance("press Send").unwrap();
         };
         let end = stage.ws.run_utterance_with_stream("Grace Hopper", asks_next, |_, _| {});
@@ -714,7 +696,7 @@ mod tests {
             stage.ws.set_mode(mode).unwrap();
             assert!(stage.ws.run_utterance("Grace Hopper").unwrap().completed);
             let steps = || stage.app.steps().len() + stage.desktop.executed_commands().len();
-            let (before, target) = (steps(), stage.ws.target_for(mode));
+            let (before, target) = (steps(), stage.ws.target_in(&lock(&stage.ws.inner)));
             let users = Arc::strong_count(&target);
             let order = lock(&stage.ws.engine);
             std::thread::scope(|scope| {
@@ -967,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn live_voice_works_in_the_app_in_front_and_leaves_a_running_order_its_app() {
+    fn live_voice_works_in_the_same_app_and_leaves_a_running_order_its_own() {
         let stage = Stage::new();
         let (ok, said, _) = stage.ws.execute_live_command("press #4");
         assert!(ok, "{said}");
@@ -977,13 +959,15 @@ mod tests {
         assert!(!ok && said.contains("needs Drive"), "{said}");
         assert!(stage.desktop.executed_commands().is_empty());
 
-        *lock(&stage.front) = ForegroundObservation::External(CHAT);
+        let told = || stage.app.place.window().map(|window| window as isize);
         let order = lock(&stage.ws.engine);
-        assert!(stage.ws.find_live_target("Save").0);
-        assert_eq!(stage.window(), Some(MAIL.window));
+        stage.picks(CHAT);
+        // The order goes on in its app, and what it saw there is not in this one.
+        assert!(!stage.ws.find_live_target("Save").0);
+        assert_eq!(told(), Some(MAIL.window));
         drop(order);
         assert!(stage.ws.find_live_target("Save").0);
-        assert_eq!(stage.window(), Some(CHAT.window));
+        assert_eq!(told(), Some(CHAT.window));
     }
 
     #[test]
@@ -998,11 +982,8 @@ mod tests {
 
     /// The person picks an app. This one takes every step and notes it.
     fn picks(stage: &Stage, app: Target) -> Arc<FakeTarget> {
-        stage.ws.set_target(TargetScopeKind::PrivateApp, Some("app".into()), Some(app)).unwrap();
-        let target = FakeTarget::new("mini-app", TargetKind::LocalDesktop);
-        target.set_tree(controls());
-        lock(&stage.ws.inner).app_target = Some(target.clone());
-        target
+        stage.picks(app);
+        Arc::clone(&lock(&stage.apps)[&app.window])
     }
 
     /// How often this target was told to change something.
@@ -1131,33 +1112,18 @@ mod tests {
         assert_eq!(steps(&notes), 1);
     }
 
-    /// Whoever picks an app does not expect that anything else is sent anywhere.
+    /// Nobody expects that anything but this app is sent anywhere.
     #[test]
-    fn live_voice_sees_the_app_you_picked_and_never_the_whole_screen_instead() {
-        let stage = Stage::new();
-        assert!(matches!(stage.ws.view(), Some((CaptureScope::WholeDisplay { .. }, None))));
+    fn a_closed_app_is_never_replaced_by_the_whole_screen() {
         for mode in [Drive, Quiet] {
+            let stage = Stage::new();
             stage.ws.set_mode(mode).unwrap();
-            let notes: Arc<dyn WingsuitTarget> = picks(&stage, NOTES);
-            let Some((CaptureScope::PrivateApp { pid, .. }, Some(seen_by))) = stage.ws.view() else {
-                panic!("{mode:?}: it does not see the app");
-            };
-            assert!(pid == NOTES.process_id && Arc::ptr_eq(&seen_by, &notes), "{mode:?}");
+            picks(&stage, NOTES);
+            lock(&stage.closed).extend([NOTES.process_id, MAIL.process_id]);
+            assert!(stage.ws.view().is_none(), "{mode:?}");
+            assert_eq!(stage.ws.picked_app(), Err("wingsuit_app_target_unavailable".into()), "{mode:?}");
+            assert!(stage.ws.resolve_live_mode().is_err(), "{mode:?}");
         }
-        lock(&stage.closed).push(NOTES.process_id);
-        assert!(stage.ws.view().is_none());
-        stage.ws.set_target(TargetScopeKind::Screen, None, None).unwrap();
-        assert!(matches!(stage.ws.view(), Some((CaptureScope::WholeDisplay { .. }, None))));
-    }
-
-    #[test]
-    fn the_preview_shows_the_app_you_picked_and_no_other_when_that_is_gone() {
-        let stage = Stage::new();
-        assert_eq!(stage.ws.picked_app(), Ok(None));
-        picks(&stage, NOTES);
-        assert_eq!(stage.ws.picked_app().unwrap().unwrap().pid, NOTES.process_id);
-        lock(&stage.closed).push(NOTES.process_id);
-        assert_eq!(stage.ws.picked_app(), Err("wingsuit_app_target_unavailable".into()));
     }
 
     /// An AI that waits is answered by the person, never by what Control does.
@@ -1174,19 +1140,26 @@ mod tests {
         assert_eq!(stage.ws.answers.waiting().len(), 1, "it still waits");
     }
 
-    /// Mini forgets after 15 seconds where to paste. An order can take longer to type.
+    /// Mini forgets after 15 seconds where to paste. The app used last counts for longer.
     #[test]
-    fn mini_remembers_the_app_you_used_last_for_as_long_as_you_type() {
+    fn mini_remembers_the_app_you_used_last_for_as_long_as_you_need() {
         let dir = Scratch::new("background-last-app");
         let shared = automater_dictation::owner_lock::SharedPaths { write_dir: dir.0.join("shared"), read_dirs: vec![] };
         let mut host = crate::state::MiniHost::new(dir.0.join("app-data"), shared, dir.0.join("models"), "0.1.0".into());
         let stage = Stage::new();
+        stage.ws.set_mode(Drive).unwrap();
         host.wingsuit = Arc::new(stage.ws);
         let now = Instant::now();
         host.record_foreground(ForegroundObservation::External(NOTES), now);
         host.record_foreground(ForegroundObservation::SelfApp, now + Duration::from_secs(600));
         *lock(&stage.front) = ForegroundObservation::SelfApp;
-        host.wingsuit.run_utterance("press Save").unwrap();
-        assert_eq!(host.wingsuit.background.as_ref().unwrap().app.window(), Some(NOTES.window as u64));
+        host.wingsuit.set_mode(Quiet).unwrap();
+        assert_eq!(host.wingsuit.picked_app().unwrap().map(|app| app.window), Some(NOTES.window));
+        // The page hears of it when Control goes on in another one.
+        lock(&stage.closed).push(NOTES.process_id);
+        host.record_foreground(ForegroundObservation::External(CHAT), now + Duration::from_secs(601));
+        assert_eq!(host.wingsuit.picked_app().unwrap().map(|app| app.window), Some(CHAT.window));
+        lock(&stage.closed).push(CHAT.process_id);
+        assert!(host.record_foreground(ForegroundObservation::SelfApp, now + Duration::from_secs(602)));
     }
 }
