@@ -1,28 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One app that the person picked, on the real screen: the picture shows this app and nothing
-//! else, and a click or a key that would go to another one is not sent.
+//! else, and a click or a key that would go to another one is not sent. Or all of them, as if
+//! Mini itself had no window there.
 
-use crate::{native_driver::go_on, privacy::ProcessIdentity};
+use crate::{
+    native_driver::{go_on, pointer},
+    privacy::ProcessIdentity,
+};
 use automater_std::err::{bail, Result};
 use automater_wingsuit_core::{Command, SemanticTree};
 #[cfg(any(target_os = "linux", test))]
 use automater_wingsuit_core::Rect;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
 
 /// Told when the picked app does not come to the front or another app lies over the place.
 pub const APP_OUT_OF_REACH: &str = "The app you picked could not be reached. Bring it to the front and try again.";
 
+/// Told when a window of Mini itself lies over the place and does not let the step through.
+pub const MINI_IN_THE_WAY: &str = "Mini is in the way. Move it, then try again.";
+
 /// How long the app may take to come to the front.
 const FORWARD: Duration = Duration::from_secs(1);
 
-/// The way of the mouse to the picked app. Mini stays on top of all apps, and what the picked
-/// one has under it must be reached all the same.
+/// The way of the mouse to an app. Mini stays on top of all apps, and what one has under it
+/// must be reached all the same.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) struct Way {
     /// Where the mouse has to reach the app. A step ends at the last one.
     places: Vec<(i32, i32)>,
     /// Windows of this very program that let the step through until this is dropped.
     windows: Vec<native::Own>,
+    /// Also through those that do not stay on top. The picked app comes to the front of them.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    all: bool,
 }
 
 /// The app as the person picked it: its window, and the program that the window belonged to.
@@ -57,7 +71,7 @@ impl PickedApp {
     pub(crate) fn look(&self, places: &[(i32, i32)]) -> Result<SemanticTree> {
         #[cfg(windows)]
         if self.gets(&like(places)) {
-            return crate::native_driver::win::look(places, Some(self));
+            return crate::native_driver::win::look(places, Some(&|window| self.owns(window)));
         }
         #[cfg(target_os = "linux")]
         return self.look_at(places);
@@ -98,7 +112,7 @@ impl PickedApp {
                 (*x, *y) = app.center();
             }
         }
-        let mut way = Way { places: places(&command, self.pointer()), windows: Vec::new() };
+        let mut way = Way { places: places(&command, self.pointer()), windows: Vec::new(), all: false };
         // Mini opens by itself while it works, and that can be right after this look.
         way.open();
         if self.gets(&command) {
@@ -125,12 +139,112 @@ impl PickedApp {
     }
 }
 
+/// The whole screen as if Mini itself had no window on it.
+#[derive(Default)]
+pub(crate) struct OtherApps {
+    pointer: Mutex<Pointer>,
+}
+
+#[derive(Default)]
+struct Pointer {
+    /// Where the last step left it. Anywhere else the person put it.
+    left_at: Option<(i32, i32)>,
+    /// Where the person had it on Mini when somebody asked for its place.
+    on_mini: Option<(i32, i32)>,
+    /// A scroll that named a place on Mini went to this other one, and its undo does, too.
+    scrolled: HashMap<(i32, i32), (i32, i32)>,
+}
+
+impl OtherApps {
+    fn known(&self) -> MutexGuard<'_, Pointer> {
+        self.pointer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The place of the pointer, for an order that names none.
+    pub(crate) fn pointer(&self) -> Result<Option<(i32, i32)>> {
+        let now = pointer()?;
+        let by_hand = self.known().left_at != now;
+        let on_mini = now.filter(|at| by_hand && mini_has(&[*at]));
+        let mut known = self.known();
+        known.on_mini = on_mini;
+        now.and_then(|now| known.scrolled.remove(&now));
+        Ok(now)
+    }
+
+    /// The step the way it has to go out, past the windows of Mini. `stops` were counted when it
+    /// began. An error: Mini would get it.
+    pub(crate) fn aim(&self, command: &Command, stops: usize) -> Result<(Command, Way)> {
+        go_on(stops)?;
+        let mut command = command.clone();
+        let mut way = Way { places: places(&command, pointer().ok().flatten()), windows: Vec::new(), all: true };
+        let on_mini = self.known().on_mini;
+        let scrolls = match &command {
+            Command::Scroll { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        };
+        let mut instead = scrolls.and_then(|named| self.known().scrolled.get(&named).copied());
+        // Who says "click" with the pointer on Mini cannot see what lies there under it, and
+        // "scroll down" means the app in use then.
+        if instead.is_none() && on_mini.is_some() && way.places.first() == on_mini.as_ref() && mini_has(&way.places) {
+            let app = native::in_use().map(|app| app.center());
+            let (Some(named), Some(center)) = (scrolls, app) else { bail!(MINI_IN_THE_WAY) };
+            instead = Some(center);
+            self.known().scrolled.insert(named, center);
+        }
+        if let (Command::Scroll { x, y, .. }, Some(center)) = (&mut command, instead) {
+            (*x, *y) = center;
+            way.places = vec![center];
+        }
+        let started = Instant::now();
+        loop {
+            // Mini opens by itself while it works, and that can be right after this look.
+            way.open();
+            if !mini_has(&way.places) {
+                return Ok((command, way));
+            }
+            if started.elapsed() > FORWARD {
+                bail!(MINI_IN_THE_WAY);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            go_on(stops)?;
+        }
+    }
+
+    /// What is at these places once a step there gets past Mini. An error inside: it does, but
+    /// nobody tells what is there.
+    pub(crate) fn reach(&self, places: &[(i32, i32)], stops: usize) -> Result<Result<SemanticTree>> {
+        let (_, _way) = self.aim(&like(places), stops)?;
+        let there = native::look(places);
+        // If Mini came in between, that was the wrong look.
+        if mini_has(places) {
+            bail!(MINI_IN_THE_WAY);
+        }
+        Ok(there)
+    }
+
+    /// The step went out, and the pointer is where that left it, unless the person has moved it
+    /// since. The system rounds the places.
+    pub(crate) fn moved(&self, way: &Way) {
+        let end = way.places.last().copied();
+        let is_there = |at: &(i32, i32)| end.is_some_and(|end| at.0.abs_diff(end.0).max(at.1.abs_diff(end.1)) <= 2);
+        self.known().left_at = pointer().ok().flatten().filter(is_there);
+    }
+}
+
+/// Whether a window of this very program has one of these places.
+pub(crate) fn mini_has(places: &[(i32, i32)]) -> bool {
+    places.iter().any(|&(x, y)| native::is_mini_at(x, y))
+}
+
+#[cfg(windows)]
+pub(crate) use native::{mini_has_keyboard, paint_under_mini, window_in_use};
+
 #[cfg(windows)]
 mod native {
     use super::{PickedApp, Way};
     use crate::{
         driver::RawFrame,
-        native_driver::win::{capture_screen, process_of, window_class, windows_of},
+        native_driver::win::{capture_screen, look as look_at, process_of, window_class, windows, windows_of, Shown},
         privacy::ProcessIdentity,
     };
     use automater_std::err::Result;
@@ -149,7 +263,9 @@ mod native {
             },
             Gdi::{
                 CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn, DeleteDC, DeleteObject,
-                SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt, HALFTONE, HDC, RGN_DIFF, SRCCOPY,
+                FillRgn, GetBitmapBits, GetCurrentObject, GetObjectW, GetStockObject, SelectClipRgn, SelectObject,
+                SetStretchBltMode, SetWindowRgn, StretchBlt, BITMAP, BLACK_BRUSH, HALFTONE, HBITMAP, HBRUSH, HDC,
+                HRGN, NULLREGION, OBJ_BITMAP, RGN_AND, RGN_COMBINE_MODE, RGN_DIFF, RGN_OR, SRCCOPY,
             },
         },
         Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
@@ -158,10 +274,12 @@ mod native {
             HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
             WindowsAndMessaging::{
-                GetAncestor, GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetSystemMetrics,
-                GetWindowLongW, GetWindowRect, IsIconic, SendMessageTimeoutW, SetForegroundWindow, WindowFromPoint,
-                GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, SMTO_ABORTIFHUNG, SM_CXSCREEN, SM_CYSCREEN, WINDOW_EX_STYLE,
-                WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+                GetAncestor, GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetLayeredWindowAttributes,
+                GetShellWindow, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, IsIconic,
+                SendMessageTimeoutW, SetForegroundWindow, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+                LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SMTO_ABORTIFHUNG, SM_CXSCREEN, SM_CYSCREEN, WDA_NONE,
+                WINDOW_EX_STYLE, WM_NULL, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT,
             },
         },
     };
@@ -180,7 +298,6 @@ mod native {
             if front.pid != std::process::id() {
                 return None;
             }
-            let style = |window| WINDOW_EX_STYLE(unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32);
             let is_app = |window: &HWND| {
                 let shell = ["Progman", "WorkerW"].contains(&window_class(*window).as_str());
                 let helper = (style(*window) & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)).0 != 0;
@@ -233,9 +350,7 @@ mod native {
         }
 
         pub(super) fn bounds(&self) -> Option<Rect> {
-            let place = seen(self.handle())?;
-            let (width, height) = ((place.right - place.left) as u32, (place.bottom - place.top) as u32);
-            Some(Rect { x: place.left, y: place.top, width, height })
+            bounds(self.handle())
         }
 
         pub(super) fn come_forward(&self) {
@@ -247,7 +362,7 @@ mod native {
         }
 
         pub(crate) fn picture(&self) -> Result<Option<RawFrame>> {
-            capture_screen(Some(self))
+            capture_screen(Shown::One(self))
         }
 
         pub(crate) fn read(&self) -> Result<SemanticTree> {
@@ -263,6 +378,37 @@ mod native {
             let own = windows_of(false).into_iter().rev().map(hwnd).filter(|window| self.owns(*window));
             own.fold(false, |any, window| paint(window, canvas, scale) || any)
         }
+    }
+
+    /// A list that opens in the page of Mini is a window of another program, and belongs to one of
+    /// Mini.
+    fn is_mini(window: HWND) -> bool {
+        let of_mini = |part| process_of(part).is_some_and(|process| process.pid == std::process::id());
+        [GA_ROOT, GA_ROOTOWNER].into_iter().any(|kind| of_mini(unsafe { GetAncestor(window, kind) }))
+    }
+
+    pub(super) fn is_mini_at(x: i32, y: i32) -> bool {
+        is_mini(unsafe { WindowFromPoint(POINT { x, y }) })
+    }
+
+    pub(crate) fn mini_has_keyboard() -> bool {
+        is_mini(unsafe { GetForegroundWindow() })
+    }
+
+    /// The window in front, or while Mini has the keyboard that of the app that was in use before.
+    pub(crate) fn window_in_use() -> HWND {
+        if !mini_has_keyboard() {
+            return unsafe { GetForegroundWindow() };
+        }
+        PickedApp::behind().map_or_else(HWND::default, |app| app.handle())
+    }
+
+    pub(super) fn in_use() -> Option<Rect> {
+        bounds(window_in_use())
+    }
+
+    pub(super) fn look(places: &[(i32, i32)]) -> Result<SemanticTree> {
+        look_at(places, Some(&|window| !is_mini(window)))
     }
 
     /// Windows changes the way it draws the frame of a window that has a shape, even of a frame
@@ -286,7 +432,7 @@ mod native {
     const BUSY: Duration = Duration::from_secs(2);
 
     impl Way {
-        /// Every window that stays on top gets a hole of three pixels. It also shows and takes
+        /// Every window over the place gets a hole of three pixels. It also shows and takes
         /// nothing outside of its present size, so one that opens after this does not cover the
         /// place. The person can use the rest of it meanwhile.
         pub(super) fn open(&mut self) {
@@ -294,8 +440,8 @@ mod native {
                 return;
             }
             for window in windows_of(true).into_iter().map(hwnd) {
-                let kind = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
-                let in_the_way = kind & (WS_EX_TOPMOST | WS_EX_TRANSPARENT).0 == WS_EX_TOPMOST.0;
+                let kind = style(window);
+                let in_the_way = (self.all || kind.contains(WS_EX_TOPMOST)) && !kind.contains(WS_EX_TRANSPARENT);
                 let Some(place) = whole(window).filter(|_| in_the_way) else { continue };
                 if self.windows.contains(&(window, place)) {
                     continue;
@@ -356,6 +502,10 @@ mod native {
         HWND(window as usize as *mut _)
     }
 
+    fn style(window: HWND) -> WINDOW_EX_STYLE {
+        WINDOW_EX_STYLE(unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32)
+    }
+
     fn attribute<T: Default>(window: HWND, kind: DWMWINDOWATTRIBUTE) -> Option<T> {
         let mut value = T::default();
         let size = size_of::<T>() as u32;
@@ -377,6 +527,124 @@ mod native {
     /// The place of a window without the edge around it that nobody sees.
     fn seen(window: HWND) -> Option<RECT> {
         attribute(window, DWMWA_EXTENDED_FRAME_BOUNDS).or_else(|| whole(window))
+    }
+
+    fn bounds(window: HWND) -> Option<Rect> {
+        let place = seen(window)?;
+        let (width, height) = ((place.right - place.left) as u32, (place.bottom - place.top) as u32);
+        Some(Rect { x: place.left, y: place.top, width, height })
+    }
+
+    /// Whether a window can hide what lies under it. One that lets clicks through is only a
+    /// drawing, and nobody sees one that is all transparent.
+    fn hides(window: HWND) -> bool {
+        let is_solid = || {
+            let (mut alpha, mut told) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
+            let asked = unsafe { GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut told)) };
+            asked.is_err() || alpha > 0 || !told.contains(LWA_ALPHA)
+        };
+        let kind = style(window);
+        let shown = !unsafe { IsIconic(window) }.as_bool() && !is_hidden(window);
+        shown && !kind.contains(WS_EX_TRANSPARENT) && (!kind.contains(WS_EX_LAYERED) || is_solid())
+    }
+
+    /// Such a window tells Windows for each pixel how much of it can be seen, like that of an app
+    /// without a frame or a menu with a shadow. Some programs keep an empty one over the whole screen.
+    fn is_glass(window: HWND) -> bool {
+        style(window).contains(WS_EX_LAYERED) && unsafe { GetLayeredWindowAttributes(window, None, None, None) }.is_err()
+    }
+
+    /// Whether its app lets nobody have a picture of it.
+    fn is_secret(window: HWND) -> bool {
+        let mut how = 0;
+        unsafe { GetWindowDisplayAffinity(window, &mut how) }.is_err() || how != WDA_NONE.0
+    }
+
+    fn pixels(canvas: HDC) -> Vec<u8> {
+        let mut about = BITMAP::default();
+        unsafe {
+            let bitmap = GetCurrentObject(canvas, OBJ_BITMAP);
+            GetObjectW(bitmap, size_of::<BITMAP>() as i32, Some(&mut about as *mut BITMAP as *mut _));
+            let mut pixels = vec![0; (about.bmWidthBytes * about.bmHeight) as usize];
+            GetBitmapBits(HBITMAP(bitmap.0), pixels.len() as i32, pixels.as_mut_ptr().cast());
+            pixels
+        }
+    }
+
+    /// An app that is busy or hangs would hold up a picture of its window.
+    fn answers(window: HWND) -> bool {
+        const MOST_MS: u32 = 250;
+        let asked = unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, MOST_MS, None) };
+        asked.0 != 0
+    }
+
+    /// A part of a picture.
+    struct Area(HRGN);
+
+    impl Area {
+        fn new([left, top, right, bottom]: [i32; 4]) -> Self {
+            Self(unsafe { CreateRectRgn(left, top, right, bottom) })
+        }
+
+        /// The pixels of a place on the screen, also those that it has only a share in, or not.
+        fn of(place: RECT, scale: f32, shares: bool) -> Self {
+            let edges = [place.left, place.top, place.right, place.bottom].map(|edge| edge as f32 / scale);
+            let [left, top, right, bottom] = edges;
+            let pixels = match shares {
+                true => [left.floor(), top.floor(), right.ceil(), bottom.ceil()],
+                false => [left.ceil(), top.ceil(), right.floor(), bottom.floor()],
+            };
+            Self::new(pixels.map(|edge| edge as i32))
+        }
+
+        /// False if nothing is left.
+        fn combine(&self, other: &Self, how: RGN_COMBINE_MODE) -> bool {
+            unsafe { CombineRgn(Some(self.0), Some(self.0), Some(other.0), how) != NULLREGION }
+        }
+
+        fn blacken(&self, canvas: HDC) {
+            let _ = unsafe { FillRgn(canvas, self.0, HBRUSH(GetStockObject(BLACK_BRUSH).0)) };
+        }
+    }
+
+    impl Drop for Area {
+        fn drop(&mut self) {
+            let _ = unsafe { DeleteObject(self.0.into()) };
+        }
+    }
+
+    /// Draws into a picture of the screen what Mini hides on it, each window as its app paints it.
+    /// What nobody paints stays black, and so does what one can see through in a window.
+    pub(crate) fn paint_under_mini(canvas: HDC, scale: f32) {
+        let shown = windows().into_iter().map(|(window, _)| hwnd(window)).filter(|window| hides(*window));
+        let shown: Vec<_> = shown.filter_map(|window| Some((window, is_mini(window), seen(window)?))).collect();
+        // From the top: what can be seen of Mini, and then who has that place without it.
+        let (mini, over_it) = (Area::new([0; 4]), Area::new([0; 4]));
+        for (window, own, place) in &shown {
+            if *own {
+                let part = Area::of(*place, scale, true);
+                part.combine(&over_it, RGN_DIFF);
+                mini.combine(&part, RGN_OR);
+            } else if !is_glass(*window) {
+                over_it.combine(&Area::of(*place, scale, false), RGN_OR);
+            }
+        }
+        mini.blacken(canvas);
+        for (window, _, place) in shown.into_iter().filter(|(_, own, _)| !own) {
+            let part = Area::of(place, scale, false);
+            if !part.combine(&mini, RGN_AND) {
+                continue;
+            }
+            unsafe { SelectClipRgn(canvas, Some(part.0)) };
+            let before = is_glass(window).then(|| pixels(canvas));
+            let painted = answers(window) && paint(window, canvas, scale);
+            // The next one shows through a window that is empty there.
+            let is_empty = painted && before.is_some_and(|before| before == pixels(canvas)) && !is_secret(window);
+            if !is_empty && !mini.combine(&part, RGN_DIFF) {
+                break;
+            }
+        }
+        unsafe { SelectClipRgn(canvas, None) };
     }
 
     fn paint(window: HWND, canvas: HDC, scale: f32) -> bool {
@@ -426,7 +694,7 @@ mod native {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::Screen;
+pub(crate) use native::{Layer, Screen};
 
 #[cfg(target_os = "linux")]
 mod native {
@@ -488,10 +756,7 @@ mod native {
         }
 
         pub(super) fn at(&self, x: i32, y: i32) -> bool {
-            let owner = |screen: &Screen| {
-                let there = screen.conn.translate_coordinates(screen.root, screen.root, x as i16, y as i16);
-                Some(screen.owns(self, there.ok()?.reply().ok()?.child))
-            };
+            let owner = |screen: &Screen| Some(screen.owns(self, screen.outer_at(x, y)?));
             Screen::open().and_then(|screen| owner(&screen)).unwrap_or(false)
         }
 
@@ -519,12 +784,15 @@ mod native {
 
         pub(crate) fn picture(&self) -> Result<Option<RawFrame>> {
             let Some(screen) = Screen::open() else { return Ok(None) };
-            let before = screen.windows(self);
-            let mut frame = linux_capture_x11()?;
-            frame.process = Some(self.process);
-            // A window that came or went while the picture was taken may be in it.
-            let shows = [before, screen.windows(self)].iter().all(|windows| keep_only(&mut frame, windows));
-            Ok(shows.then_some(frame))
+            let own = || screen.own(self).into_iter().map(|(_, window)| window).collect();
+            linux_tree::picture(Some((self.window as u32, &own)), || {
+                let before = screen.windows(self);
+                let mut frame = linux_capture_x11()?;
+                frame.process = Some(self.process);
+                // A window that came or went while the picture was taken may be in it.
+                let shows = [before, screen.windows(self)].iter().all(|windows| keep_only(&mut frame, windows));
+                Ok(shows.then_some(frame))
+            })
         }
 
         pub(crate) fn read(&self) -> Result<SemanticTree> {
@@ -544,6 +812,34 @@ mod native {
             }
             ask(Some((self.window as u32, &own)))
         }
+    }
+
+    pub(super) fn is_mini_at(x: i32, y: i32) -> bool {
+        let is_mini = |screen: &Screen| {
+            let there = screen.outer_at(x, y)?;
+            Some(screen.of(std::process::id()).iter().any(|(outer, _)| *outer == there))
+        };
+        Screen::open().and_then(|screen| is_mini(&screen)).unwrap_or(false)
+    }
+
+    pub(super) fn in_use() -> Option<Rect> {
+        let screen = Screen::open()?;
+        screen.place(screen.front()?)
+    }
+
+    pub(super) fn look(places: &[(i32, i32)]) -> Result<SemanticTree> {
+        linux_tree::look(places, None)
+    }
+
+    /// A window on the screen itself, with what can be seen of it if nothing lies over it.
+    pub(crate) struct Layer {
+        pub(crate) outer: u32,
+        /// The window of an app that is in it. A menu or a notice has none.
+        pub(crate) client: Option<u32>,
+        pub(crate) pid: Option<u32>,
+        pub(crate) parts: Vec<Rect>,
+        /// Nothing under it shines through.
+        pub(crate) is_solid: bool,
     }
 
     pub(crate) struct Screen {
@@ -665,6 +961,11 @@ mod native {
             self.small(pid, |window| self.is_for(window, &["POPUP_MENU", "DROPDOWN_MENU", "MENU"]))
         }
 
+        /// Those of them where a person only chooses or reads.
+        pub(crate) fn choices(&self, pid: u32) -> Vec<Rect> {
+            self.small(pid, |window| self.is_for(window, &["POPUP_MENU", "DROPDOWN_MENU", "MENU", "COMBO", "TOOLTIP"]))
+        }
+
         fn small(&self, pid: u32, which: impl Fn(u32) -> bool) -> Vec<Rect> {
             let clients = self.clients();
             let own = self.outer().into_iter().filter(|window| {
@@ -673,32 +974,68 @@ mod native {
             own.filter_map(|window| self.place(window)).filter(|place| place.width > 5 && place.height > 5).collect()
         }
 
+        /// The outermost window that a click there reaches, or 0.
+        fn outer_at(&self, x: i32, y: i32) -> Option<u32> {
+            let there = self.conn.translate_coordinates(self.root, self.root, x as i16, y as i16);
+            Some(there.ok()?.reply().ok()?.child)
+        }
+
         /// The window that a click there reaches.
         pub(crate) fn window_at(&self, x: i32, y: i32) -> Option<u32> {
-            let there = self.conn.translate_coordinates(self.root, self.root, x as i16, y as i16).ok()?.reply().ok()?.child;
+            let there = self.outer_at(x, y)?;
             let known = self.clients().into_iter().find(|window| self.outermost(*window) == Some(there));
             known.or(Some(there)).filter(|window| *window != 0)
         }
 
         /// The windows of the app, each with the outermost one that it is in.
         fn own(&self, app: &PickedApp) -> Vec<(u32, u32)> {
-            let belongs = |window| self.told(window, "_NET_WM_PID") == [app.process.pid];
-            if !belongs(app.window as u32) || read_linux_process_identity(app.process.pid) != Some(app.process) {
+            let belongs = self.told(app.window as u32, "_NET_WM_PID") == [app.process.pid];
+            if !belongs || read_linux_process_identity(app.process.pid) != Some(app.process) {
                 return Vec::new();
             }
+            self.of(app.process.pid)
+        }
+
+        /// The same for a program.
+        fn of(&self, pid: u32) -> Vec<(u32, u32)> {
             // A menu is not in the list of the window manager. It lies on the screen itself.
             let all = self.told(self.root, "_NET_CLIENT_LIST").into_iter().chain(self.outer());
-            all.filter(|window| belongs(*window)).filter_map(|window| Some((self.outermost(window)?, window))).collect()
+            let own = all.filter(|window| self.told(*window, "_NET_WM_PID") == [pid]);
+            own.filter_map(|window| Some((self.outermost(window)?, window))).collect()
         }
 
         fn owns(&self, app: &PickedApp, outermost: u32) -> bool {
             self.own(app).iter().any(|(outer, _)| *outer == outermost)
         }
 
+        /// The windows that the window manager knows, each with the outermost one that it is in.
+        pub(crate) fn managed(&self) -> Vec<(u32, u32)> {
+            self.clients().into_iter().filter_map(|window| Some((self.outermost(window)?, window))).collect()
+        }
+
+        /// A bar or the desktop itself: nobody types a password there.
+        pub(crate) fn is_of_the_desktop(&self, window: u32) -> bool {
+            self.is_for(window, &["DOCK", "DESKTOP"])
+        }
+
+        /// What tells something or offers a choice. Nobody types a password there either.
+        pub(crate) fn is_only_read(&self, window: u32) -> bool {
+            const KINDS: [&str; 9] =
+                ["DOCK", "DESKTOP", "NOTIFICATION", "TOOLTIP", "POPUP_MENU", "DROPDOWN_MENU", "MENU", "COMBO", "DND"];
+            self.is_for(window, &KINDS)
+        }
+
         /// The places of all windows, the lowest first, and whether they belong to the app.
         fn windows(&self, app: &PickedApp) -> Vec<(Rect, bool)> {
-            let own = self.own(app);
-            let mut windows = Vec::new();
+            let layers = self.layers(&self.own(app)).into_iter();
+            let windows = layers.flat_map(|layer| layer.parts.into_iter().map(move |part| (part, layer.client.is_some())));
+            windows.chain(self.desktop().into_iter().map(|part| (part, false))).collect()
+        }
+
+        /// All windows on the screen, the lowest first. `clients` are those to be told apart, each
+        /// with the outermost one that it is in.
+        pub(crate) fn layers(&self, clients: &[(u32, u32)]) -> Vec<Layer> {
+            let mut layers = Vec::new();
             for outer in self.outer() {
                 let paints = || {
                     let is = self.conn.get_window_attributes(outer).ok()?.reply().ok()?;
@@ -707,16 +1044,24 @@ mod native {
                 if paints() != Some(true) {
                     continue;
                 }
-                let inner: Vec<_> = own.iter().filter(|(frame, _)| *frame == outer).map(|(_, inner)| *inner).collect();
+                let inner: Vec<_> = clients.iter().filter(|(frame, _)| *frame == outer).map(|(_, inner)| *inner).collect();
+                let pid = |window| self.told(window, "_NET_WM_PID").first().copied();
+                let is_solid = |window| {
+                    self.told(window, "_NET_WM_WINDOW_OPACITY").first().is_none_or(|solid| *solid == u32::MAX)
+                };
+                // Clicks go through a drawing or a notice that lets see what is under it.
+                let takes_clicks = !self.parts(outer, SK::INPUT).is_empty();
+                // What Mini shows over the whole screen lets clicks through and hides nothing.
+                let kind = |pid| if pid == Some(std::process::id()) { SK::INPUT } else { SK::BOUNDING };
                 if inner.is_empty() {
-                    // What Mini shows over the whole screen lets clicks through and hides nothing.
-                    let mini = self.told(outer, "_NET_WM_PID") == [std::process::id()];
-                    let parts = self.parts(outer, if mini { SK::INPUT } else { SK::BOUNDING });
-                    windows.extend(parts.into_iter().map(|part| (part, false)));
+                    let pid = pid(outer);
+                    let is_solid = takes_clicks && is_solid(outer);
+                    layers.push(Layer { outer, client: None, pid, parts: self.parts(outer, kind(pid)), is_solid });
                 }
                 for window in inner {
+                    let pid = pid(window);
                     // Left, right, top and bottom of a shadow, if the app itself draws one around its window.
-                    let shown = match self.told(window, "_GTK_FRAME_EXTENTS")[..] {
+                    let parts = match self.told(window, "_GTK_FRAME_EXTENTS")[..] {
                         [left, right, top, bottom] => {
                             let place = self.parts(window, SK::BOUNDING).into_iter().next();
                             Vec::from_iter(place.map(|place| Rect {
@@ -726,13 +1071,14 @@ mod native {
                                 height: place.height.saturating_sub(top + bottom),
                             }))
                         }
-                        _ => self.parts(outer, SK::BOUNDING),
+                        _ => self.parts(outer, kind(pid)),
                     };
-                    windows.extend(shown.into_iter().map(|part| (part, true)));
+                    // Not every window manager tells it for its frame as well.
+                    let is_solid = takes_clicks && is_solid(outer) && is_solid(window);
+                    layers.push(Layer { outer, client: Some(window), pid, parts, is_solid });
                 }
             }
-            windows.extend(self.desktop().into_iter().map(|part| (part, false)));
-            windows
+            layers
         }
 
         /// The bar, the menus and the notices of a desktop that paints the whole screen itself.
@@ -769,8 +1115,11 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use native::paint_under_mini;
+
+#[cfg(target_os = "macos")]
 mod native {
-    use super::{PickedApp, Way, APP_OUT_OF_REACH, FORWARD};
+    use super::{PickedApp, Way, FORWARD, MINI_IN_THE_WAY};
     use crate::{
         driver::RawFrame,
         mac_input::{screen, size},
@@ -827,11 +1176,7 @@ mod native {
         }
 
         pub(super) fn at(&self, x: i32, y: i32) -> bool {
-            let ask = || {
-                let scale = screen().ok()?.scale;
-                let [x, y] = [x, y].map(|pixel| (f64::from(pixel) + 0.5) / scale);
-                Some(mac_tree::takes_click(self.pid()?, (x, y)))
-            };
+            let ask = || Some(mac_tree::takes_click(self.pid()?, middle_of(x, y, screen().ok()?.scale)));
             ask().unwrap_or(false)
         }
 
@@ -844,10 +1189,7 @@ mod native {
         }
 
         pub(super) fn bounds(&self) -> Option<Rect> {
-            let scale = screen().ok()?.scale;
-            let top = self.windows().into_iter().find(|window| window.layer == 0)?;
-            let [x, y, width, height] = top.frame.map(|points| (points * scale).round() as i32);
-            Some(Rect { x, y, width: width.max(0) as u32, height: height.max(0) as u32 })
+            pixels(self.windows().into_iter().find(|window| window.layer == 0)?.frame)
         }
 
         pub(super) fn come_forward(&self) {
@@ -877,14 +1219,61 @@ mod native {
         }
     }
 
+    /// The middle of a pixel in points.
+    fn middle_of(x: i32, y: i32, scale: f64) -> (f64, f64) {
+        ((f64::from(x) + 0.5) / scale, (f64::from(y) + 0.5) / scale)
+    }
+
+    fn pixels(frame: [f64; 4]) -> Option<Rect> {
+        let scale = screen().ok()?.scale;
+        let [x, y, width, height] = frame.map(|points| (points * scale).round() as i32);
+        Some(Rect { x, y, width: width.max(0) as u32, height: height.max(0) as u32 })
+    }
+
+    pub(super) fn is_mini_at(x: i32, y: i32) -> bool {
+        screen().is_ok_and(|screen| !mac_tree::own_windows(Some(middle_of(x, y, screen.scale))).is_empty())
+    }
+
+    pub(super) fn in_use() -> Option<Rect> {
+        pixels(mac_tree::place_in_use()?)
+    }
+
+    pub(super) fn look(places: &[(i32, i32)]) -> Result<SemanticTree> {
+        mac_tree::look_now(None, places)
+    }
+
+    /// Puts into a picture of the screen what Mini hides on it. What macOS does not show is black.
+    pub(crate) fn paint_under_mini(rgba: &mut [u8], width: usize, height: usize) {
+        let taking_clicks = mac_tree::own_windows(None);
+        let (mini, others): (Vec<_>, Vec<_>) =
+            mac_tree::windows().into_iter().partition(|window| window.pid == std::process::id() as i32);
+        let mut places = mini.iter().filter(|window| taking_clicks.contains(&window.number)).peekable();
+        if places.peek().is_none() {
+            return;
+        }
+        let below = photo(&others, width, height).unwrap_or_else(|| [0, 0, 0, 255].repeat(width * height));
+        let scale = screen().map_or(1.0, |screen| screen.scale);
+        for [left, top, wide, high] in places.map(|window| window.frame) {
+            let cut = |from: f64, length: f64, most: usize| {
+                let to = ((from + length) * scale).ceil().max(0.0) as usize;
+                ((from * scale).floor().max(0.0) as usize).min(most)..to.min(most)
+            };
+            let columns = cut(left, wide, width);
+            for row in cut(top, high, height) {
+                let part = 4 * (row * width + columns.start)..4 * (row * width + columns.end.max(columns.start));
+                rgba[part.clone()].copy_from_slice(&below[part]);
+            }
+        }
+    }
+
     /// The number of a window.
     pub(super) type Own = i64;
 
     impl Way {
         pub(super) fn open(&mut self) {
             let Ok(scale) = screen().map(|screen| screen.scale) else { return };
-            for (x, y) in &self.places {
-                for window in mac_tree::own_windows_at([x, y].map(|pixel| (f64::from(*pixel) + 0.5) / scale).into()) {
+            for &(x, y) in &self.places {
+                for window in mac_tree::own_windows(Some(middle_of(x, y, scale))) {
                     mac_tree::let_through(window, true);
                     self.windows.push(window);
                 }
@@ -912,7 +1301,7 @@ mod native {
                     return done;
                 }
                 if started.elapsed() > FORWARD {
-                    bail!(APP_OUT_OF_REACH);
+                    bail!(MINI_IN_THE_WAY);
                 }
             }
         }

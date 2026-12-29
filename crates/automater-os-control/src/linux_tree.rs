@@ -7,10 +7,12 @@
 use automater_wingsuit_core::{Rect, SemanticElement};
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::{look, read};
+pub(crate) use native::{look, picture, read};
 
 /// An app may have thousands of elements. Reading more of them would only slow the order down.
 const MOST_VISITED: usize = 1000;
+/// The same when a password field may not be missed. With more there is no picture.
+const MOST_SEARCHED: usize = 5_000;
 const MOST_NAMED: usize = 60;
 /// So many elements of the list are told to a model.
 const MOST_TOLD: usize = 55;
@@ -243,6 +245,8 @@ struct Node<E> {
     states: u64,
     name: String,
     frame: Frame,
+    /// The place counts from the window, also in GTK 4: another program shows this there.
+    is_in_window: bool,
     inside: Vec<E>,
 }
 
@@ -404,31 +408,64 @@ fn reached<E>(way: &[Node<E>], mut around: Around) -> Option<(usize, SemanticEle
     met
 }
 
+/// What `walk` found.
+struct Walked<E> {
+    found: Vec<Found<E>>,
+    /// Then nothing else is told but password fields.
+    menu_open: bool,
+    /// The parts that count in a way of their own, the inner ones last.
+    parts: Vec<Part<E>>,
+    /// There was too much to read all of it.
+    is_cut: bool,
+    /// Where passwords can be seen, whatever they are in.
+    secrets: Vec<Rect>,
+}
+
+/// What can be seen of these places when `cover` lies over them.
+fn uncovered(places: Vec<Rect>, cover: &Rect) -> Vec<Rect> {
+    let edges = |place: &Rect| [place.x, place.y, place.x + place.width as i32, place.y + place.height as i32];
+    let [left, top, right, bottom] = edges(cover);
+    places.into_iter().flat_map(|place| {
+        let [x, y, end, floor] = edges(&place);
+        let (upper, lower) = (top.clamp(y, floor), bottom.clamp(y, floor));
+        // Above it, below it, and beside it on both sides.
+        let parts = match right <= x.max(left) || left >= end || lower <= upper {
+            true => [[x, y, end, floor], [0; 4], [0; 4], [0; 4]],
+            false => [[x, y, end, upper], [x, lower, end, floor], [x, upper, left, lower], [right, upper, end, lower]],
+        };
+        let is_left = |[x, y, end, floor]: &[i32; 4]| end > x && floor > y;
+        parts.into_iter().filter(is_left).map(|[x, y, end, floor]| Rect { x, y, width: (end - x) as u32, height: (floor - y) as u32 })
+    }).collect()
+}
+
 /// Goes down from the roots level by level. `ask` is told what is around an element. `popups`
 /// are the places of the menus and other small windows that the app has on the screen;
 /// `anchored` is GTK 4: only they tell where a menu is, and it leaves out the space in its boxes.
 /// In a `browser`, its own buttons do not count for the end of the list: the page comes after them.
-/// The second answer: whether a menu is open. Then nothing else is told but password fields.
-/// The third one: the parts that count in a way of their own, the inner ones last. The fourth
-/// one: whether there was too much to read all of it.
+/// It ends once it has named enough, or with `whole` only when it has seen everything.
 fn walk<E: Clone + PartialEq>(
     roots: Vec<Spot<E>>,
     popups: &[Rect],
     anchored: bool,
     browser: bool,
+    whole: bool,
     mut ask: impl FnMut(&[Spot<E>]) -> Vec<Node<E>>,
-) -> (Vec<Found<E>>, bool, Vec<Part<E>>, bool) {
-    let (mut found, mut parts): (Vec<Found<E>>, _) = (Vec::new(), Vec::new());
+) -> Walked<E> {
+    let (mut found, mut parts, mut secrets): (Vec<Found<E>>, _, _) = (Vec::new(), Vec::new(), Vec::new());
     let window = roots.first().map(|root| root.fit);
     let (mut level, mut visited, mut menu_open, mut is_cut) = (roots, 0, false, false);
     // An open menu is deep down in some apps, and it may not be missed. In GTK 4 the boxes have to
     // be known to tell where anything is.
-    let most_named = if popups.is_empty() && !anchored { MOST_NAMED } else { MOST_VISITED };
+    let (most_visited, most_named) = match popups.is_empty() && !anchored {
+        _ if whole => (MOST_SEARCHED, usize::MAX),
+        true => (MOST_VISITED, MOST_NAMED),
+        false => (MOST_VISITED, MOST_VISITED),
+    };
     while !level.is_empty() && found.iter().filter(|one| one.spot.web || !browser).count() < most_named {
         // What lies on a small window comes first, if it is too much.
         level.sort_by_key(|spot| !spot.over);
-        is_cut |= level.len() > MOST_VISITED - visited;
-        level.truncate(MOST_VISITED - visited);
+        is_cut |= level.len() > most_visited - visited;
+        level.truncate(most_visited - visited);
         visited += level.len();
         let nodes = ask(&level);
         let spaces = if anchored { Space::around(&level, &nodes) } else { vec![Space::default(); level.len()] };
@@ -436,7 +473,8 @@ fn walk<E: Clone + PartialEq>(
         // The entries of a table that tells its cells one by one.
         let mut row = None;
         for (family, ((spot, node), space)) in level.into_iter().zip(nodes).zip(spaces).enumerate() {
-            if node.states & state::SHOWING == 0 {
+            // The boxes around a page of WebKit say so, but it shows. What is in them says it for itself.
+            if node.states & state::SHOWING == 0 && (!whole || node.kind == kind::PASSWORD) {
                 continue;
             }
             let Spot { web, mut over, mut fit, mut doubt, .. } = spot;
@@ -444,6 +482,9 @@ fn walk<E: Clone + PartialEq>(
             for i in 0..2 {
                 fit.to[i] += space.likely[i] * fit.scale;
                 (0..2).for_each(|side| doubt[i][side] += space.doubt[i][side] * fit.scale);
+            }
+            if let Some(window) = window.filter(|_| node.is_in_window) {
+                (fit, doubt) = (window, Default::default());
             }
             let mut surface = spot.surface.clone();
             let mut place = fit.pixels(node.frame);
@@ -510,6 +551,16 @@ fn walk<E: Clone + PartialEq>(
                 fit = Fit { from: [left, top], to: [spot.outer[0], spot.outer[1]], scale: 1.0 };
                 place = spot.outer;
             }
+            if node.kind == kind::PASSWORD {
+                let [[left, right], [up, down]] = doubt;
+                let place = [place[0] + left, place[1] + up, place[2] + right, place[3] + down];
+                let place = [place[0].max(seen[0]), place[1].max(seen[1]), place[2].min(seen[2]), place[3].min(seen[3])];
+                if place[2] > place[0] && place[3] > place[1] {
+                    // Firefox tells a place that is up to a pixel off, and others count in larger steps.
+                    let step = fit.scale.max(1.0);
+                    secrets.push(rect([place[0] - step, place[1] - step, place[2] + step, place[3] + step]));
+                }
+            }
             // The entries of an open menu lie on a window of their own.
             let mut on_a_menu = false;
             if around == Around::Menu && role(node.kind, node.states, around, web).is_some() {
@@ -540,6 +591,8 @@ fn walk<E: Clone + PartialEq>(
             let sight = match node.kind {
                 // It reaches over the edge of the window.
                 _ if is_menu || kind::COMBO_BOX == node.kind => EVERYWHERE,
+                // WebKit tells a wrong place for the one around a page in a page.
+                kind::SCROLL_PANE | kind::VIEWPORT if whole && web => seen,
                 kind::SCROLL_PANE | kind::VIEWPORT | kind::DOCUMENT_WEB if wide >= 1.0 && high >= 1.0 => clipped,
                 _ => seen,
             };
@@ -572,7 +625,7 @@ fn walk<E: Clone + PartialEq>(
     if found.iter().any(|one| one.element.focused && one.element.role != "tab") {
         found.iter_mut().filter(|one| one.element.role == "tab").for_each(|one| one.element.focused = false);
     }
-    (found, menu_open, parts, is_cut)
+    Walked { found, menu_open, parts, is_cut, secrets }
 }
 
 /// Leaves out what is covered in a window of GTK 4, which tells no order. `hit` is told a window
@@ -593,7 +646,7 @@ fn uncover<E: Clone + PartialEq>(
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
-    use crate::{native_driver::linux_windows, picked_app::Screen};
+    use crate::{driver::RawFrame, native_driver::linux_windows, picked_app::{Layer, Screen}};
     use automater_std::{
         dbus::{encode_method_call, Connection, DbusError, Value},
         err::{bail, Context as _, Result},
@@ -603,7 +656,7 @@ mod native {
         SemanticTree,
     };
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         time::{Duration, Instant},
     };
 
@@ -614,6 +667,8 @@ mod native {
     const PATIENCE: Duration = Duration::from_millis(250);
     /// To find what has the keyboard, Chromium goes through the whole page.
     const LONG_PATIENCE: Duration = Duration::from_millis(400);
+    /// The same for the password fields of the app in front. Without them there is no picture.
+    const IN_FRONT: Duration = Duration::from_millis(1_000);
     /// A slow app is read only in part, so that the order goes on.
     const READING: Duration = Duration::from_millis(500);
     /// How long a browser may take when it is asked for the first time. Only then does Chromium
@@ -622,6 +677,7 @@ mod native {
 
     const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
     const COMPONENT: &str = "org.a11y.atspi.Component";
+    const COLLECTION: &str = "org.a11y.atspi.Collection";
     const NOTHING: &str = "/org/a11y/atspi/null";
     const NUMBERED: &str = "/org/a11y/atspi/accessible/";
     const NOT_IN_TIME: &str = "the app does not tell in time what is there";
@@ -786,9 +842,9 @@ mod native {
 
     impl Page {
         /// Firefox knows what is in it before it knows where, and Chromium says that it is not done.
-        fn of(node: &Node<Id>) -> Self {
+        fn of(node: &Node<Id>, is_empty: bool) -> Self {
             let has_a_place = node.frame[2] > 0 && node.frame[3] > 0;
-            match node.inside.is_empty() {
+            match is_empty {
                 _ if !has_a_place => Self::Unread,
                 false => Self::Read,
                 true if node.states & state::BUSY != 0 => Self::Unread,
@@ -808,6 +864,9 @@ mod native {
         gtk4: bool,
         /// Browsers want to be asked for a pixel of the screen, however they tell their places.
         browser: bool,
+        kit: String,
+        /// Another window of the app looks just like this one.
+        is_twin: bool,
         top: Id,
         fit: Fit,
         found: Vec<Found<Id>>,
@@ -829,6 +888,31 @@ mod native {
     impl Reader {
         /// `None`: the app tells nothing about itself. An error: it did not answer in time.
         fn open(screen: &Screen, window: u32) -> Result<Option<Self>> {
+            let Some((mut reader, mut roots, place, popups)) = Self::find(screen, window)? else { return Ok(None) };
+            reader.bus.go_on();
+            reader.fill(&roots, &place, &popups);
+            if reader.kit == "Qt" && !reader.blind.is_empty() && !reader.bus.late {
+                let menus = reader.by_number();
+                if !menus.is_empty() {
+                    roots.extend(menus);
+                    reader.bus.go_on();
+                    reader.fill(&roots, &place, &popups);
+                }
+            }
+            let (started, mut before) = (Instant::now(), usize::MAX);
+            // A page may really have a button without a name. Then to ask again changes nothing.
+            while (reader.page != Page::Read || (1..before).contains(&reader.blank)) && started.elapsed() < WAKING {
+                before = if reader.page == Page::Read { reader.blank } else { usize::MAX };
+                std::thread::sleep(Duration::from_millis(100));
+                reader.bus.go_on();
+                reader.fill(&roots, &place, &popups);
+            }
+            Ok(Some(reader))
+        }
+
+        /// The app that a window belongs to, before anything in it is read. With it come its
+        /// windows on the bus, the place of this one, and the small ones over it.
+        fn find(screen: &Screen, window: u32) -> Result<Option<(Self, Vec<Id>, Rect, Vec<Rect>)>> {
             let [pid] = screen.told(window, "_NET_WM_PID")[..] else { return Ok(None) };
             // An app that asks itself waits for its own answer.
             if pid == std::process::id() {
@@ -867,6 +951,7 @@ mod native {
             let states = bus.all(&tops, "GetState");
             bus.again();
             let mut best: Option<((bool, bool, bool), Id, Fit, String)> = None;
+            let mut is_twin = false;
             for ((top, name), states) in tops.iter().zip(names).zip(states) {
                 let name = name.as_ref().and_then(text);
                 let named = title.as_deref().is_some_and(|title| name.is_some_and(|name| name.trim() == title));
@@ -891,7 +976,9 @@ mod native {
                 let near = |told: i32, there: i32| (f64::from(told) * fit.scale - f64::from(there)).abs() <= 2.0 * fit.scale;
                 let is_here = shapes.iter().any(|shape| near(frame[0], shape.x) && near(frame[1], shape.y));
                 let fits = (named, in_front, is_here);
-                if best.as_ref().is_none_or(|(known, ..)| fits > *known) {
+                let known = best.as_ref().map(|(known, ..)| *known);
+                is_twin = known == Some(fits) || is_twin && known > Some(fits);
+                if known.is_none_or(|known| fits > known) {
                     best = Some((fits, top.clone(), fit, kit));
                 }
             }
@@ -903,46 +990,179 @@ mod native {
             let [gtk3, gtk4] = ["gtk", "GTK"].map(|name| kit == name);
             let browser = matches!(&kit[..], "Chromium" | "Gecko");
             let popups = screen.popups(pid);
-            let mut reader = Self {
-                bus, window, active, gtk3, gtk4, browser, top, fit,
+            let reader = Self {
+                bus, window, active, gtk3, gtk4, browser, kit, is_twin, top, fit,
                 found: vec![], menu_open: false, parts: vec![], blank: 0, page: Page::Unread,
                 blind: vec![], tips: vec![], small: vec![], last: 0,
             };
             // A menu can be a window of its own, beside the one that it belongs to.
             let top = &reader.top;
             let others = tops.into_iter().filter(|other| !popups.is_empty() && other.0 == top.0 && other != top);
-            let mut roots: Vec<_> = std::iter::once(top.clone()).chain(others).collect();
-            reader.bus.go_on();
-            reader.fill(&roots, &shapes[0], &popups);
-            if kit == "Qt" && !reader.blind.is_empty() && !reader.bus.late {
-                let menus = reader.by_number();
-                if !menus.is_empty() {
-                    roots.extend(menus);
-                    reader.bus.go_on();
-                    reader.fill(&roots, &shapes[0], &popups);
+            let roots: Vec<_> = std::iter::once(top.clone()).chain(others).collect();
+            Ok(Some((reader, roots, shapes[0], popups)))
+        }
+
+        /// Where the walk begins: the window, and the others of the app.
+        fn spots(&self, roots: &[Id], window: &Rect) -> Vec<Spot<Id>> {
+            // Of the other windows of the app only the small ones count that lie over it.
+            let spot = |(i, id): (usize, &Id)| Spot::top(id, self.fit, if i == 0 { sight(window) } else { [0.0; 4] });
+            roots.iter().enumerate().map(spot).collect()
+        }
+
+        /// Where the window shows passwords, and the small ones over it of which nobody knows what
+        /// they show. An error: the app does not tell, or not with so much `patience`.
+        fn secrets(&mut self, roots: &[Id], window: &Rect, popups: &[Rect], patience: Duration) -> Result<(Vec<Rect>, Vec<Rect>)> {
+            let started = Instant::now();
+            self.bus.patience = patience;
+            loop {
+                self.bus.go_on();
+                self.bus.until = self.bus.until.max(Instant::now() + patience);
+                let told = self.search_secrets(roots, window, popups)?;
+                if self.bus.late {
+                    bail!(NOT_IN_TIME);
+                }
+                if self.page != Page::Unread {
+                    return Ok(told);
+                }
+                if started.elapsed() > WAKING {
+                    bail!("the browser has not read its page");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn search_secrets(&mut self, roots: &[Id], window: &Rect, popups: &[Rect]) -> Result<(Vec<Rect>, Vec<Rect>)> {
+            self.page = if self.browser { Page::Unread } else { Page::Read };
+            self.small.clear();
+            // An app that tells only that it has a window does not tell what it shows.
+            let count = self.bus.one(get(&self.top, "ChildCount")).as_ref().and_then(number);
+            if count.is_none_or(|count| count < 1) {
+                bail!("the app does not tell what is in its window");
+            }
+            // Two windows that look the same cannot be told apart.
+            if self.is_twin {
+                bail!("nobody knows which window of the app this is");
+            }
+            let ways = self.ways(roots)?;
+            let (mut least_read, mut is_all) = (None, true);
+            let (spots, anchored) = (self.spots(roots, window), self.gtk4);
+            let Walked { secrets, is_cut, .. } = walk(spots, popups, anchored, self.browser, true, |spots| {
+                let mut nodes = self.basics(&spots.iter().map(|spot| &spot.id).collect::<Vec<_>>());
+                match &ways {
+                    Some(ways) => {
+                        for (node, spot) in nodes.iter_mut().zip(spots) {
+                            node.inside = ways.get(&spot.id).cloned().unwrap_or_default();
+                            // What Chromium opens over its window is another one beside it.
+                            if roots[1..].contains(&spot.id) {
+                                self.small.push((node.kind, spot.fit.pixels(node.frame)));
+                            }
+                        }
+                    }
+                    None => {
+                        let gtk = self.gtk3 || self.gtk4;
+                        let may_show = |node: &Node<Id>| {
+                            node.states & state::SHOWING != 0 || gtk && node.frame[2] > 1 && node.frame[3] > 1
+                        };
+                        let shown: Vec<_> = (0..nodes.len()).filter(|i| may_show(&nodes[*i])).collect();
+                        // Nobody types a password into a long table.
+                        let (tables, others): (Vec<_>, Vec<_>) = shown.into_iter().partition(|i| is_table(nodes[*i].kind));
+                        let ask = |of: &[usize]| of.iter().map(|i| (&spots[*i].id, nodes[*i].kind)).collect::<Vec<_>>();
+                        let mut inside = self.inside(&ask(&tables)).0;
+                        let (more, is_whole) = self.inside(&ask(&others));
+                        inside.extend(more);
+                        is_all &= is_whole;
+                        let shown: Vec<_> = tables.into_iter().chain(others).collect();
+                        for (i, inside) in shown.into_iter().zip(inside) {
+                            nodes[i].inside = inside;
+                            if spots[i].over {
+                                self.small.push((nodes[i].kind, spots[i].fit.pixels(nodes[i].frame)));
+                            }
+                        }
+                    }
+                }
+                least_read = least_read.into_iter().chain(self.see_pages(&nodes, spots)).min();
+                nodes
+            });
+            self.page = self.page.max(least_read.unwrap_or(Page::Unread));
+            if is_cut || !is_all {
+                bail!("the app shows too much to look for its password fields");
+            }
+            let slack = 2.0 * self.fit.scale;
+            let is_it = |popup: &Rect, place: Sight| sight(popup).iter().zip(place).all(|(one, other)| (one - other).abs() <= slack);
+            let is_known = |popup: &Rect| {
+                // Firefox has everything in one window, and it was searched as a whole.
+                let is_in = |place| if ways.is_some() { is_it(popup, place) } else { holds(popup, place) };
+                self.kit == "Gecko" || self.small.iter().any(|(_, place)| is_in(*place))
+            };
+            Ok((secrets, popups.iter().filter(|popup| !is_known(popup)).copied().collect()))
+        }
+
+        /// The ways down to the pages and the password fields: what counts in each element on
+        /// them. However much there is, that is one question. `None`: the app cannot be asked for it,
+        /// or it does not know all of them. A window of GTK 3 may show a page of WebKit, which is
+        /// another program.
+        fn ways(&mut self, roots: &[Id]) -> Result<Option<HashMap<Id, Vec<Id>>>> {
+            if self.gtk3 || self.gtk4 {
+                return Ok(None);
+            }
+            let with = [kind::PASSWORD, kind::DOCUMENT_WEB].map(|kind| (kind as usize / 32, 1u32 << (kind % 32)));
+            let mut roles = [0u32; 5];
+            with.into_iter().for_each(|(word, bit)| roles[word] |= bit);
+            let with = matches([0; 2], &roles.map(|word| word as i32), 0);
+            let ask = |root| (root, COLLECTION, "GetMatches", with.clone());
+            let told = self.bus.ask(&roots.iter().map(ask).collect::<Vec<_>>());
+            if self.bus.late {
+                bail!(NOT_IN_TIME);
+            }
+            if told.iter().any(Option::is_none) {
+                return Ok(None);
+            }
+            let mut ways = HashMap::<Id, Vec<Id>>::new();
+            let mut seen: HashSet<Id> = roots.iter().cloned().collect();
+            let mut last: Vec<Id> = told.into_iter().flat_map(ids).filter(|id| seen.insert(id.clone())).collect();
+            for _ in 0..200 {
+                let parents = self.bus.get(&last, "Parent");
+                let mut next = Vec::new();
+                for (id, parent) in last.into_iter().zip(parents) {
+                    let parent = parent.as_ref().and_then(self::id).context("nobody knows what a password field is in")?;
+                    if seen.insert(parent.clone()) {
+                        next.push(parent.clone());
+                    }
+                    ways.entry(parent).or_default().push(id);
+                }
+                last = next;
+                if last.is_empty() {
+                    return Ok(Some(ways));
                 }
             }
-            let (started, mut before) = (Instant::now(), usize::MAX);
-            // A page may really have a button without a name. Then to ask again changes nothing.
-            while (reader.page != Page::Read || (1..before).contains(&reader.blank)) && started.elapsed() < WAKING {
-                before = if reader.page == Page::Read { reader.blank } else { usize::MAX };
-                std::thread::sleep(Duration::from_millis(100));
-                reader.bus.go_on();
-                reader.fill(&roots, &shapes[0], &popups);
+            bail!("nobody knows what a password field is in")
+        }
+
+        /// How much the browser has read of the page that it knows least about.
+        fn see_pages(&mut self, nodes: &[Node<Id>], spots: &[Spot<Id>]) -> Option<Page> {
+            // A question of the browser itself has no page to wait for.
+            if nodes.iter().zip(spots).any(|(node, spot)| self.asks(node, spot)) {
+                self.page = Page::Read;
             }
-            Ok(Some(reader))
+            let is_page = |(node, spot): &(&Node<Id>, &Spot<Id>)| is_page(node) && !spot.web;
+            let pages: Vec<_> = nodes.iter().zip(spots).filter(is_page).collect();
+            let counts = self.bus.get(pages.iter().map(|(_, spot)| &spot.id), "ChildCount");
+            let count = |count: Option<Value>| count.as_ref().and_then(number).unwrap_or(0);
+            pages.into_iter().zip(counts).map(|((page, _), told)| Page::of(page, count(told) < 1)).min()
+        }
+
+        fn asks(&self, node: &Node<Id>, spot: &Spot<Id>) -> bool {
+            spot.id == self.top && matches!(node.kind, kind::ALERT | kind::DIALOG)
         }
 
         fn fill(&mut self, roots: &[Id], window: &Rect, popups: &[Rect]) {
             (self.blank, self.page) = (0, Page::Unread);
             self.small.clear();
-            let fit = self.fit;
-            // Of the other windows of the app only the small ones count that lie over it.
-            let spot = |(i, id): (usize, &Id)| Spot::top(id, fit, if i == 0 { sight(window) } else { [0.0; 4] });
-            let roots = roots.iter().enumerate().map(spot).collect();
+            let roots = self.spots(roots, window);
             let (anchored, browser) = (self.gtk4, self.browser);
-            let is_cut;
-            (self.found, self.menu_open, self.parts, is_cut) = walk(roots, popups, anchored, browser, |spots| self.tell(spots));
+            let Walked { is_cut, found, menu_open, parts, .. } =
+                walk(roots, popups, anchored, browser, false, |spots| self.tell(spots));
+            (self.found, self.menu_open, self.parts) = (found, menu_open, parts);
             let is_tip = |popup: &&Rect| {
                 let on_it = || self.small.iter().filter(|(_, place)| holds(popup, *place)).map(|(kind, _)| *kind);
                 on_it().any(|kind| kind == kind::LABEL) && on_it().all(|kind| matches!(kind, kind::LABEL | kind::PANEL))
@@ -1009,22 +1229,52 @@ mod native {
             Value::Uint32(self.gtk4.into())
         }
 
+        /// WebKit draws a page in another program. GTK 4 has no place on the screen, and there the
+        /// page tells the one in the window instead.
+        fn is_in_window(&self, id: &Id) -> bool {
+            self.gtk4 && id.0 != self.top.0
+        }
+
         /// What kind they are, what they are right now and where.
         fn basics(&mut self, ids: &[&Id]) -> Vec<Node<Id>> {
-            let coordinates = self.coordinates();
             let questions: Vec<_> = ids.iter().flat_map(|id| {
+                let coordinates = if self.is_in_window(id) { Value::Uint32(0) } else { self.coordinates() };
                 [
                     (*id, ACCESSIBLE, "GetRole", vec![]),
                     (*id, ACCESSIBLE, "GetState", vec![]),
-                    (*id, COMPONENT, "GetExtents", vec![coordinates.clone()]),
+                    (*id, COMPONENT, "GetExtents", vec![coordinates]),
                 ]
             }).collect();
             let mut told = self.bus.ask(&questions).into_iter();
-            ids.iter().map(|_| {
+            let mut nodes: Vec<_> = ids.iter().map(|id| {
                 let mut next = || told.next().flatten();
                 let kind = next().as_ref().and_then(number).unwrap_or(0) as u32;
-                Node { kind, states: bits(next()), frame: frame_of(next()), ..Node::default() }
-            }).collect()
+                Node { kind, states: bits(next()), frame: frame_of(next()), is_in_window: self.is_in_window(id), ..Node::default() }
+            }).collect();
+            if self.gtk4 {
+                self.find_hidden(ids, &mut nodes);
+            }
+            nodes
+        }
+
+        /// In GTK 4 only one kind of password field says that it is one. The others are a text that
+        /// shows dots. This question is about what is shown, and `GetText` would tell the password.
+        fn find_hidden(&mut self, ids: &[&Id], nodes: &mut [Node<Id>]) {
+            const SHOWN: u64 = state::EDITABLE | state::SHOWING;
+            let one_at = |at: i32| vec![Value::Int32(at), Value::Uint32(0)];
+            let is_text = |node: &Node<Id>| {
+                matches!(node.kind, kind::TEXT | kind::ENTRY) && node.states & (SHOWN | state::MULTI_LINE) == SHOWN
+            };
+            let texts: Vec<_> = (0..nodes.len()).filter(|i| is_text(&nodes[*i])).collect();
+            let ask = |i: &usize| [0, 1].map(|at| (ids[*i], "org.a11y.atspi.Text", "GetStringAtOffset", one_at(at)));
+            let told = self.bus.ask(&texts.iter().flat_map(ask).collect::<Vec<_>>());
+            for (i, told) in texts.into_iter().zip(told.chunks(2)) {
+                let shown: String = told.iter().filter_map(|told| text(told.as_ref()?)).collect();
+                // One star can as well be the beginning of "*.pdf".
+                if shown.starts_with(['●', '•', '✱', '✺']) || shown == "**" {
+                    nodes[i].kind = kind::PASSWORD;
+                }
+            }
         }
 
         /// What these elements tell about themselves. Only what is on the screen is asked for more.
@@ -1052,13 +1302,11 @@ mod native {
                 self.blank += usize::from(spots[i].web && nodes[i].name.is_empty());
             }
             // A question of the browser itself has no page to wait for.
-            let asks = |(node, spot): (&Node<Id>, &Spot<Id>)| spot.id == self.top && matches!(node.kind, kind::ALERT | kind::DIALOG);
-            if nodes.iter().zip(spots).any(asks) {
+            if nodes.iter().zip(spots).any(|(node, spot)| self.asks(node, spot)) {
                 self.page = Page::Read;
             }
-            let is_page = |node: &Node<Id>| node.kind == kind::DOCUMENT_WEB && node.states & state::SHOWING != 0;
             for (page, spot) in nodes.iter().zip(spots).filter(|(node, _)| is_page(node)) {
-                let read = Page::of(page);
+                let read = Page::of(page, page.inside.is_empty());
                 self.blank += usize::from(read != Page::Read);
                 // One in another only gets that time while there is more to come.
                 if !spot.web {
@@ -1077,8 +1325,7 @@ mod native {
             let counts = self.bus.get(of.iter().map(|(id, _)| *id), "ChildCount");
             let mut is_all = true;
             let short = of.iter().zip(counts).map(|((_, kind), count)| {
-                let is_table = matches!(*kind, kind::LIST | kind::TABLE | kind::TREE | kind::TREE_TABLE);
-                let (most, count) = (if is_table { LONG_TABLE } else { LONG }, count.as_ref().and_then(number).unwrap_or(0));
+                let (most, count) = (if is_table(*kind) { LONG_TABLE } else { LONG }, count.as_ref().and_then(number).unwrap_or(0));
                 is_all &= (0..=most).contains(&count);
                 (1..=most).contains(&count)
             });
@@ -1233,24 +1480,12 @@ mod native {
         /// What has the keyboard. The list may end before it gets there.
         fn focused(&mut self) -> Result<Vec<(SemanticElement, u64)>> {
             const FOCUSED_BIT: i32 = state::FOCUSED as i32;
-            let none = |kind: &str| Value::Array(kind.into(), vec![]);
             // One that has this state, whatever else it is.
-            let rule = Value::Struct(vec![
-                Value::Array("i".into(), vec![Value::Int32(FOCUSED_BIT), Value::Int32(0)]),
-                Value::Int32(1),
-                Value::Dict("s".into(), "s".into(), vec![]),
-                Value::Int32(1),
-                Value::Array("i".into(), vec![Value::Int32(0); 4]),
-                Value::Int32(1),
-                none("s"),
-                Value::Int32(1),
-                Value::Bool(false),
-            ]);
-            let with = vec![rule, Value::Uint32(1), Value::Int32(5), Value::Bool(true)];
+            let with = matches([FOCUSED_BIT, 0], &[0; 4], 5);
             let top = self.top.clone();
             self.bus.patience = LONG_PATIENCE;
             self.bus.go_on();
-            let mut focused = ids(self.bus.one((&top, "org.a11y.atspi.Collection", "GetMatches", with)));
+            let mut focused = ids(self.bus.one((&top, COLLECTION, "GetMatches", with)));
             let mut is_whole = true;
             if focused.is_empty() {
                 self.bus.go_on();
@@ -1347,6 +1582,35 @@ mod native {
         }
     }
 
+    /// Asks an app for elements with all of these states and any of these roles, one bit for each.
+    /// `most` of them, or with 0 all.
+    fn matches(states: [i32; 2], roles: &[i32], most: i32) -> Vec<Value> {
+        const ALL: Value = Value::Int32(1);
+        const ANY: Value = Value::Int32(2);
+        let bits = |bits: &[i32]| Value::Array("i".into(), bits.iter().copied().map(Value::Int32).collect());
+        let some = roles.iter().any(|bits| *bits != 0);
+        let rule = Value::Struct(vec![
+            bits(&states),
+            ALL,
+            Value::Dict("s".into(), "s".into(), vec![]),
+            ALL,
+            bits(roles),
+            if some { ANY } else { ALL },
+            Value::Array("s".into(), vec![]),
+            ALL,
+            Value::Bool(false),
+        ]);
+        vec![rule, Value::Uint32(1), Value::Int32(most), Value::Bool(true)]
+    }
+
+    fn is_table(kind: u32) -> bool {
+        matches!(kind, kind::LIST | kind::TABLE | kind::TREE | kind::TREE_TABLE)
+    }
+
+    fn is_page(node: &Node<Id>) -> bool {
+        node.kind == kind::DOCUMENT_WEB && node.states & state::SHOWING != 0
+    }
+
     fn bits(states: Option<Value>) -> u64 {
         let words = states.iter().flat_map(list).filter_map(number).map(|word| u64::from(word as u32));
         words.zip([0, 32]).map(|(word, by)| word << by).sum()
@@ -1382,6 +1646,125 @@ mod native {
             tree.elements.extend(windows);
         }
         Ok((tree, reader))
+    }
+
+    /// Takes a picture and finds out where it shows passwords. The fields can move or go meanwhile,
+    /// so they are read before and after it, and it counts only if both times are the same. `picked`
+    /// is the window that the person picked, and tells all windows of its app.
+    pub(crate) fn picture(
+        picked: Option<(u32, &dyn Fn() -> Vec<u32>)>,
+        take: impl Fn() -> Result<Option<RawFrame>>,
+    ) -> Result<Option<RawFrame>> {
+        const TRIES: usize = 4;
+        const LONGEST: Duration = Duration::from_secs(3);
+        let started = Instant::now();
+        let Some(screen) = Screen::open() else { return take() };
+        let mut silent = HashSet::new();
+        let mut before = hidden(&screen, picked, &mut silent);
+        let mut tries = 1;
+        loop {
+            let Some(mut frame) = take()? else { return Ok(None) };
+            let after = hidden(&screen, picked, &mut silent);
+            match (before, &after) {
+                (Ok(before), Ok(after)) if before == *after => {
+                    (frame.sensitive_rects, frame.password_detection_uncertain) = (before, false);
+                    return Ok(Some(frame));
+                }
+                (Err(_), Err(_)) => tries = TRIES,
+                _ => {}
+            }
+            if tries == TRIES || started.elapsed() > LONGEST {
+                frame.password_detection_uncertain = true;
+                return Ok(Some(frame));
+            }
+            (before, tries) = (after, tries + 1);
+        }
+    }
+
+    /// What a picture of the screen may not show: password fields, and what can be seen of each
+    /// window that does not tell where it has some. An error: the one that the order is about did
+    /// not answer in time. If it is not on the bus at all, `look` calls it a `SilentApp`, and the
+    /// order goes on: Control asks before every step there.
+    /// `silent` are those that did not tell the last time. They are not asked again.
+    fn hidden(
+        screen: &Screen,
+        picked: Option<(u32, &dyn Fn() -> Vec<u32>)>,
+        silent: &mut HashSet<u32>,
+    ) -> Result<Vec<Rect>> {
+        let front = picked.map(|(window, _)| window).or_else(|| screen.front());
+        let own = picked.map(|(_, own)| own());
+        let layers = screen.layers(&screen.managed());
+        if picked.is_some() && layers.iter().all(|layer| layer.client != front) {
+            bail!("nobody knows where the window is");
+        }
+        let (mut hidden, mut asked, mut unknown_apps) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, layer) in layers.iter().enumerate() {
+            // Of two in one frame, nobody knows which one can be seen.
+            let covers = layers[i + 1..].iter().filter(|above| above.is_solid && above.outer != layer.outer);
+            let seen = covers.flat_map(|above| &above.parts).fold(layer.parts.clone(), uncovered);
+            if seen.is_empty() || own.as_ref().is_some_and(|own| layer.client.is_none_or(|window| !own.contains(&window))) {
+                continue;
+            }
+            // This program cannot ask itself.
+            if layer.pid == Some(std::process::id()) {
+                hidden.extend(seen);
+                continue;
+            }
+            match layer.client {
+                None => unknown_apps.push((layer, seen)),
+                Some(window) if !screen.is_of_the_desktop(window) => asked.push((i, window, seen)),
+                _ => {}
+            }
+        }
+        // A window that the window manager does not know belongs to an app that is asked, or nobody
+        // knows what it shows.
+        let is_asked = |layer: &Layer| layer.pid.is_some() && asked.iter().any(|(i, ..)| layers[*i].pid == layer.pid);
+        unknown_apps.retain(|(layer, _)| layer.is_solid && !is_asked(layer) && !screen.is_only_read(layer.outer));
+        hidden.extend(unknown_apps.into_iter().flat_map(|(_, seen)| seen));
+        // An app that takes long does not hold up the others.
+        let told: Vec<_> = std::thread::scope(|scope| {
+            let ask = |window: u32, patience: Duration| {
+                let screen = Screen::open().context("no screen to look at")?;
+                let Some((mut reader, roots, place, popups)) = Reader::find(&screen, window)? else { return Ok(None) };
+                reader.secrets(&roots, &place, &popups, patience).map(|(fields, unknown)| Some((fields, unknown, popups)))
+            };
+            let start = |(_, window, _): &(usize, u32, Vec<Rect>)| {
+                let (window, is_front) = (*window, Some(*window) == front);
+                let patience = if is_front { IN_FRONT } else { LONG_PATIENCE };
+                (is_front || !silent.contains(&window)).then(|| scope.spawn(move || ask(window, patience)))
+            };
+            let started: Vec<_> = asked.iter().map(start).collect();
+            started.into_iter().map(|one| one.map(|one| one.join().unwrap_or_else(|_| bail!("the app could not be read")))).collect()
+        });
+        // A small window over two windows of an app is known if one of them knows it.
+        let mut blind = HashMap::<Option<u32>, Vec<Rect>>::new();
+        for ((i, window, seen), told) in asked.into_iter().zip(told) {
+            let pid = layers[i].pid;
+            match told {
+                Some(Ok(Some((fields, mut unknown, popups)))) => {
+                    // A field on what the app opened over its window can lie above everything else.
+                    let is_above = |field: &Rect| popups.iter().any(|popup| holds(popup, sight(field)));
+                    let (above, fields): (Vec<_>, Vec<_>) = fields.into_iter().partition(is_above);
+                    let covers = layers[i + 1..].iter().filter(|over| over.is_solid && over.outer != layers[i].outer);
+                    hidden.extend(covers.flat_map(|over| &over.parts).fold(fields, uncovered));
+                    hidden.extend(above);
+                    // The menus of Qt are in no window of the app.
+                    let menus = if unknown.is_empty() { Vec::new() } else { pid.map(|pid| screen.choices(pid)).unwrap_or_default() };
+                    unknown.retain(|popup| !menus.contains(popup));
+                    blind.entry(pid).and_modify(|known| known.retain(|popup| unknown.contains(popup))).or_insert(unknown);
+                }
+                Some(Err(why)) if Some(window) == front => return Err(why),
+                _ => {
+                    silent.insert(window);
+                    hidden.extend(seen);
+                    hidden.extend(pid.map(|pid| screen.popups(pid)).unwrap_or_default());
+                }
+            }
+        }
+        hidden.extend(blind.into_values().flatten());
+        hidden.sort_by_key(|place| (place.y, place.x, place.width, place.height));
+        hidden.dedup();
+        Ok(hidden)
     }
 
     fn count(tree: &mut SemanticTree) {
@@ -1533,7 +1916,7 @@ mod tests {
 
         fn put(&mut self, parent: usize, kind: u32, name: &str, states: u64, frame: Frame) -> usize {
             let id = self.0.len();
-            self.0.push((parent, Node { kind, states: HERE | states, name: name.into(), frame, inside: vec![] }));
+            self.0.push((parent, Node { kind, states: HERE | states, name: name.into(), frame, is_in_window: false, inside: vec![] }));
             self.0[parent].1.inside.push(id);
             id
         }
@@ -1555,7 +1938,7 @@ mod tests {
             let fit = Fit::new(self.0[0].1.frame, &[window]).unwrap();
             let root = Spot::top(&0, fit, sight(&window));
             let ask = |spots: &[Spot<usize>]| spots.iter().map(|spot| self.0[spot.id].1.clone()).collect();
-            walk(vec![root], popups, anchored, false, ask).0
+            walk(vec![root], popups, anchored, false, false, ask).found
         }
 
         /// "role name", with a star when it has the keyboard.
@@ -1569,6 +1952,21 @@ mod tests {
 
     fn area(x: i32, y: i32, width: u32, height: u32) -> Rect {
         Rect { x, y, width, height }
+    }
+
+    /// The window in front covers a part of the one behind it.
+    #[test]
+    fn only_what_can_be_seen_of_a_place_is_left_of_it() {
+        let place = area(10, 10, 100, 50);
+        let left = |cover: Rect| uncovered(vec![place], &cover);
+        for beside in [area(110, 10, 50, 50), area(0, 60, 500, 9), area(-90, 0, 100, 99), area(20, 20, 0, 9), area(20, 20, 9, 0)] {
+            assert_eq!(left(beside), [place], "{beside:?}");
+        }
+        assert_eq!(left(area(0, 0, 500, 500)), []);
+        assert_eq!(left(area(60, 0, 500, 500)), [area(10, 10, 50, 50)]);
+        assert_eq!(left(area(0, 0, 500, 30)), [area(10, 30, 100, 30)]);
+        let hole = [area(10, 10, 100, 10), area(10, 40, 100, 20), area(10, 20, 20, 20), area(50, 20, 60, 20)];
+        assert_eq!(left(area(30, 20, 20, 20)), hole);
     }
 
     const WINDOW: Frame = [0, 0, 1000, 800];
@@ -1806,7 +2204,7 @@ mod tests {
         let window = area(0, 0, 1000, 800);
         let fit = Fit::new(WINDOW, &[window]).unwrap();
         let root = Spot::top(&0, fit, sight(&window));
-        walk(vec![root], &[], false, false, |spots| {
+        walk(vec![root], &[], false, false, false, |spots| {
             asked += spots.len();
             spots.iter().map(|spot| app.0[spot.id].1.clone()).collect()
         });

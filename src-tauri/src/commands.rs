@@ -750,7 +750,7 @@ pub async fn mini_wingsuit_preview_frame(app: AppHandle) -> Result<WingsuitPrevi
         (shown.scope(), "app".to_string(), label, shown.target(seat))
     } else {
         (
-            automater_wingsuit_core::CaptureScope::WholeDisplay { display_index: 0 },
+            host.wingsuit.whole_screen(),
             "screen".to_string(),
             "Primary display".to_string(),
             automater_os_control::LocalDesktopTarget::new(

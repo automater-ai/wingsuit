@@ -153,6 +153,8 @@ const ERROR_COPY: Record<string, string> = {
   wingsuit_no_app_yet: 'Open an app first. Control works in the one you used last.',
   wingsuit_preview_unavailable: 'No picture right now.',
   wingsuit_app_out_of_reach: 'Bring the app you picked to the front, then try again.',
+  wingsuit_mini_in_the_way: 'Mini is in the way. Move it, then try again.',
+  wingsuit_picture_held: 'Mini cannot tell if a password shows, so it did not look at the screen.',
   note_too_large: 'Catch Pad exceeds the 64 KiB UTF-8 limit.',
   snippet_too_large: 'Snippet expansion exceeds the 4 KiB UTF-8 limit.',
   paste_blocked: 'Paste was blocked by the target app.',

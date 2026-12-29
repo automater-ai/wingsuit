@@ -497,6 +497,11 @@ describe('error copy', () => {
   it('says what to do about the app you picked within the one line that fits', () => {
     expect(errorSentence('wingsuit_app_out_of_reach').slice(0, 46)).toContain('Bring the app you picked to the front');
     expect(errorSentence('wingsuit_app_target_unavailable').slice(0, 46)).toContain('That app is closed or hidden. Open it');
+    expect(errorSentence('wingsuit_mini_in_the_way').slice(0, 46)).toBe('Mini is in the way. Move it, then try again.');
+  });
+
+  it('says why it did not look at the screen within the one line that fits', () => {
+    expect(errorSentence('wingsuit_picture_held').slice(0, 46)).toContain('Mini cannot tell if a password shows');
   });
 
   it('calls a stopped order stopped', () => {

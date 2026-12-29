@@ -21,6 +21,8 @@ use crate::privacy::{blackout_rgba_rects, FrameGuard, ProcessIdentity};
 
 /// Maximum output frame width sent to vision planners (960px balances crisp text vs low upload latency).
 pub const MAX_PLANNER_FRAME_WIDTH: u32 = 960;
+/// Told instead of a picture when nobody can tell whether it shows a password.
+pub const PICTURE_HELD: &str = "Control cannot tell if a password shows here, so it took no picture.";
 const HOT_FRAME_TTL: Duration = Duration::from_millis(450);
 
 /// Downscales an RGBA buffer proportionally when wider than `MAX_PLANNER_FRAME_WIDTH`
@@ -123,7 +125,7 @@ pub struct LocalDesktopTarget<D: PlatformDriver> {
     driver: D,
     owner: Mutex<ControlOwner>,
     private_guard: Mutex<Option<FrameGuard>>,
-    hot_frame: Mutex<Option<(Instant, FrameEnvelope)>>,
+    hot_frame: Mutex<Option<(Instant, CaptureScope, FrameEnvelope)>>,
     seq: AtomicU32,
 }
 
@@ -164,6 +166,10 @@ impl<D: PlatformDriver + 'static> LocalDesktopTarget<D> {
     }
 }
 
+fn is_of_the_screen(scope: &CaptureScope) -> bool {
+    matches!(scope, CaptureScope::WholeDisplay { .. } | CaptureScope::OtherApps { .. })
+}
+
 /// Never leak sensitive field values out of the OS target boundary.
 fn without_secrets(mut tree: SemanticTree) -> SemanticTree {
     for el in &mut tree.elements {
@@ -196,10 +202,10 @@ impl<D: PlatformDriver + 'static> WingsuitTarget for LocalDesktopTarget<D> {
         scope: &'a CaptureScope,
     ) -> BoxFuture<'a, Result<Option<FrameEnvelope>>> {
         Box::pin(async move {
-            if matches!(scope, CaptureScope::WholeDisplay { .. }) {
+            if is_of_the_screen(scope) {
                 if let Ok(slot) = self.hot_frame.lock() {
-                    if let Some((at, env)) = slot.as_ref() {
-                        if at.elapsed() <= HOT_FRAME_TTL {
+                    if let Some((at, of, env)) = slot.as_ref() {
+                        if of == scope && at.elapsed() <= HOT_FRAME_TTL {
                             return Ok(Some(env.clone()));
                         }
                     }
@@ -211,7 +217,7 @@ impl<D: PlatformDriver + 'static> WingsuitTarget for LocalDesktopTarget<D> {
 
             // Fail-closed: if password detection could not verify a focused field, hold the frame.
             if raw.password_detection_uncertain {
-                anyhow::bail!("frame held: password-field visibility could not be verified");
+                anyhow::bail!(PICTURE_HELD);
             }
 
             // Enforce Private Single-App binding fail-closed.
@@ -247,9 +253,9 @@ impl<D: PlatformDriver + 'static> WingsuitTarget for LocalDesktopTarget<D> {
                 jpeg_bytes,
                 password_blackout_applied: true,
             };
-            if matches!(scope, CaptureScope::WholeDisplay { .. }) {
+            if is_of_the_screen(scope) {
                 if let Ok(mut slot) = self.hot_frame.lock() {
-                    *slot = Some((Instant::now(), env.clone()));
+                    *slot = Some((Instant::now(), scope.clone(), env.clone()));
                 }
             }
             Ok(Some(env))
@@ -405,6 +411,26 @@ mod tests {
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
         automater_std::runtime::block_on(f)
+    }
+
+    /// The last picture is kept for a moment, and that with Mini in it is not the one without.
+    #[test]
+    fn a_picture_that_is_kept_is_only_given_to_who_asks_for_the_same_kind() {
+        let target = LocalDesktopTarget::new("local", MockPlatformDriver::default());
+        *target.driver.next_frame.lock().unwrap() = Some(RawFrame {
+            width: 8,
+            height: 8,
+            scale: 1.0,
+            captured_ms: 1,
+            process: None,
+            rgba: vec![255; 8 * 8 * 4],
+            sensitive_rects: Vec::new(),
+            password_detection_uncertain: false,
+        });
+        let whole = CaptureScope::WholeDisplay { display_index: 0 };
+        let others = CaptureScope::OtherApps { display_index: 0 };
+        let number = |scope| block_on(target.capture_latest_frame(scope)).unwrap().unwrap().seq;
+        assert_eq!([&whole, &whole, &others, &others, &whole].map(number), [1, 1, 2, 2, 3]);
     }
 
     #[test]

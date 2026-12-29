@@ -23,13 +23,13 @@ use crate::{
 use automater_hotkey::{EscapeAction, EscapeKillSwitch};
 use automater_os_control::{
     probe_live_readiness, process_identity, LocalDesktopTarget, NativePlatformDriver, ProcessIdentity,
-    ReadinessReport, APP_OUT_OF_REACH, MAC_INPUT_NOT_ALLOWED,
+    ReadinessReport, APP_OUT_OF_REACH, MAC_INPUT_NOT_ALLOWED, MINI_IN_THE_WAY, PICTURE_HELD,
 };
 #[cfg(test)]
 use automater_wingsuit_core::FakeTarget;
 use automater_wingsuit_core::{
     build_planner_with_key, detect_configured_api_providers, detect_installed_clis,
-    poll_local_ai_sessions, resolve_at_target_command, safety::{SILENT, UNSEEN}, AgentDotState, AgentSessionDot,
+    poll_local_ai_sessions, resolve_at_target_command, safety::{SILENT, UNSEEN}, session::Lease, AgentDotState, AgentSessionDot,
     BossActionPolicy, BossVerb, BoxFuture, CaptureScope, Command, CoordScale, DeciderAnswer,
     DeciderBackend, DeciderQuestion, ExecutionMode, HostPlatform, InstantContext, LineParser,
     LivePhase, LiveProvider, LiveSessionState, LocalHeuristicDecider, MouseButton, ProviderSpec, Routine,
@@ -1010,6 +1010,9 @@ pub struct MiniWingsuit {
     target_alive: Box<dyn Fn(&BoundPrivateApp) -> bool + Send + Sync>,
     /// Whether the system lets Mini read names and press things (injectable in tests).
     input_allowed: fn() -> bool,
+    /// Asks Core for the screen, if Core runs (injectable in tests). It gives that to one at a
+    /// time, and whoever has it already is refused as well.
+    take_turn: TakeTurn,
     /// Whether the desktop lets apps show their buttons, and how to turn that on (injectable in tests).
     accessibility: (fn() -> Option<bool>, fn() -> automater_std::err::Result<()>),
     /// Opt-in BYOK TypeSafe Jev micro-decision client (offline transport during `cargo test`).
@@ -1018,6 +1021,8 @@ pub struct MiniWingsuit {
     /// shows it, while Jev and a cloud voice never get its text.
     pub answers: Arc<AnswerDesk>,
 }
+
+type TakeTurn = Box<dyn Fn() -> Result<Option<Lease>, String> + Send + Sync>;
 
 fn default_bound_target_alive(bound: &BoundPrivateApp) -> bool {
     started_at(bound.pid) == bound.start_time_ns && crate::paste::is_target_live(bound.at())
@@ -1053,10 +1058,22 @@ fn step_error(err: &automater_std::err::Error, otherwise: &str) -> String {
         "wingsuit_needs_accessibility"
     } else if said.contains(APP_OUT_OF_REACH) {
         "wingsuit_app_out_of_reach"
+    } else if said.contains(MINI_IN_THE_WAY) {
+        "wingsuit_mini_in_the_way"
+    } else if said.contains(PICTURE_HELD) {
+        "wingsuit_picture_held"
     } else {
         otherwise
     };
     code.to_string()
+}
+
+/// The whole screen. Drive reaches what Mini hides on it, so there the picture shows that.
+fn whole_screen(mode: ExecutionMode) -> CaptureScope {
+    match mode {
+        ExecutionMode::Drive => CaptureScope::OtherApps { display_index: 0 },
+        _ => CaptureScope::WholeDisplay { display_index: 0 },
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1077,7 +1094,7 @@ fn build_local_target(kind: TargetKind, seat: Arc<WingsuitSeatArbiter>, hand: &A
         let _ = kind;
         hand.on(Arc::new(LocalDesktopTarget::new(
             "mini-local",
-            NativePlatformDriver::for_seat(seat),
+            NativePlatformDriver::for_other_apps(seat),
         )))
     }
 }
@@ -1349,6 +1366,7 @@ impl MiniWingsuit {
             at_work: Arc::default(),
             target_alive: Box::new(default_bound_target_alive),
             input_allowed: automater_os_control::input_allowed,
+            take_turn: Box::new(automater_wingsuit_core::session::wingsuit),
             accessibility: (automater_os_control::accessibility_on, automater_os_control::turn_on_accessibility),
             jev: Arc::new(JevClient::default_for_runtime()),
             answers: Arc::default(),
@@ -1656,7 +1674,7 @@ impl MiniWingsuit {
     /// `NO_APP_YET`: Background has none to work in, but can open one.
     fn resolve_capture_scope_locked(&self, g: &Inner) -> Result<CaptureScope, String> {
         match g.target_scope {
-            TargetScopeKind::Screen => Ok(CaptureScope::WholeDisplay { display_index: 0 }),
+            TargetScopeKind::Screen => Ok(whole_screen(g.mode)),
             TargetScopeKind::AiFleet => Ok(CaptureScope::AiFleetOnly),
             TargetScopeKind::PrivateApp => {
                 let app = g.app();
@@ -1678,7 +1696,9 @@ impl MiniWingsuit {
         let (scope, target) = {
             let g = lock(&self.inner);
             match self.resolve_capture_scope_locked(&g) {
-                Ok(scope @ CaptureScope::WholeDisplay { .. }) if g.disclosure_accepted => {
+                Ok(scope @ (CaptureScope::WholeDisplay { .. } | CaptureScope::OtherApps { .. }))
+                    if g.disclosure_accepted =>
+                {
                     (scope, self.target_in(&g))
                 }
                 _ => return,
@@ -1787,6 +1807,11 @@ impl MiniWingsuit {
         };
         self.change_app(&mut g, app);
         self.save_locked(&g)
+    }
+
+    /// The whole screen as this mode sees it.
+    pub fn whole_screen(&self) -> CaptureScope {
+        whole_screen(lock(&self.inner).mode)
     }
 
     /// The app that Control works in, if it is one app. An error if that is gone.
@@ -2315,7 +2340,7 @@ impl MiniWingsuit {
 
     fn live_step(&self, command_line: &str) -> (bool, String, Option<StepOutcome>) {
         let stops = self.stops.load(Ordering::SeqCst);
-        let _turn = match automater_wingsuit_core::session::wingsuit() {
+        let _turn = match (self.take_turn)() {
             Ok(turn) => turn,
             Err(reason) => return (false, reason, None),
         };
@@ -2879,7 +2904,7 @@ impl MiniWingsuit {
             return Ok(item);
         }
 
-        let _turn = automater_wingsuit_core::session::wingsuit()?;
+        let _turn = (self.take_turn)()?;
         self.dispatch_triage_reply_unchecked(
             stops,
             dot,
@@ -3060,7 +3085,7 @@ impl MiniWingsuit {
         let turn = if matches!(match_local_fast_path(utterance, active_app, &[]), Some(LocalFastAction::PanicStop)) {
             None
         } else {
-            automater_wingsuit_core::session::wingsuit()?
+            (self.take_turn)()?
         };
         self.run_in_turn(stops, turn, utterance, active_app, jev_enabled, skip_veto, on_stage, on_step)
     }
@@ -3069,7 +3094,7 @@ impl MiniWingsuit {
     fn run_in_turn(
         &self,
         stops: u64,
-        turn: Option<automater_wingsuit_core::session::Lease>,
+        turn: Option<Lease>,
         utterance: &str,
         active_app: Option<&str>,
         jev_enabled: bool,
@@ -3187,7 +3212,10 @@ impl MiniWingsuit {
                     return Ok((item, report));
                 }
                 LocalFastAction::Undo => {
-                    let undone = self.undo_last()?;
+                    let undone = self.undo_in_turn(stops)?;
+                    if !undone && self.stopped_since(stops) {
+                        return Err("wingsuit_stopped".into());
+                    }
                     let answer = if undone {
                         "Undid last Wingsuit action.".to_string()
                     } else {
@@ -3659,6 +3687,10 @@ impl MiniWingsuit {
                     ("wingsuit_needs_accessibility", "Allow Mini in System Settings > Privacy & Security > Accessibility.")
                 } else if raw.contains(APP_OUT_OF_REACH) {
                     ("wingsuit_app_out_of_reach", APP_OUT_OF_REACH)
+                } else if raw.contains(MINI_IN_THE_WAY) {
+                    ("wingsuit_mini_in_the_way", MINI_IN_THE_WAY)
+                } else if raw.contains(PICTURE_HELD) {
+                    ("wingsuit_picture_held", PICTURE_HELD)
                 } else if lower.contains("mini_hosted_credits") {
                     ("mini_hosted_credits", "No credits available. Open Wingsuit to upgrade or choose your own model.")
                 } else if lower.contains("mini_hosted_signin") {
@@ -3814,12 +3846,12 @@ impl MiniWingsuit {
     }
 
     pub fn confirm_pending(&self) -> Result<bool, String> {
-        self.confirm_with_turn(automater_wingsuit_core::session::wingsuit)
+        self.confirm_with_turn(&self.take_turn)
     }
 
     fn confirm_with_turn(
         &self,
-        acquire: impl FnOnce() -> Result<Option<automater_wingsuit_core::session::Lease>, String>,
+        acquire: impl FnOnce() -> Result<Option<Lease>, String>,
     ) -> Result<bool, String> {
         let stops = self.stops.load(Ordering::SeqCst);
         let _at_work = Arc::clone(&self.at_work);
@@ -3947,7 +3979,11 @@ impl MiniWingsuit {
     pub fn undo_last(&self) -> Result<bool, String> {
         let stops = self.stops.load(Ordering::SeqCst);
         let _at_work = Arc::clone(&self.at_work);
-        let _turn = automater_wingsuit_core::session::wingsuit()?;
+        let _turn = (self.take_turn)()?;
+        self.undo_in_turn(stops)
+    }
+
+    fn undo_in_turn(&self, stops: u64) -> Result<bool, String> {
         let (mode, target, in_one_app) = {
             let g = lock(&self.inner);
             (g.mode, self.target_in(&g), g.one_app.is_some())
@@ -3960,8 +3996,9 @@ impl MiniWingsuit {
             if in_one_app {
                 eng.undo.forget_before_open();
             }
-            let ok = block_on_safe(eng.undo_last(mode, target.as_ref()))
-                .map_err(|err| step_error(&err, "wingsuit_undo_failed"))?;
+            let ok = block_on_safe(eng.undo_last(mode, target.as_ref())).map_err(|err| {
+                step_error(&err, if self.stopped_since(stops) { "wingsuit_stopped" } else { "wingsuit_undo_failed" })
+            })?;
             (ok, eng.undo.len())
         };
         lock(&self.inner).undo_depth = undo_depth;
@@ -4353,7 +4390,7 @@ mod tests {
                     from_saved_key: true,
                     ..
                 },
-                CaptureScope::WholeDisplay { display_index: 0 }
+                CaptureScope::OtherApps { display_index: 0 }
             )) if model == DEFAULT_GEMINI_LIVE_MODEL
         ));
         assert!(ws.snapshot().live_effective_label.contains("Gemini Live 1"));
@@ -4390,7 +4427,7 @@ mod tests {
             ws.resolve_live_mode(),
             Ok((
                 EffectiveLiveMode::HandsFreeLoop,
-                CaptureScope::WholeDisplay { display_index: 0 }
+                CaptureScope::OtherApps { display_index: 0 }
             ))
         );
         ws.shutdown();
@@ -5060,10 +5097,21 @@ mod tests {
         names: automater_wingsuit_core::SemanticTree,
         /// The app shows its buttons to nobody.
         is_silent: bool,
-        /// Says that somebody looks, and waits until it may tell.
+        /// Says that somebody looks or takes a step, and waits until it may go on.
         slow: Option<Arc<Mutex<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>,
         steps: Arc<Mutex<Vec<Command>>>,
+        pictures: Arc<Mutex<Vec<CaptureScope>>>,
         let_go: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Keys {
+        fn take_time(&self) {
+            if let Some(slow) = &self.slow {
+                let (began, may_go_on) = &*lock(slow);
+                began.send(()).unwrap();
+                let _ = may_go_on.recv();
+            }
+        }
     }
 
     impl automater_os_control::PlatformDriver for Keys {
@@ -5075,18 +5123,15 @@ mod tests {
         }
         fn capture_raw<'a>(
             &'a self,
-            _: &'a CaptureScope,
+            scope: &'a CaptureScope,
         ) -> BoxFuture<'a, automater_std::err::Result<Option<automater_os_control::RawFrame>>> {
+            lock(&self.pictures).push(scope.clone());
             Box::pin(async { Ok(None) })
         }
         fn read_a11y_tree<'a>(
             &'a self,
         ) -> BoxFuture<'a, automater_std::err::Result<automater_wingsuit_core::SemanticTree>> {
-            if let Some(slow) = &self.slow {
-                let (looks, may_tell) = &*lock(slow);
-                looks.send(()).unwrap();
-                let _ = may_tell.recv();
-            }
+            self.take_time();
             let silent = self.is_silent.then(|| automater_wingsuit_core::safety::SilentApp("Shop".into()));
             Box::pin(async { silent.map_or_else(|| Ok(self.names.clone()), |silent| Err(silent.into())) })
         }
@@ -5095,6 +5140,7 @@ mod tests {
             step: &'a automater_wingsuit_core::VerifiedCommand,
         ) -> BoxFuture<'a, automater_std::err::Result<automater_wingsuit_core::ActionResult>> {
             Box::pin(async {
+                self.take_time();
                 if let Some(why) = self.refuses {
                     return Err(automater_std::err::anyhow!("{why}"));
                 }
@@ -5204,6 +5250,32 @@ mod tests {
         assert!(lock(&keys.steps).is_empty());
     }
 
+    #[test]
+    fn an_order_asks_core_for_the_screen_only_once() {
+        let keys = Keys::default();
+        let (_dir, mut ws) = mini_with("wingsuit-one-turn", &keys);
+        let taken = Arc::new(AtomicBool::new(false));
+        let core = Arc::clone(&taken);
+        ws.take_turn = Box::new(move || match core.swap(true, Ordering::SeqCst) {
+            true => Err("In use by Automater mini".into()),
+            false => Ok(None),
+        });
+        for (order, answer) in [
+            ("scroll down", None),
+            ("undo", Some("Undid last Wingsuit action.")),
+            ("undo", Some("Nothing to undo.")),
+        ] {
+            taken.store(false, Ordering::SeqCst);
+            let (item, _) = ws.run_utterance_with_stream(order, || {}, |_, _| {}).expect(order);
+            assert!(answer.is_none_or(|answer| item.answer.as_deref() == Some(answer)), "{order}: {:?}", item.answer);
+            assert!(taken.load(Ordering::SeqCst), "{order} went on without Core");
+        }
+        // The button takes the screen itself.
+        taken.store(false, Ordering::SeqCst);
+        assert_eq!(ws.undo_last(), Ok(false));
+        assert_eq!(ws.undo_last(), Err("In use by Automater mini".into()));
+    }
+
     /// Every way to stop Control at once.
     const STOPS: [(&str, fn(&MiniWingsuit)); 3] = [
         ("stop", |ws| ws.panic_stop()),
@@ -5287,22 +5359,47 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_ends_a_scroll_that_waits_for_its_turn() {
-        let keys = Keys::default();
-        let (_dir, ws) = mini_with("wingsuit-stopped-scroll", &keys);
-        let target = Arc::clone(&ws.local_target);
-        let users = Arc::strong_count(&target);
-        let order = lock(&ws.engine);
-        std::thread::scope(|scope| {
-            let scroll = scope.spawn(|| ws.run_utterance("scroll down"));
-            while Arc::strong_count(&target) == users {
-                std::thread::yield_now();
-            }
-            ws.panic_stop();
-            drop(order);
-            assert_eq!(scroll.join().unwrap().unwrap_err(), "wingsuit_stopped");
-        });
-        assert_eq!(*lock(&keys.steps), []);
+    fn a_stop_ends_an_order_that_waits_for_its_turn() {
+        for order in ["scroll down", "undo"] {
+            let keys = Keys::default();
+            let (_dir, ws) = mini_with("wingsuit-stopped-early", &keys);
+            let target = Arc::clone(&ws.local_target);
+            let users = Arc::strong_count(&target);
+            let mut turn = lock(&ws.engine);
+            turn.undo.record("typed", Some(Command::Press { chord: "cmd+z".into() }), 0);
+            std::thread::scope(|scope| {
+                let waits = scope.spawn(|| ws.run_utterance(order));
+                while Arc::strong_count(&target) == users {
+                    std::thread::yield_now();
+                }
+                ws.panic_stop();
+                drop(turn);
+                assert_eq!(waits.join().unwrap().unwrap_err(), "wingsuit_stopped", "{order}");
+            });
+            assert_eq!(*lock(&keys.steps), [], "{order}");
+        }
+    }
+
+    /// The person does not have to look for a flaw that is none.
+    #[test]
+    fn an_undo_that_is_stopped_on_its_way_says_so() {
+        for (name, stop) in STOPS {
+            let ((acts, began), (go_on, may_go_on)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            let keys = Keys {
+                refuses: Some("Control was stopped before this step was finished."),
+                slow: Some(Arc::new(Mutex::new((acts, may_go_on)))),
+                ..Keys::default()
+            };
+            let (_dir, ws) = mini_with("wingsuit-stopped-undo", &keys);
+            lock(&ws.engine).undo.record("typed", Some(Command::Press { chord: "cmd+z".into() }), 0);
+            std::thread::scope(|scope| {
+                let undo = scope.spawn(|| ws.run_utterance("undo"));
+                began.recv().unwrap();
+                stop(&ws);
+                go_on.send(()).unwrap();
+                assert_eq!(undo.join().unwrap().unwrap_err(), "wingsuit_stopped", "{name}");
+            });
+        }
     }
 
     /// Asked over the network, and the person says stop before the answer.
@@ -5477,12 +5574,41 @@ mod tests {
         assert_eq!(ws.find_live_target("Save"), (false, MAC_INPUT_NOT_ALLOWED.to_string()));
     }
 
+    /// The model has to see what its click will reach. Otherwise the picture is the screen as the
+    /// person sees it.
+    #[test]
+    fn only_drive_looks_at_the_screen_without_mini() {
+        let whole = CaptureScope::WholeDisplay { display_index: 0 };
+        let without_mini = CaptureScope::OtherApps { display_index: 0 };
+        for (mode, picture) in [
+            (ExecutionMode::Guide, &whole),
+            (ExecutionMode::DryRun, &whole),
+            (ExecutionMode::Drive, &without_mini),
+        ] {
+            let keys = Keys::default();
+            let (_dir, ws) = mini_with("wingsuit-pictures", &keys);
+            ws.set_mode(mode).unwrap();
+            assert_eq!(ws.view().unwrap().0, *picture, "{mode:?}");
+            assert_eq!(ws.whole_screen(), *picture, "{mode:?}");
+            // One is taken early, while the person still speaks.
+            ws.prewarm_frame();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while ws.prewarming_frame.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(*lock(&keys.pictures), [picture.clone()], "{mode:?}");
+            ws.shutdown();
+        }
+    }
+
     #[test]
     fn what_only_you_can_put_right_is_named_wherever_a_step_fails() {
         let allow = "Allow Mini in System Settings > Privacy & Security > Accessibility.";
         for (why, named, says) in [
             (MAC_INPUT_NOT_ALLOWED, "wingsuit_needs_accessibility", allow),
             (APP_OUT_OF_REACH, "wingsuit_app_out_of_reach", APP_OUT_OF_REACH),
+            (MINI_IN_THE_WAY, "wingsuit_mini_in_the_way", MINI_IN_THE_WAY),
+            (PICTURE_HELD, "wingsuit_picture_held", PICTURE_HELD),
         ] {
             let (_dir, ws) = mini_with("wingsuit-refused", &Keys { refuses: Some(why), ..Keys::default() });
             assert_eq!(ws.run_utterance("scroll down").unwrap_err(), named);

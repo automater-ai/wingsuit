@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::{
-    activate, bring_forward, hand_over_keyboard, has_keyboard, is_in_front, let_through, look_now, own_windows_at, read,
-    takes_click, windows,
+    activate, bring_forward, hand_over_keyboard, has_keyboard, is_in_front, let_through, look_now, own_windows,
+    place_in_use, read, takes_click, windows,
 };
 
 /// An app may have thousands of elements. Reading more of them would only slow the order down.
@@ -333,6 +333,11 @@ mod native {
         active.or(silent).or_else(|| in_front(windows, own()))
     }
 
+    /// The place of the top window of the app in use, which is never this one.
+    pub(crate) fn place_in_use() -> Option<Frame> {
+        front(&windows(), None).map(|window| window.frame)
+    }
+
     /// The app in front, or the one that was picked. Without the Accessibility permission
     /// this is the name of the app and nothing else.
     pub(crate) fn read(picked: Option<i32>) -> Result<SemanticTree> {
@@ -482,13 +487,13 @@ mod native {
         window.recv_timeout(Duration::from_secs(2)).map_or(0, |number| number as i64)
     }
 
-    /// The windows of this very app that would get a click there. macOS learns a moment later what
-    /// this app did to one of them, so each is asked itself, too.
-    pub(crate) fn own_windows_at((x, y): (f64, f64)) -> Vec<i64> {
-        let at = CGPoint::new(x, CGDisplay::main().bounds().size.height - y);
+    /// The windows of this very app that would get a click there, or without a place anywhere.
+    /// macOS learns a moment later what this app did to one of them, so each is asked itself, too.
+    pub(crate) fn own_windows(place: Option<(f64, f64)>) -> Vec<i64> {
+        let at = place.map(|(x, y)| CGPoint::new(x, CGDisplay::main().bounds().size.height - y));
         let mut found = Vec::new();
         crate::mac_input::on_main_thread_now(|| {
-            let gets_it = window_at((x, y)) as isize;
+            let gets_it = place.map_or(0, window_at) as isize;
             // SAFETY: the messages have the arguments and the answers that AppKit declares for them.
             unsafe {
                 let send = objc_msgSend as *const c_void;
@@ -501,7 +506,7 @@ mod native {
                 let is: extern "C" fn(*const c_void, *const c_void) -> bool = std::mem::transmute(send);
                 let nth: extern "C" fn(*const c_void, *const c_void, isize) -> *const c_void =
                     std::mem::transmute(send);
-                let place: extern "C" fn(*const c_void, *const c_void) -> CGRect =
+                let frame: extern "C" fn(*const c_void, *const c_void) -> CGRect =
                     std::mem::transmute(send_for_place);
                 let app =
                     get(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
@@ -511,8 +516,8 @@ mod native {
                     let number = count(window, sel_registerName(c"windowNumber".as_ptr()));
                     let takes_it = is(window, sel_registerName(c"isVisible".as_ptr()))
                         && !is(window, sel_registerName(c"ignoresMouseEvents".as_ptr()))
-                        && place(window, sel_registerName(c"frame".as_ptr())).contains(&at);
-                    if takes_it || number == gets_it {
+                        && at.is_none_or(|at| frame(window, sel_registerName(c"frame".as_ptr())).contains(&at));
+                    if takes_it || (number > 0 && number == gets_it) {
                         found.push(number as i64);
                     }
                 }
@@ -551,9 +556,11 @@ mod native {
     }
 
     /// macOS spends a click on a window that is not in front on bringing it there, and the
-    /// button under it is not pressed. So the window comes forward before the click.
-    pub(crate) fn bring_forward((x, y): (f64, f64)) -> Result<()> {
-        let windows = windows();
+    /// button under it is not pressed. So the window comes forward before the click. `through`:
+    /// what this app has there lets the click through.
+    pub(crate) fn bring_forward((x, y): (f64, f64), through: bool) -> Result<()> {
+        let mut windows = windows();
+        windows.retain(|window| !through || window.pid != own());
         let Some(under) = clicked(&windows, own(), x, y) else { return Ok(()) };
         let app = app(under.pid);
         let window = element_at(&app, x, y).ok().flatten().and_then(|there| attribute(&there, "AXWindow"));

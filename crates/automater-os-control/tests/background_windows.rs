@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Background, and Drive in one app that the person picked, against the real windows of
-//! another program.
+//! Background, and Drive in one app that the person picked or on the whole screen without this
+//! very program, against the real windows of another one.
 //!
 //! These tests open windows and take the front, so they run on a test machine only:
 //! `cargo test -p automater-os-control --test background_windows -- --ignored --test-threads=1`
@@ -75,6 +75,8 @@ const BE_BUSY: u32 = WM_APP;
 const BE_USED: u32 = WM_APP + 1;
 /// Sent to the app under test: go away as soon as somebody asks what is in this window.
 const BE_SHY: u32 = WM_APP + 2;
+/// Sent to the app under test: let nobody take a picture of this window.
+const BE_SECRET: u32 = WM_APP + 3;
 
 // The colours of the app and of the window over it.
 const GREY: u32 = 0xd0d0d0;
@@ -168,6 +170,38 @@ $row = New-Object Row -Property @{ Content = 'Row' }
 $row.add_Click({ $window.Title += ' [Row]' })
 $roll = New-Object Roll -Property @{ Content = 'Roll' }
 $hang, $busy, $row, $roll | ForEach-Object { $null = $window.Content.Children.Add($_) }
+$null = $window.ShowDialog()
+";
+
+/// An app that has no frame of Windows, and tells it for each pixel how much of that can be seen.
+/// Some programs keep such a window over the whole screen with nothing in it, and this one does.
+const NO_FRAME: &str = "
+Add-Type -AssemblyName PresentationFramework
+$window, $nothing = 1..2 | ForEach-Object {
+    New-Object Windows.Window -Property @{ WindowStyle = 'None'; AllowsTransparency = $true; Left = 60; Top = 60 }
+}
+$window.Title = $env:AUTOMATER_BACKGROUND_TEST_APP
+$window.Background = 'Lime'
+$window.Width, $window.Height = 400, 300
+$own = Add-Type -Name Own -PassThru -MemberDefinition '
+    [DllImport(\"user32.dll\")] public static extern bool SetWindowDisplayAffinity(IntPtr window, uint how);'
+# The first click opens a small sign on the empty window, the second one keeps this app secret.
+$window.add_MouseLeftButtonDown({
+    if ($nothing.Content) {
+        $handle = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
+        $null = $own::SetWindowDisplayAffinity($handle, 1)
+    }
+    $nothing.Content = New-Object Windows.Shapes.Rectangle -Property @{
+        Fill = 'Red'; Width = 20; Height = 20; HorizontalAlignment = 'Left'; VerticalAlignment = 'Top'; Margin = '80,80,0,0'
+    }
+    $window.Title += ' [clicked]'
+})
+$nothing.Title = $env:AUTOMATER_BACKGROUND_TEST_APP + ' nothing'
+$nothing.Background = 'Transparent'
+$nothing.ShowActivated = $false
+$nothing.Left, $nothing.Top = 0, 0
+$nothing.Width, $nothing.Height = [Windows.SystemParameters]::PrimaryScreenWidth, [Windows.SystemParameters]::PrimaryScreenHeight
+$window.add_Loaded({ $nothing.Show() })
 $null = $window.ShowDialog()
 ";
 
@@ -301,6 +335,10 @@ unsafe extern "system" fn app_proc(window: HWND, message: u32, wide: WPARAM, lon
         }
         BE_SHY => {
             SHY.store(true, Ordering::SeqCst);
+            None
+        }
+        BE_SECRET => {
+            SetWindowDisplayAffinity(window, WINDOW_DISPLAY_AFFINITY(wide.0 as u32)).unwrap();
             None
         }
         WM_GETOBJECT if SHY.load(Ordering::SeqCst) => {
@@ -599,6 +637,20 @@ impl Stage {
         self.target = LocalDesktopTarget::new("local", self.driver());
         self.mode = ExecutionMode::Drive;
         self
+    }
+
+    /// Drive on the whole screen, by a program that leaves its own windows out. The one in front
+    /// belongs to it, as that of Mini does.
+    fn everywhere(mut self) -> Self {
+        self.target = LocalDesktopTarget::new("local", NativePlatformDriver::for_other_apps(self.seat.clone()));
+        self.mode = ExecutionMode::Drive;
+        self
+    }
+
+    /// The middle of a part of the app on the screen.
+    fn middle(&self, id: i32) -> (i32, i32) {
+        let place = place_of(self.part(id));
+        ((place.left + place.right) / 2, (place.top + place.bottom) / 2)
     }
 
     fn driver(&self) -> NativePlatformDriver {
@@ -1360,33 +1412,35 @@ fn a_step_goes_through_the_window_of_mini_itself() {
 #[test]
 #[ignore = "opens windows"]
 fn a_busy_app_gets_its_click_although_mini_opens_over_the_place() {
-    let stage = Stage::set().picked();
-    let save = stage.find("Save it").bounds.center();
-    let front = stage.front.0 as usize;
-    let mini_at = |left| {
-        let [x, y, w, h] = [left, 40, 300, 500].map(units);
-        unsafe { SetWindowPos(HWND(front as *mut _), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
-    };
-    let (one, many) = (vec![700], (0..60).map(|job| job * 7 % 25).collect::<Vec<_>>());
-    for (jobs, during) in [(&one, false), (&one, true), (&many, false)] {
-        mini_at(700);
-        for job in jobs {
-            unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(*job), LPARAM(0)) }.unwrap();
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        std::thread::scope(|scope| {
-            if during {
-                scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(200));
-                    mini_at(40);
-                });
+    for drive in [Stage::picked, Stage::everywhere] {
+        let stage = drive(Stage::set());
+        let save = stage.middle(SAVE);
+        let front = stage.front.0 as usize;
+        let mini_at = |left| {
+            let [x, y, w, h] = [left, 40, 300, 500].map(units);
+            unsafe { SetWindowPos(HWND(front as *mut _), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+        };
+        let (one, many) = (vec![700], (0..60).map(|job| job * 7 % 25).collect::<Vec<_>>());
+        for (jobs, during) in [(&one, false), (&one, true), (&many, false)] {
+            mini_at(700);
+            for job in jobs {
+                unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(*job), LPARAM(0)) }.unwrap();
             }
-            assert!(stage.execute(click(save)).ok);
-            mini_at(40);
-        });
-        std::thread::sleep(Duration::from_millis(1000));
-        let told = format!("{} jobs, Mini opened during the step: {during}", jobs.len());
-        assert_eq!(stage.noticed(), format!("[{SAVE}]"), "{told}");
+            std::thread::sleep(Duration::from_millis(50));
+            std::thread::scope(|scope| {
+                if during {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(200));
+                        mini_at(40);
+                    });
+                }
+                assert!(stage.execute(click(save)).ok);
+                mini_at(40);
+            });
+            std::thread::sleep(Duration::from_millis(1000));
+            let told = format!("{} jobs, Mini opened during the step: {during}", jobs.len());
+            assert_eq!(stage.noticed(), format!("[{SAVE}]"), "{told}");
+        }
     }
 }
 
@@ -1395,19 +1449,21 @@ fn a_busy_app_gets_its_click_although_mini_opens_over_the_place() {
 #[test]
 #[ignore = "opens windows"]
 fn a_click_reaches_the_app_although_mini_opens_right_before_it() {
-    let stage = Stage::set().picked();
-    let save = stage.find("Save it").bounds.center();
-    // Its bar is above the place or below it, and opens towards the middle of the screen.
-    for (bar, open) in [([40, 40, 700, 60], [40, 40, 700, 500]), ([40, 560, 700, 60], [40, 60, 700, 560])] {
-        let [x, y, w, h] = bar.map(units);
-        unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
-        *OPENS.lock().unwrap() = Some((stage.front.0 as usize, open.map(units)));
-        assert!(stage.execute(click(save)).ok);
-        assert_eq!(stage.noticed(), format!("[{SAVE}]"), "Mini opened from {bar:?} to {open:?}");
-        // After the step the person sees all of Mini and can use it.
-        let there = unsafe { GetAncestor(WindowFromPoint(POINT { x: save.0, y: save.1 }), GA_ROOT) };
-        assert_eq!(there, stage.front, "Mini did not open from {bar:?} to {open:?}");
-        until("the whole window of Mini", || unsafe { GetWindowRgnBox(stage.front, &mut RECT::default()) } == RGN_ERROR);
+    for drive in [Stage::picked, Stage::everywhere] {
+        let stage = drive(Stage::set());
+        let save = stage.middle(SAVE);
+        // Its bar is above the place or below it, and opens towards the middle of the screen.
+        for (bar, open) in [([40, 40, 700, 60], [40, 40, 700, 500]), ([40, 560, 700, 60], [40, 60, 700, 560])] {
+            let [x, y, w, h] = bar.map(units);
+            unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+            *OPENS.lock().unwrap() = Some((stage.front.0 as usize, open.map(units)));
+            assert!(stage.execute(click(save)).ok);
+            assert_eq!(stage.noticed(), format!("[{SAVE}]"), "Mini opened from {bar:?} to {open:?}");
+            // After the step the person sees all of Mini and can use it.
+            let there = unsafe { GetAncestor(WindowFromPoint(POINT { x: save.0, y: save.1 }), GA_ROOT) };
+            assert_eq!(there, stage.front, "Mini did not open from {bar:?} to {open:?}");
+            until("the whole window of Mini", || unsafe { GetWindowRgnBox(stage.front, &mut RECT::default()) } == RGN_ERROR);
+        }
     }
 }
 
@@ -1418,32 +1474,34 @@ fn a_click_reaches_the_app_although_mini_opens_right_before_it() {
 #[ignore = "opens windows"]
 fn every_step_goes_through_mini_and_leaves_it_whole_while_it_paints() {
     const STEPS: usize = 30;
-    let stage = Stage::set().picked();
-    let save = stage.find("Save it").bounds.center();
-    let [x, y, w, h] = [40, 40, 700, 500].map(units);
-    unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
-    PAINTS.store(true, Ordering::SeqCst);
-    let _ = unsafe { InvalidateRect(Some(stage.front), None, true) };
-    let as_before = || unsafe {
-        let mut frame = BOOL(0);
-        let size = size_of::<BOOL>() as u32;
-        DwmGetWindowAttribute(stage.front, DWMWA_NCRENDERING_ENABLED, &mut frame as *mut _ as *mut _, size).unwrap();
-        frame.as_bool() && GetWindowRgnBox(stage.front, &mut RECT::default()) == RGN_ERROR
-    };
-    for step in 1..=STEPS {
-        assert!(stage.seat.try_claim(now_ms(), true).unwrap());
-        stage.front_comes_back();
-        let there = block_on(stage.target.reach(&[save])).unwrap_or_else(|error| panic!("look {step}: {error}"));
-        let there = there.expect("an app is picked").unwrap();
-        let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
-        assert_eq!(meets, Some("Save it"), "look {step}: {there:#?}");
-        until("Mini to be whole after a look", as_before);
-        stage.front_comes_back();
-        assert!(stage.execute(click(save)).ok, "step {step}");
-        until("Mini to be whole after a step", as_before);
+    for drive in [Stage::picked, Stage::everywhere] {
+        let stage = drive(Stage::set());
+        let save = stage.middle(SAVE);
+        let [x, y, w, h] = [40, 40, 700, 500].map(units);
+        unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+        PAINTS.store(true, Ordering::SeqCst);
+        let _ = unsafe { InvalidateRect(Some(stage.front), None, true) };
+        let as_before = || unsafe {
+            let mut frame = BOOL(0);
+            let size = size_of::<BOOL>() as u32;
+            DwmGetWindowAttribute(stage.front, DWMWA_NCRENDERING_ENABLED, &mut frame as *mut _ as *mut _, size).unwrap();
+            frame.as_bool() && GetWindowRgnBox(stage.front, &mut RECT::default()) == RGN_ERROR
+        };
+        for step in 1..=STEPS {
+            assert!(stage.seat.try_claim(now_ms(), true).unwrap());
+            stage.front_comes_back();
+            let there = block_on(stage.target.reach(&[save])).unwrap_or_else(|error| panic!("look {step}: {error}"));
+            let there = there.expect("a look").unwrap();
+            let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
+            assert_eq!(meets, Some("Save it"), "look {step}: {there:#?}");
+            until("Mini to be whole after a look", as_before);
+            stage.front_comes_back();
+            assert!(stage.execute(click(save)).ok, "step {step}");
+            until("Mini to be whole after a step", as_before);
+        }
+        PAINTS.store(false, Ordering::SeqCst);
+        assert_eq!(stage.noticed(), format!("[{SAVE}]").repeat(STEPS));
     }
-    PAINTS.store(false, Ordering::SeqCst);
-    assert_eq!(stage.noticed(), format!("[{SAVE}]").repeat(STEPS));
 }
 
 /// Who asks Windows for the control at a place gets one of Mini if the shape of Mini cannot be read
@@ -1451,27 +1509,270 @@ fn every_step_goes_through_mini_and_leaves_it_whole_while_it_paints() {
 #[test]
 #[ignore = "opens windows"]
 fn a_look_through_mini_tells_about_the_app_and_never_about_mini() {
-    let stage = Stage::set().picked();
-    let save = stage.find("Save it").bounds.center();
-    let [x, y, w, h] = [40, 40, 700, 500].map(units);
-    unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
-    let (front, done) = (stage.front.0 as usize, AtomicBool::new(false));
-    let looks: Vec<_> = std::thread::scope(|scope| {
-        scope.spawn(|| unsafe {
-            let shape = CreateRectRgn(0, 0, 0, 0);
-            while !done.load(Ordering::SeqCst) {
-                GetWindowRgn(HWND(front as *mut _), shape);
-            }
+    for drive in [Stage::picked, Stage::everywhere] {
+        let stage = drive(Stage::set());
+        let save = stage.middle(SAVE);
+        let [x, y, w, h] = [40, 40, 700, 500].map(units);
+        unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+        let (front, done) = (stage.front.0 as usize, AtomicBool::new(false));
+        let looks: Vec<_> = std::thread::scope(|scope| {
+            scope.spawn(|| unsafe {
+                let shape = CreateRectRgn(0, 0, 0, 0);
+                while !done.load(Ordering::SeqCst) {
+                    GetWindowRgn(HWND(front as *mut _), shape);
+                }
+            });
+            let looks = (0..100).map(|_| block_on(stage.target.reach(&[save]))).collect();
+            done.store(true, Ordering::SeqCst);
+            looks
         });
-        let looks = (0..100).map(|_| block_on(stage.target.reach(&[save]))).collect();
-        done.store(true, Ordering::SeqCst);
-        looks
-    });
-    for (look, there) in looks.into_iter().enumerate() {
-        let there = there.unwrap().expect("an app is picked").unwrap();
-        let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
-        assert_eq!(meets, Some("Save it"), "look {look}: {there:#?}");
+        for (look, there) in looks.into_iter().enumerate() {
+            let there = there.unwrap().expect("a look").unwrap();
+            let meets = there.element_at(save.0, save.1).map(|el| el.label.as_str());
+            assert_eq!(meets, Some("Save it"), "look {look}: {there:#?}");
+        }
     }
+}
+
+/// On the whole screen any app may get a step, and only Mini itself is in the way: with what stays
+/// on top, and with its settings, which do not. It has the keyboard after an order was typed in it.
+#[test]
+#[ignore = "opens windows"]
+fn on_the_whole_screen_a_step_goes_through_every_window_of_mini() {
+    let stage = Stage::set().everywhere();
+    let (save, words) = (stage.middle(SAVE), place_of(stage.part(LONG)));
+    let gets = |(x, y)| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    let whole = || unsafe { GetWindowRgnBox(stage.front, &mut RECT::default()) } == RGN_ERROR;
+    let top = || stage.ask(LONG, windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE);
+    let [x, y, w, h] = [40, 40, 800, 500].map(units);
+    for above in [HWND_NOTOPMOST, HWND_TOPMOST] {
+        stage.front_comes_back();
+        unsafe { SetWindowPos(stage.front, Some(above), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+        assert_eq!(gets(save), stage.front, "Mini is not over the place");
+        assert!(stage.execute(click(save)).ok);
+        assert_eq!(stage.noticed(), format!("[{SAVE}]"));
+        until("the whole window of Mini", whole);
+        // "Scroll down" comes with the place of the pointer. That is on Mini and beside the app.
+        stage.front_comes_back();
+        unsafe { SetCursorPos(units(777), units(333)) }.unwrap();
+        let (x, y) = stage.target.pointer_position().unwrap().expect("a place");
+        let scroll = |dy| assert!(stage.execute(Command::Scroll { x, y, dx: 0, dy }).ok);
+        assert_eq!(top(), 0);
+        scroll(120);
+        until("the text to move", || top() > 0);
+        // Its undo names the same place, wherever on Mini the pointer is by now.
+        stage.front_comes_back();
+        unsafe { SetCursorPos(units(760), units(300)) }.unwrap();
+        stage.target.pointer_position().unwrap();
+        scroll(-120);
+        until("the text to move back", || top() == 0);
+        // From one place under Mini to another one.
+        stage.front_comes_back();
+        let row = words.top + 8;
+        assert!(stage.execute(Command::Drag { x1: words.left + 6, y1: row, x2: words.left + 60, y2: row }).ok);
+        until("the text to be marked", || {
+            let marked = stage.ask(LONG, windows::Win32::UI::Controls::EM_GETSEL) as u32;
+            marked >> 16 > marked & 0xffff
+        });
+        until("the whole window of Mini", whole);
+    }
+}
+
+/// "Click" comes with the place of the pointer. Who has that on Mini cannot see what lies under
+/// it. Mini can also open there only afterwards, and then what is under it was meant.
+#[test]
+#[ignore = "opens windows"]
+fn a_click_at_the_pointer_does_not_press_what_mini_hides() {
+    let stage = Stage::set().everywhere();
+    let save = stage.middle(SAVE);
+    let mini_at = |place: [i32; 4]| {
+        let [x, y, w, h] = place.map(units);
+        unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+    };
+    let (over, aside) = ([40, 40, 800, 500], [700, 40, 100, 500]);
+    let pointer = || stage.target.pointer_position().unwrap().expect("a place");
+    unsafe { SetCursorPos(save.0, save.1) }.unwrap();
+    mini_at(over);
+    let there = pointer();
+    let refused = block_on(stage.target.reach(&[there])).expect_err("a look under Mini").to_string();
+    assert_eq!(refused, automater_os_control::MINI_IN_THE_WAY);
+    assert_eq!(stage.refused(click(there)), automater_os_control::MINI_IN_THE_WAY);
+    mini_at(aside);
+    let there = pointer();
+    mini_at(over);
+    assert!(stage.execute(click(there)).ok);
+    // A step left the pointer there now, and not the person.
+    assert!(stage.execute(click(pointer())).ok);
+    assert_eq!(stage.noticed(), format!("[{SAVE}]").repeat(2));
+    // The person can move it to another place on Mini while a step still waits for a busy app.
+    let city = stage.middle(CITY);
+    unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(700), LPARAM(0)) }.unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            unsafe { SetCursorPos(city.0, city.1) }.unwrap();
+        });
+        assert!(stage.execute(click(save)).ok);
+    });
+    assert_eq!((pointer(), stage.noticed()), (city, format!("[{SAVE}]")));
+    assert_eq!(stage.refused(click(city)), automater_os_control::MINI_IN_THE_WAY);
+}
+
+/// An order that was typed in Mini is about the app that was in use before.
+#[test]
+#[ignore = "opens windows"]
+fn on_the_whole_screen_mini_itself_is_in_no_list_and_no_look() {
+    let stage = Stage::set().everywhere();
+    assert_eq!(unsafe { GetForegroundWindow() }, stage.front);
+    let tree = stage.read();
+    assert_eq!(tree.target_app, Some(unsafe { text_of(stage.app) }));
+    let field = place_of(stage.front_field);
+    let own = tree.elements.iter().find(|el| (el.bounds.x, el.bounds.y) == (field.left, field.top));
+    assert_eq!((own, tree.elements.is_empty()), (None, false), "this field is in Mini");
+    // The window of Mini lies over this field.
+    let city = stage.middle(CITY);
+    let there = block_on(stage.target.reach(&[city])).unwrap().expect("a look").unwrap();
+    assert_eq!(there.element_at(city.0, city.1).map(|el| el.label.as_str()), Some("City"), "{there:#?}");
+    assert_eq!(unsafe { GetForegroundWindow() }, stage.front, "a look brings nothing to the front");
+    let gets_a_click = unsafe { GetAncestor(WindowFromPoint(POINT { x: city.0, y: city.1 }), GA_ROOT) };
+    assert_eq!(gets_a_click, stage.front, "the person can use all of Mini again");
+    assert_eq!(stage.noticed(), "", "nothing was pressed");
+}
+
+const WHOLE: CaptureScope = CaptureScope::WholeDisplay { display_index: 0 };
+const OTHERS: CaptureScope = CaptureScope::OtherApps { display_index: 0 };
+
+/// The model has to see what its click will reach, and that lies under Mini.
+#[test]
+#[ignore = "opens windows"]
+fn the_picture_of_the_whole_screen_can_leave_out_mini_itself() {
+    let stage = Stage::set().everywhere();
+    // Another program lies over a part of the app, and Mini over both and over the desktop.
+    let [left, top, right, bottom] = [330, 100, 560, 300].map(units);
+    let stranger = Stranger::over(RECT { left, top, right, bottom });
+    let as_it_is = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(stranger.1, Some(HWND_NOTOPMOST), 0, 0, 0, 0, as_it_is) }.unwrap();
+    let picture = |scope: &CaptureScope| {
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let picture = block_on(NativePlatformDriver::for_other_apps(stage.seat.clone()).capture_raw(scope));
+        println!("a picture of {scope:?} in {:?}", started.elapsed());
+        picture.unwrap().expect("a picture")
+    };
+    let mini_at = |[x, y, w, h]: [i32; 4]| {
+        unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+        place_of(stage.front)
+    };
+    mini_at([-5000, 0, 100, 100]);
+    let without = picture(&WHOLE);
+    let mini = mini_at([200, 80, 600, 500].map(units));
+    let (whole, others) = (picture(&WHOLE), picture(&OTHERS));
+    let inside = |x: i32, y: i32| (mini.left..mini.right).contains(&x) && (mini.top..mini.bottom).contains(&y);
+    let far = |one: u32, other: u32| {
+        one.to_be_bytes().into_iter().zip(other.to_be_bytes()).any(|(one, other)| one.abs_diff(other) > 48)
+    };
+    let (mut all, mut wrong, mut pink, mut hidden) = (0, 0, 0, 0);
+    let (right, bottom) = (whole.width as f32 * whole.scale, whole.height as f32 * whole.scale);
+    for (y, x) in (0..bottom as i32).step_by(3).flat_map(|y| (0..right as i32).step_by(3).map(move |x| (y, x))) {
+        let there = colour(&others, x, y);
+        pink += i32::from(there == PINK);
+        hidden += i32::from(colour(&whole, x, y) == PINK);
+        if inside(x, y) {
+            all += 1;
+            wrong += i32::from(far(there, colour(&without, x, y)));
+        }
+    }
+    println!("{wrong} of {all} pixels under Mini are not as they are without it");
+    assert_eq!(pink, 0, "Mini is in the picture");
+    assert!(hidden > all / 2, "Mini is not in the other picture: {hidden} of {all}");
+    assert!(wrong * 20 < all, "{wrong} of {all} pixels under Mini are wrong");
+    // Beside Mini it is the screen as it is.
+    let app = place_of(stage.app);
+    for y in (app.top..app.bottom).step_by(3) {
+        assert_eq!(colour(&others, app.left + 20, y), colour(&whole, app.left + 20, y), "beside Mini at {y}");
+    }
+    assert_eq!(unsafe { GetForegroundWindow() }, stage.front, "a picture brings nothing to the front");
+    // What another app does not let anybody have stays black under Mini as well.
+    let (x, y) = (units(445), units(200));
+    assert_ne!(colour(&others, x, y), 0, "the other program is not in the picture");
+    for how in [WDA_MONITOR, WDA_EXCLUDEFROMCAPTURE] {
+        unsafe { SendMessageW(stranger.1, BE_SECRET, Some(WPARAM(how.0 as usize)), None) };
+        assert_eq!(colour(&picture(&OTHERS), x, y), 0, "a secret window is in the picture: {how:?}");
+    }
+    // A list that opens in the page of Mini is a window of another program, and belongs to Mini.
+    unsafe {
+        SetWindowLongPtrW(stranger.1, GWL_STYLE, GetWindowLongPtrW(stranger.1, GWL_STYLE) | WS_POPUP.0 as isize);
+        SetWindowLongPtrW(stranger.1, GWLP_HWNDPARENT, stage.front.0 as isize);
+        assert_eq!(GetAncestor(stranger.1, GA_ROOTOWNER), stage.front);
+    }
+    assert_eq!(colour(&picture(&OTHERS), x, y), 0xffffff, "under it is an empty field of the app");
+}
+
+/// Such an app takes clicks like any other one, so the model has to see it.
+#[test]
+#[ignore = "opens windows"]
+fn an_app_without_a_frame_is_in_the_picture_under_mini() {
+    let stage = Stage::script(NO_FRAME).everywhere();
+    let place = place_of(stage.app);
+    let middle = ((place.left + place.right) / 2, (place.top + place.bottom) / 2);
+    let [x, y, w, h] = [40, 40, 700, 500].map(units);
+    unsafe { SetWindowPos(stage.front, None, x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+    let (name, mut nothing) = (HSTRING::from(format!("{} nothing", unsafe { text_of(stage.app) })), HWND::default());
+    until("the empty window", || {
+        nothing = unsafe { FindWindowW(None, &name) }.unwrap_or_default();
+        unsafe { IsWindowVisible(nothing) }.as_bool()
+    });
+    assert!(place_of(nothing).right >= x + w, "it covers Mini and the app: {:?}", place_of(nothing));
+    let driver = NativePlatformDriver::for_other_apps(stage.seat.clone());
+    let top = |window: HWND, order: HWND| {
+        let as_it_is = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(window, Some(order), 0, 0, 0, 0, as_it_is) }.unwrap();
+    };
+    let shows = || {
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let picture = block_on(driver.capture_raw(&OTHERS)).unwrap().expect("a picture");
+        println!("a picture with an empty window in {:?}", started.elapsed());
+        colour(&picture, middle.0, middle.1)
+    };
+    for (on_top, what) in [(stage.front, "Mini"), (nothing, "the empty window")] {
+        top(on_top, HWND_TOPMOST);
+        assert_eq!(shows(), 0x00ff00, "on top is {what}");
+    }
+    let click_it = |times: usize| {
+        assert!(stage.execute(click(middle)).ok);
+        until("the click", || unsafe { text_of(stage.app) }.ends_with(&" [clicked]".repeat(times)));
+    };
+    click_it(1);
+    // What the empty window shows now lies under another program, so nobody sees it.
+    top(nothing, HWND_NOTOPMOST);
+    let _other = Stranger::over(RECT { right: place.left + units(80), bottom: place.top + units(80), ..place });
+    top(stage.front, HWND_TOPMOST);
+    assert_eq!(shows(), 0x00ff00, "the sign is hidden");
+    click_it(2);
+    assert_eq!(shows(), 0, "the app is secret, and nobody sees what lies behind it");
+}
+
+/// An app that is busy or hangs draws nothing, and the person works in another one.
+#[test]
+#[ignore = "opens windows"]
+fn an_app_that_hangs_under_mini_does_not_hold_up_the_picture() {
+    let stage = Stage::set().everywhere();
+    let [x, y, w, h] = [80, 80, 500, 400].map(units);
+    unsafe { SetWindowPos(stage.front, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }.unwrap();
+    let place = place_of(stage.app);
+    let _other = Stranger::in_use(RECT { left: place.right, right: place.right + 200, ..place });
+    unsafe { PostMessageW(Some(stage.app), BE_BUSY, WPARAM(4000), LPARAM(0)) }.unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    let driver = NativePlatformDriver::for_other_apps(stage.seat.clone());
+    let picture = block_on(driver.capture_raw(&OTHERS)).unwrap().expect("a picture");
+    let took = started.elapsed();
+    println!("a picture with an app that hangs in {took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let (x, y) = stage.middle(CITY);
+    assert_eq!(colour(&picture, x, y), 0, "nobody knows what is there");
 }
 
 /// Windows lets a program take the front only when the last input came from it. The person may

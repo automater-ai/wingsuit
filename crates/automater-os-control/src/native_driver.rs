@@ -25,11 +25,13 @@ use std::{
 
 #[cfg(any(windows, target_os = "linux"))]
 use crate::held::{Held, Turn};
+#[cfg(not(target_os = "linux"))]
+use crate::picked_app;
 #[cfg(target_os = "linux")]
 use crate::platforms::is_all_black_rgba;
 use crate::{
     driver::{PlatformDriver, RawFrame},
-    picked_app::{PickedApp, Way},
+    picked_app::{OtherApps, PickedApp, Way},
     platforms::{HostOs, PermissionReadiness, ReadinessReport},
     privacy::ProcessIdentity,
 };
@@ -123,7 +125,7 @@ fn dispatch_platform_input(command: &Command, stops: usize, way: Option<&mut Way
     Ok(done)
 }
 
-fn pointer() -> Result<Option<(i32, i32)>> {
+pub(crate) fn pointer() -> Result<Option<(i32, i32)>> {
     #[cfg(windows)]
     {
         use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
@@ -340,6 +342,7 @@ pub struct NativePlatformDriver {
     #[cfg(windows)]
     background: Option<Arc<crate::background::Background>>,
     app: Option<Arc<PickedApp>>,
+    others: Option<Arc<OtherApps>>,
     // Capture-only clients (e.g. live frame refresh) have no input authority.
     seat: Option<Arc<WingsuitSeatArbiter>>,
 }
@@ -351,6 +354,12 @@ impl NativePlatformDriver {
 
     pub fn for_seat(seat: Arc<WingsuitSeatArbiter>) -> Self {
         Self { seat: Some(seat), ..Self::default() }
+    }
+
+    /// The whole screen without this very program: no step ends up in one of its windows, and
+    /// they are in no list. `CaptureScope::OtherApps` is the picture that goes with it.
+    pub fn for_other_apps(seat: Arc<WingsuitSeatArbiter>) -> Self {
+        Self { others: Some(Arc::default()), ..Self::for_seat(seat) }
     }
 
     /// Acts on the controls of one app and never sends mouse or keyboard input.
@@ -387,27 +396,38 @@ impl NativePlatformDriver {
 
     /// Sends a step from a thread of its own: an app can take seconds to come to the front.
     async fn input(&self, command: Command, stops: usize) -> Result<String> {
-        let (seat, app) = (self.seat.clone(), self.app.clone());
-        automater_std::runtime::spawn_blocking(move || Self::send(seat.as_deref(), app.as_deref(), &command, stops))
-            .await
-            .context("input dispatch join failed")?
+        let (seat, app, others) = (self.seat.clone(), self.app.clone(), self.others.clone());
+        automater_std::runtime::spawn_blocking(move || {
+            Self::send(seat.as_deref(), app.as_deref(), others.as_deref(), &command, stops)
+        })
+        .await
+        .context("input dispatch join failed")?
     }
 
     fn send(
         seat: Option<&WingsuitSeatArbiter>,
         app: Option<&PickedApp>,
+        others: Option<&OtherApps>,
         command: &Command,
         stops: usize,
     ) -> Result<String> {
         let types = matches!(command, Command::Type { .. } | Command::Press { .. } | Command::HoldKey { .. });
         let behind = if app.is_none() && types { PickedApp::behind() } else { None };
-        let Some(app) = app.or(behind.as_ref()) else {
-            Self::require_owner(seat)?;
-            return dispatch_platform_input(command, stops, None);
+        // To let go is right wherever that is.
+        let others = others.filter(|_| !types && !matches!(command, Command::ReleaseKey { .. } | Command::ReleaseMouse));
+        let (command, mut way) = match (app.or(behind.as_ref()), others) {
+            (Some(app), _) => Self::in_control(seat, || app.aim(command, stops))?,
+            (None, Some(others)) => Self::in_control(seat, || others.aim(command, stops))?,
+            (None, None) => {
+                Self::require_owner(seat)?;
+                return dispatch_platform_input(command, stops, None);
+            }
         };
-        let (command, mut way) = Self::in_control(seat, || app.aim(command, stops))?;
         let done = dispatch_platform_input(&command, stops, Some(&mut way))?;
         way.wait();
+        if let Some(others) = others {
+            others.moved(&way);
+        }
         Ok(done)
     }
 
@@ -467,7 +487,7 @@ impl PlatformDriver for NativePlatformDriver {
         if self.window.is_some() {
             return Ok(None);
         }
-        pointer()
+        self.others.as_ref().map_or_else(pointer, |others| others.pointer())
     }
 
     fn capture_raw<'a>(&'a self, scope: &'a CaptureScope) -> BoxFuture<'a, Result<Option<RawFrame>>> {
@@ -516,10 +536,10 @@ impl PlatformDriver for NativePlatformDriver {
                     .await
                     .context("background accessibility worker join failed");
             }
-            let app = self.app.clone();
+            let (app, others) = (self.app.clone(), self.others.is_some());
             let tree = automater_std::runtime::spawn_blocking(move || match app {
                 Some(app) => app.read(),
-                None => read_platform_tree(),
+                None => read_platform_tree(others),
             })
             .await
             .context("a11y tree worker join failed")??;
@@ -541,8 +561,15 @@ impl PlatformDriver for NativePlatformDriver {
                 return Ok(background.shown());
             }
             let (app, places) = (self.app.clone(), places.to_vec());
+            #[cfg(windows)]
+            let others = self.others.is_some();
             automater_std::runtime::spawn_blocking(move || match app {
                 Some(app) => app.look(&places),
+                // Under Mini, and behind it, only the list tells.
+                #[cfg(windows)]
+                None if others && (picked_app::mini_has(&places) || places.is_empty() && picked_app::mini_has_keyboard()) => {
+                    read_platform_tree(true)
+                }
                 #[cfg(windows)]
                 None => win::look(&places, None),
                 #[cfg(target_os = "macos")]
@@ -564,10 +591,18 @@ impl PlatformDriver for NativePlatformDriver {
                 return Ok(None);
             }
             let (seat, picked, places) = (self.seat.clone(), self.app.clone(), places.to_vec());
+            let others = self.others.clone().filter(|_| !places.is_empty());
             automater_std::runtime::spawn_blocking(move || {
                 let behind = if picked.is_none() && places.is_empty() { PickedApp::behind() } else { None };
-                let Some(app) = picked.as_deref().or(behind.as_ref()) else { return Ok(None) };
-                Self::in_control(seat.as_deref(), || app.reach(&places, stops)).map(Some)
+                let reach = || match (picked.as_deref().or(behind.as_ref()), &others) {
+                    (Some(app), _) => app.reach(&places, stops).map(Some),
+                    (None, Some(others)) => others.reach(&places, stops).map(Some),
+                    (None, None) => Ok(None),
+                };
+                if picked.is_none() && behind.is_none() && others.is_none() {
+                    return Ok(None);
+                }
+                Self::in_control(seat.as_deref(), reach)
             })
             .await
             .context("app reach worker join failed")?
@@ -788,41 +823,33 @@ fn launch_target_url_or_app(target: &str) -> Result<()> {
 // ============================================================================
 // Linux (X11 x11rb + XTEST + xdotool + grim/import fallback)
 // ============================================================================
+/// This program is black in every picture, so `OtherApps` needs nothing more here.
 #[cfg(target_os = "linux")]
 fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
-    // 1. Primary: pure-Rust X11 GetImage (fast, zero subprocesses).
-    if let Ok(frame) = linux_capture_x11() {
-        if !is_all_black_rgba(&frame.rgba, frame.width, frame.height) {
-            return Ok(Some(frame));
-        }
+    let grim = std::env::var_os("WAYLAND_DISPLAY").is_some() && tool_exists("grim");
+    // 1. Primary: pure-Rust X11 GetImage (fast, zero subprocesses), or ImageMagick (`import`).
+    let shown = crate::linux_tree::picture(None, || match linux_capture_x11() {
+        Ok(frame) if !is_all_black_rgba(&frame.rgba, frame.width, frame.height) => Ok(Some(frame)),
+        _ if !grim && tool_exists("import") => linux_capture_tool("import", &["-window", "root", "png:-"]),
+        _ => Ok(None),
+    })?;
+    // 2. Wayland (`grim`). Nobody can tell where its windows are and where they show a password,
+    // so this picture stays uncertain.
+    if shown.is_none() && grim {
+        return linux_capture_tool("grim", &["-t", "png", "-"]);
     }
-    // 2. Wayland fallback (`grim`) or ImageMagick fallback (`import`).
-    let png_out = if std::env::var_os("WAYLAND_DISPLAY").is_some() && tool_exists("grim") {
-        ProcessCommand::new("grim").args(["-t", "png", "-"]).output().ok()
-    } else if tool_exists("import") {
-        ProcessCommand::new("import")
-            .args(["-window", "root", "png:-"])
-            .output()
-            .ok()
-    } else {
-        None
-    };
+    Ok(shown)
+}
+
+/// The picture that another program takes.
+#[cfg(target_os = "linux")]
+fn linux_capture_tool(program: &str, args: &[&str]) -> Result<Option<RawFrame>> {
+    let png_out = ProcessCommand::new(program).args(args).output().ok();
 
     if let Some(output) = png_out {
         if output.status.success() && !output.stdout.is_empty() {
             let (rgba, width, height) = decode_png_to_rgba(&output.stdout)?;
             let process = linux_active_window_pid().and_then(read_linux_process_identity);
-            let (sensitive_rects, password_detection_uncertain) = match crate::linux_tree::read(None) {
-                Ok(tree) => (
-                    tree.elements
-                        .into_iter()
-                        .filter(|e| e.sensitive)
-                        .map(|e| e.bounds)
-                        .collect(),
-                    false,
-                ),
-                Err(_) => (Vec::new(), true),
-            };
             return Ok(Some(RawFrame {
                 width,
                 height,
@@ -830,14 +857,15 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
                 captured_ms: now_ms(),
                 process,
                 rgba,
-                sensitive_rects,
-                password_detection_uncertain,
+                sensitive_rects: Vec::new(),
+                password_detection_uncertain: true,
             }));
         }
     }
     Ok(None)
 }
 
+/// The screen as it is. Whoever takes it has to find out where it shows a password.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
     use x11rb::connection::Connection;
@@ -889,17 +917,6 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
     }
 
     let process = linux_active_window_pid_on(&conn, root).and_then(read_linux_process_identity);
-    let (sensitive_rects, password_detection_uncertain) = match crate::linux_tree::read(None) {
-        Ok(tree) => (
-            tree.elements
-                .into_iter()
-                .filter(|e| e.sensitive)
-                .map(|e| e.bounds)
-                .collect(),
-            false,
-        ),
-        Err(_) => (Vec::new(), true),
-    };
     Ok(RawFrame {
         width: w,
         height: h,
@@ -907,8 +924,8 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
         captured_ms: now_ms(),
         process,
         rgba,
-        sensitive_rects,
-        password_detection_uncertain,
+        sensitive_rects: Vec::new(),
+        password_detection_uncertain: true,
     })
 }
 
@@ -979,8 +996,9 @@ pub(crate) fn linux_window_title<C: x11rb::connection::Connection>(
     None
 }
 
+/// The list leaves this program out anyway.
 #[cfg(target_os = "linux")]
-fn read_platform_tree() -> Result<SemanticTree> {
+fn read_platform_tree(_others: bool) -> Result<SemanticTree> {
     crate::linux_tree::read(None)
 }
 
@@ -1496,8 +1514,16 @@ pub(crate) mod win {
         }
     }
 
-    /// The screen as it is, or only what one app shows on it.
-    pub(crate) fn capture_screen(app: Option<&PickedApp>) -> Result<Option<RawFrame>> {
+    /// What a picture of the screen shows.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Shown<'a> {
+        All,
+        /// All but the windows of this very program.
+        OtherApps,
+        One(&'a PickedApp),
+    }
+
+    pub(crate) fn capture_screen(shown: Shown) -> Result<Option<RawFrame>> {
         unsafe {
             let full_w = GetSystemMetrics(SM_CXSCREEN);
             let full_h = GetSystemMetrics(SM_CYSCREEN);
@@ -1521,7 +1547,7 @@ pub(crate) mod win {
             let hbm = CreateCompatibleBitmap(hdc_screen, dst_w, dst_h);
             let old = SelectObject(hdc_mem, hbm.into());
             let mut shows = true;
-            let blt_ok = if let Some(app) = app {
+            let blt_ok = if let Shown::One(app) = shown {
                 let empty = PatBlt(hdc_mem, 0, 0, dst_w, dst_h, BLACKNESS).as_bool();
                 shows = app.paint(hdc_mem, scale);
                 empty
@@ -1544,6 +1570,10 @@ pub(crate) mod win {
                 )
                 .as_bool()
             };
+
+            if let Shown::OtherApps = shown {
+                picked_app::paint_under_mini(hdc_mem, scale);
+            }
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1587,8 +1617,13 @@ pub(crate) mod win {
                 px[3] = 255;
             }
 
+            let read = match shown {
+                Shown::All => read_tree(false),
+                Shown::OtherApps => read_tree(true),
+                Shown::One(app) => app.read(),
+            };
             let (sensitive_rects, password_detection_uncertain) =
-                match app.map_or_else(read_tree, PickedApp::read) {
+                match read {
                     Ok(t) => (
                         t.elements
                             .into_iter()
@@ -1605,9 +1640,10 @@ pub(crate) mod win {
                     Err(_) => (Vec::new(), true),
                 };
             // Asked last: once an app is gone, nobody can tell where it showed a password.
-            let process = match app {
-                Some(app) => app.process(),
-                None => process_of(GetForegroundWindow()),
+            let process = match shown {
+                Shown::All => process_of(GetForegroundWindow()),
+                Shown::OtherApps => process_of(picked_app::window_in_use()),
+                Shown::One(app) => app.process(),
             };
 
             Ok(Some(RawFrame {
@@ -1743,22 +1779,27 @@ pub(crate) mod win {
         out
     }
 
-    /// The visible top-level windows of this program, or of all others.
-    pub(crate) fn windows_of(this: bool) -> Vec<u64> {
+    /// The visible top-level windows, the top one first, and whether they are of this program.
+    pub(crate) fn windows() -> Vec<(u64, bool)> {
         unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
             let mut process = 0;
             unsafe {
-                let (windows, this) = &mut *(list.0 as *mut (Vec<u64>, bool));
                 GetWindowThreadProcessId(window, Some(&mut process));
-                if (process == std::process::id()) == *this && IsWindowVisible(window).as_bool() {
-                    windows.push(window.0 as usize as u64);
+                if IsWindowVisible(window).as_bool() {
+                    let found = &mut *(list.0 as *mut Vec<(u64, bool)>);
+                    found.push((window.0 as usize as u64, process == std::process::id()));
                 }
             }
             true.into()
         }
-        let mut found = (Vec::new(), this);
+        let mut found = Vec::new();
         let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
-        found.0
+        found
+    }
+
+    /// Those of this program, or of all others.
+    pub(crate) fn windows_of(this: bool) -> Vec<u64> {
+        windows().into_iter().filter(|(_, own)| *own == this).map(|(window, _)| window).collect()
     }
 
     pub(crate) fn window_class(window: HWND) -> String {
@@ -1801,8 +1842,9 @@ pub(crate) mod win {
 
     /// The controls at these places and the one that has the keyboard, in the windows with these
     /// titles. The list of a window leaves out many of them: it ends early, and an open menu is a
-    /// window of its own. Without a place that list comes along. An error: the app does not tell.
-    pub(crate) fn look(places: &[(i32, i32)], app: Option<&PickedApp>) -> Result<SemanticTree> {
+    /// window of its own. Without a place that list comes along. `counts`: whether a window may
+    /// answer for a place. An error: the app does not tell.
+    pub(crate) fn look(places: &[(i32, i32)], counts: Option<&dyn Fn(HWND) -> bool>) -> Result<SemanticTree> {
         const MOST_MS: u32 = 1_000;
         const PAGE_MS: u128 = 100;
         let uia = automation().context("Windows does not tell what is on the screen")?;
@@ -1853,13 +1895,13 @@ pub(crate) mod win {
         };
         // Windows overlooks the hole in a window of Mini now and then, for one while that paints.
         let in_the_app = |found: &windows::core::Result<IUIAutomationElement>| {
-            let (Some(app), Ok(el)) = (app, found) else { return true };
+            let (Some(counts), Ok(el)) = (counts, found) else { return true };
             // Climbing there step by step takes 100 ms in a deep page.
             let window = || unsafe {
                 let windowless = uia.CreatePropertyCondition(UIA_NativeWindowHandlePropertyId, &VARIANT::from(0))?;
                 uia.CreateTreeWalker(&uia.CreateNotCondition(&windowless)?)?.NormalizeElement(el)?.CurrentNativeWindowHandle()
             };
-            window().map_or(true, |window| app.owns(window))
+            window().map_or(true, counts)
         };
         let mut tree = SemanticTree::default();
         let mut windows = Vec::new();
@@ -1898,7 +1940,7 @@ pub(crate) mod win {
                     entry = told(unsafe { walker.GetNextSiblingElement(&el) })?;
                 }
             }
-            tree.elements.extend(read_tree()?.elements);
+            tree.elements.extend(read_tree(false)?.elements);
             in_time()?;
             windows.push(unsafe { GetForegroundWindow() });
         } else {
@@ -1912,8 +1954,10 @@ pub(crate) mod win {
         Ok(tree)
     }
 
-    pub(super) fn read_tree() -> Result<SemanticTree> {
-        read_window_tree(unsafe { GetForegroundWindow() })
+    /// The controls of the window in front. `others`: while that is one of this very program, of
+    /// the app that was in use before.
+    pub(super) fn read_tree(others: bool) -> Result<SemanticTree> {
+        read_window_tree(if others { picked_app::window_in_use() } else { unsafe { GetForegroundWindow() } })
     }
 
     fn read_window_tree(fg: HWND) -> Result<SemanticTree> {
@@ -2225,13 +2269,16 @@ pub(crate) mod win {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
-    win::capture_screen(None)
+fn capture_platform_frame(scope: &CaptureScope) -> Result<Option<RawFrame>> {
+    win::capture_screen(match scope {
+        CaptureScope::OtherApps { .. } => win::Shown::OtherApps,
+        _ => win::Shown::All,
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn read_platform_tree() -> Result<SemanticTree> {
-    win::read_tree()
+fn read_platform_tree(others: bool) -> Result<SemanticTree> {
+    win::read_tree(others)
 }
 
 // ============================================================================
@@ -2247,7 +2294,7 @@ fn mac_open(target: &str) -> Vec<&str> {
 }
 
 #[cfg(target_os = "macos")]
-fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
+fn capture_platform_frame(scope: &CaptureScope) -> Result<Option<RawFrame>> {
     struct TempFileGuard(std::path::PathBuf);
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
@@ -2266,8 +2313,11 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
     }
     let bytes = std::fs::read(&tmp.0)?;
     drop(tmp);
-    let (rgba, width, height) = decode_png_to_rgba(&bytes)?;
-    let (sensitive_rects, password_detection_uncertain) = match read_platform_tree() {
+    let (mut rgba, width, height) = decode_png_to_rgba(&bytes)?;
+    if let CaptureScope::OtherApps { .. } = scope {
+        picked_app::paint_under_mini(&mut rgba, width as usize, height as usize);
+    }
+    let (sensitive_rects, password_detection_uncertain) = match read_platform_tree(true) {
         Ok(tree) => (
             tree.elements
                 .into_iter()
@@ -2290,8 +2340,9 @@ fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
     }))
 }
 
+/// The list leaves this program out anyway.
 #[cfg(target_os = "macos")]
-fn read_platform_tree() -> Result<SemanticTree> {
+fn read_platform_tree(_others: bool) -> Result<SemanticTree> {
     crate::mac_tree::read(None)
 }
 

@@ -415,7 +415,7 @@ mod native {
         HELD.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `way` is the one to the picked app, if there is one.
+    /// `way` is the one past the windows of this very app, if there is one.
     pub(crate) fn dispatch(command: &Command, way: Option<&mut Way>) -> Result<String> {
         let stops = STOPS.load(SeqCst);
         let go_on = || {
@@ -442,7 +442,7 @@ mod native {
             _ => None,
         });
         if let Some(at) = press {
-            crate::mac_tree::bring_forward(at)?;
+            crate::mac_tree::bring_forward(at, way.is_some())?;
         }
         let types = needs_keyboard(&events);
         if types {

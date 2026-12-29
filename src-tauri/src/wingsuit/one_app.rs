@@ -822,7 +822,7 @@ mod tests {
                 assert_eq!(stage.ws.picked_app().unwrap().unwrap().pid, app.process_id);
             }
             stage.ws.set_mode(Drive).unwrap();
-            assert!(matches!(stage.ws.view(), Some((CaptureScope::WholeDisplay { .. }, None))));
+            assert!(matches!(stage.ws.view(), Some((CaptureScope::OtherApps { .. }, None))));
             assert_eq!(stage.ws.picked_app(), Ok(None));
         }
     }

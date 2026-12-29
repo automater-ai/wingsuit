@@ -1459,7 +1459,7 @@ mod tests {
 
     #[test]
     fn server_handshake_rejects_invalid_upgrade_headers_and_key_length() {
-        let valid_key = "dGhlIHNhbXBsZSBub25jZQ=="; // 16 bytes decoded
+        let valid_key = "dGhlIHNhbXBsZSBub25jZQ=="; // 16 bytes decoded (RFC 6455 test vector) // gitleaks:allow
 
         // Valid request succeeds (case-insensitive headers + multi-token Connection)
         let ok_req = format!(
@@ -1684,7 +1684,7 @@ mod tests {
 
     #[test]
     fn rfc6455_strict_handshake_framing_close_codes_and_control_limits() {
-        let valid_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let valid_key = "dGhlIHNhbXBsZSBub25jZQ=="; // RFC 6455 test vector // gitleaks:allow
         let accept = compute_accept_key(valid_key);
 
         // 1. HTTP/1.0 rejected on both client and server handshakes
@@ -1803,7 +1803,7 @@ mod tests {
 
     #[test]
     fn p1_14_rejects_websocket_extensions_in_client_offer_and_server_response() {
-        let valid_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let valid_key = "dGhlIHNhbXBsZSBub25jZQ=="; // RFC 6455 test vector // gitleaks:allow
         let accept = compute_accept_key(valid_key);
 
         // Caller offering Sec-WebSocket-Extensions must be rejected before handshake.

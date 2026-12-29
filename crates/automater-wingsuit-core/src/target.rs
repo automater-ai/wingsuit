@@ -81,6 +81,8 @@ pub struct TargetCapabilities {
 #[json(tag = "scope", rename_all = "kebab-case")]
 pub enum CaptureScope {
     WholeDisplay { display_index: u32 },
+    /// The same as if this very program had no window there: what a click can reach.
+    OtherApps { display_index: u32 },
     PrivateApp { pid: u32, start_time_ns: u64, app_name: String },
     CloudGuest { computer_id: String },
     SurfaceSpace { space_id: String },

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Drive in one app that the person picked, on X11. The tests run on a hidden screen of their
-//! own (Xvfb), never on the person's. Without Xvfb and xdotool they are skipped.
+//! Drive in one app that the person picked, and on the whole screen without this program, on
+//! X11. The tests run on a hidden screen of their own (Xvfb), never on the person's. Without
+//! Xvfb and xdotool they are skipped.
 #![cfg(target_os = "linux")]
 
 use automater_os_control::{
-    process_identity, LocalDesktopTarget, NativePlatformDriver, PlatformDriver, RawFrame, APP_OUT_OF_REACH,
+    blackout_rgba_rects, is_all_black_rgba, process_identity, LocalDesktopTarget, NativePlatformDriver, PlatformDriver,
+    RawFrame, APP_OUT_OF_REACH, MINI_IN_THE_WAY,
 };
 use automater_std::runtime::block_on;
 use automater_wingsuit_core::{
@@ -219,10 +221,16 @@ impl Stage {
     fn picture(&self) -> Option<RawFrame> {
         let start_time_ns = process_identity(self.app.pid).unwrap().start_time_ns;
         let scope = CaptureScope::PrivateApp { pid: self.app.pid, start_time_ns, app_name: "app".into() };
-        // The way an order asks for it.
-        let sent = block_on(self.target.capture_latest_frame(&scope)).unwrap();
         let raw = block_on(Self::driver(&self.seat, self.window, self.app.pid).capture_raw(&scope)).unwrap();
+        // The way an order asks for it. This app does not tell where its password fields are, so
+        // nothing of it can be seen in what goes out.
+        let sent = block_on(self.target.capture_latest_frame(&scope)).unwrap();
         assert_eq!(sent.is_some(), raw.is_some());
+        if let Some(raw) = &raw {
+            let mut sent = raw.rgba.clone();
+            blackout_rgba_rects(&mut sent, raw.width, raw.height, &raw.sensitive_rects);
+            assert!(!raw.password_detection_uncertain && is_all_black_rgba(&sent, raw.width, raw.height));
+        }
         raw
     }
 
@@ -491,4 +499,80 @@ fn a_step_that_another_app_would_get_is_not_sent() {
     nothing_sent(&stage, click(120, 130));
     nothing_sent(&stage, Command::Type { text: "a".into() });
     assert_eq!(block_on(stage.target.query_semantic_tree()).unwrap().target_app, None);
+}
+
+/// Drive on the whole screen, with a window of the program that sends the steps over the app.
+fn with_mini_over_the_app(stage: &Stage) -> (App, LocalDesktopTarget<NativePlatformDriver>) {
+    let mini = App::new(std::process::id());
+    mini.window(mini.root, GREEN, MINI);
+    (mini, LocalDesktopTarget::new("local", NativePlatformDriver::for_other_apps(stage.seat.clone())))
+}
+
+const MINI: Place = (110, 110, 100, 60);
+
+/// Mini took such a click before and said that it was done.
+#[test]
+fn on_the_whole_screen_no_step_ends_up_in_mini_itself() {
+    let Some(stage) = Stage::set() else { return };
+    let (mini, target) = with_mini_over_the_app(&stage);
+    let run = |command: &Command| {
+        let step = VerifiedCommand {
+            command: command.clone(),
+            mode: ExecutionMode::Drive,
+            observation_id: None,
+            ax_only: false,
+        };
+        let done = block_on(target.execute(step)).map(|done| done.ok).map_err(|refused| refused.to_string());
+        (done, [&stage.app, &stage.other, &mini].map(|app| app.heard()))
+    };
+    let nobody = || [vec![], vec![], vec![]];
+    for step in [
+        click(120, 130),
+        Command::Move { x: 120, y: 130 },
+        Command::Drag { x1: 120, y1: 130, x2: 250, y2: 180 },
+        Command::Drag { x1: 250, y1: 180, x2: 120, y2: 130 },
+    ] {
+        assert_eq!(run(&step), (Err(MINI_IN_THE_WAY.into()), nobody()), "{step:?}");
+    }
+    // Beside it each app gets what goes to it, whichever is in front.
+    assert_eq!(run(&click(250, 180)), (Ok(true), [vec!["button 1 at 250,180".into()], vec![], vec![]]));
+    assert_eq!(run(&click(350, 250)), (Ok(true), [vec![], vec!["button 1 at 350,250".into()], vec![]]));
+    // "Scroll down" comes with the place of the pointer. That is on Mini when somebody typed the
+    // order there, and means the app that they use.
+    let put_pointer = |x, y| {
+        stage.manager.conn.warp_pointer(x11rb::NONE, stage.manager.root, 0, 0, 0, 0, x, y).unwrap();
+        stage.manager.conn.sync().unwrap();
+        target.pointer_position().unwrap().expect("a place")
+    };
+    let scroll = |(x, y): (i32, i32), dy| run(&Command::Scroll { x, y, dx: 0, dy });
+    let first = put_pointer(120, 130);
+    assert_eq!(scroll(first, 120), (Ok(true), [vec![], vec!["button 5 at 450,300".into()], vec![]]));
+    stage.manager.tell(stage.manager.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[stage.window]);
+    let second = put_pointer(130, 140);
+    assert_eq!(scroll(second, 120), (Ok(true), [vec!["button 5 at 250,200".into()], vec![], vec![]]));
+    // An undo names the old place, and means the app that was scrolled then.
+    assert_eq!(scroll(second, -120), (Ok(true), [vec!["button 4 at 250,200".into()], vec![], vec![]]));
+    assert_eq!(scroll(first, -120), (Ok(true), [vec![], vec!["button 4 at 450,300".into()], vec![]]));
+    assert_eq!(target.pointer_position().unwrap(), Some((450, 300)), "the pointer is at that app");
+    assert_eq!(scroll(first, -120), (Ok(true), [vec![], vec!["button 4 at 450,300".into()], vec![]]));
+    // Once Mini is gone from there it is a place like any other.
+    let on_top = *mini.conn.query_tree(mini.root).unwrap().reply().unwrap().children.last().unwrap();
+    mini.conn.unmap_window(on_top).unwrap().check().unwrap();
+    assert_eq!(put_pointer(120, 130), first);
+    assert_eq!(scroll(first, 120), (Ok(true), [vec!["button 5 at 120,130".into()], vec![], vec![]]));
+}
+
+/// The safety check asks this right before a step.
+#[test]
+fn on_the_whole_screen_a_look_never_tells_about_mini_itself() {
+    let Some(stage) = Stage::set() else { return };
+    let (mini, target) = with_mini_over_the_app(&stage);
+    let reach = |place: (i32, i32)| {
+        let there = block_on(target.reach(&[place])).map_err(|why| why.to_string())?;
+        Ok::<_, String>(seen(there.expect("a look")))
+    };
+    assert_eq!(reach((250, 180)), Ok("Notes".into()));
+    assert_eq!(reach((350, 250)), Ok("Bank".into()));
+    assert_eq!(reach((120, 130)), Err(MINI_IN_THE_WAY.into()));
+    assert_eq!([&stage.app, &stage.other, &mini].map(|app| app.heard().len()), [0; 3], "a look presses nothing");
 }

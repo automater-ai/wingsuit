@@ -6,7 +6,8 @@
 #![cfg(target_os = "linux")]
 
 use automater_os_control::{
-    accessibility_on, process_identity, turn_on_accessibility, LocalDesktopTarget, NativePlatformDriver, PlatformDriver,
+    accessibility_on, blackout_rgba_rects, process_identity, turn_on_accessibility, LocalDesktopTarget, NativePlatformDriver,
+    PlatformDriver, RawFrame, PICTURE_HELD,
 };
 use automater_std::{
     dbus::{encode_error_reply, encode_method_reply, read_message, Message, Value},
@@ -118,6 +119,17 @@ struct Told {
     finds: Option<Duration>,
     /// What it was asked for the elements in.
     asked: Vec<usize>,
+    /// So many times a password field moves on after somebody asked where it is.
+    moves: usize,
+    /// What the window shows in the fields. With a password that is no word that anybody typed.
+    drawn: &'static str,
+    /// It cannot find what another program shows in its window.
+    forgets: bool,
+    /// From this element on, everything is in a page of WebKit: another program, whose view begins
+    /// this far down in the window.
+    page_from: Option<(usize, i32)>,
+    /// What happens once somebody has asked for all of its password fields.
+    then: Option<Box<dyn FnOnce() + Send>>,
     /// The switch of the desktop. `None`: this one has none.
     is_on: Option<bool>,
 }
@@ -139,7 +151,12 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
     const NAME: &str = ":1.7";
     const ROOT: &str = "/org/a11y/atspi/accessible/root";
     let text = |text: &str| Value::String(text.into());
-    let who = |path: String| Value::Struct(vec![text(NAME), Value::ObjectPath(path)]);
+    const PAGES: &str = ":1.8";
+    let who = |path: String| {
+        let number = path.strip_prefix("/el/").and_then(|id| id.parse().ok());
+        let is_of_page = told.page_from.zip(number).is_some_and(|((first, _), id): (_, usize)| id >= first);
+        Value::Struct(vec![text(if is_of_page { PAGES } else { NAME }), Value::ObjectPath(path)])
+    };
     let all = |items: Vec<Value>| Value::Array("(so)".into(), items);
     let id = element_of(message);
     let element = id.and_then(|id| told.elements.get(id));
@@ -156,7 +173,7 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
         "Hello" => text(":1.42"),
         "GetAddress" => text(address),
         "GetConnectionUnixProcessID" => Value::Uint32(told.pid),
-        "GetChildren" if message.destination.as_deref() != Some(NAME) => all(vec![who(ROOT.into())]),
+        "GetChildren" if !matches!(message.destination.as_deref(), Some(NAME | PAGES)) => all(vec![who(ROOT.into())]),
         "GetChildren" => all(inside(id.unwrap_or(APP)).map(|id| who(path_of(id, told))).collect()),
         "GetRole" => Value::Uint32(element?.role),
         "GetState" => {
@@ -164,7 +181,18 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
             let states = element.map_or(0, |said| said.states);
             Value::Array("u".into(), vec![Value::Uint32(states as u32), Value::Uint32((states >> 32) as u32)])
         }
-        "GetExtents" => Value::Struct(element?.frame.map(Value::Int32).to_vec()),
+        "GetStringAtOffset" => {
+            let Some(Value::Int32(at)) = args.next() else { return None };
+            text(&told.drawn.chars().skip(*at as usize).take(1).collect::<String>())
+        }
+        "GetExtents" => {
+            let [left, mut top, width, height] = element?.frame;
+            // It tells the place in the window only if it is asked for the one on the screen.
+            if let Some((_, down)) = told.page_from.filter(|(first, _)| id >= Some(*first) && args.next() == Some(&Value::Uint32(1))) {
+                top -= down;
+            }
+            Value::Struct([left, top, width, height].map(Value::Int32).to_vec())
+        }
         "GetAccessibleAtPoint" => {
             let (Some(Value::Int32(x)), Some(Value::Int32(y))) = (args.next(), args.next()) else { return None };
             // GTK 4 subtracts the place of the one that is asked.
@@ -175,8 +203,16 @@ fn answer(message: &Message, told: &Told, address: &str) -> Option<Value> {
         }
         "GetMatches" => {
             told.finds?;
-            let focused = (0..told.elements.len()).filter(|id| told.elements[*id].states & FOCUSED != 0);
-            all(focused.map(|id| who(path_of(id, told))).collect())
+            // One bit for each role that is looked for. With none it is about the keyboard.
+            let Some(Value::Struct(rule)) = message.body.first() else { return None };
+            let Value::Array(_, roles) = &rule[4] else { return None };
+            let roles: Vec<u32> = roles.iter().map(|bits| if let Value::Int32(bits) = bits { *bits as u32 } else { 0 }).collect();
+            let is_meant = |said: &Said| match roles.iter().all(|bits| *bits == 0) {
+                true => said.states & FOCUSED != 0,
+                false => roles[said.role as usize / 32] & 1 << (said.role % 32) != 0,
+            };
+            let meant = (0..told.elements.len()).filter(|at| is_in(*at, id.unwrap_or(APP)) && is_meant(&told.elements[*at]));
+            all(meant.filter(|_| !told.forgets).map(|id| who(path_of(id, told))).collect())
         }
         "Get" => Value::Variant(Box::new(match args.nth(1)? {
             Value::String(name) => match &name[..] {
@@ -249,6 +285,14 @@ fn serve(mut stream: UnixStream, told: Shared, address: String) -> std::io::Resu
             Some(value) => encode_method_reply(1, None, message.serial, &[value]),
             None => encode_error_reply(1, None, message.serial, "org.freedesktop.DBus.Error.Failed", "no"),
         })?;
+        if message.member.as_deref() == Some("GetMatches") {
+            told.then.take().into_iter().for_each(|then| then());
+        }
+        let where_is = element_of(&message).filter(|_| message.member.as_deref() == Some("GetExtents"));
+        if let Some(id) = where_is.filter(|id| told.moves > 0 && told.elements[*id].role == PASSWORD) {
+            told.elements[id].frame[1] += 7;
+            told.moves -= 1;
+        }
     }
     Ok(())
 }
@@ -316,6 +360,11 @@ impl Stage {
             is_lost: false,
             finds: Some(Duration::ZERO),
             asked: vec![],
+            moves: 0,
+            drawn: "",
+            forgets: false,
+            page_from: None,
+            then: None,
             is_on: Some(false),
         };
         let told = Arc::new(Mutex::new(told));
@@ -1548,4 +1597,435 @@ fn another_window_of_the_app_that_the_person_picked_is_known_too() {
     // Somebody else's window is none of its business.
     let seen = block_on(driver.look(&[(600, 200)])).unwrap().elements;
     assert_eq!(names(&seen)[0], "Save");
+}
+
+/// What a picture shows. The windows are white here, and what is black was taken out of it.
+struct Shown {
+    raw: RawFrame,
+    /// An order gets this picture. If not, it was held back.
+    is_sent: bool,
+}
+
+impl Shown {
+    fn is_white(&self, x: i32, y: i32) -> bool {
+        self.raw.rgba[4 * (y as usize * self.raw.width as usize + x as usize)] == 255
+    }
+
+    /// The black places in this part of the screen, as a box around all of them.
+    fn black(&self, [left, top, width, height]: [i32; 4]) -> Option<[i32; 4]> {
+        let places = (top..top + height).flat_map(|y| (left..left + width).map(move |x| (x, y)));
+        let black: Vec<_> = places.filter(|(x, y)| !self.is_white(*x, *y)).collect();
+        let (x, y) = (black.iter().map(|at| at.0), black.iter().map(|at| at.1));
+        let (left, top) = (x.clone().min()?, y.clone().min()?);
+        Some([left, top, x.max()? - left + 1, y.max()? - top + 1])
+    }
+}
+
+const ACCOUNT: [i32; 4] = [100, 100, 300, 200];
+const NOTES: [i32; 4] = [500, 100, 200, 200];
+
+/// An app rounds the place that it tells, so one step more of its own is black on each side.
+fn and_around([left, top, width, height]: [i32; 4], step: i32) -> Option<[i32; 4]> {
+    Some([left - step, top - step, width + 2 * step, height + 2 * step])
+}
+
+impl Stage {
+    fn paint(&self, window: u32) {
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let white = ChangeWindowAttributesAux::new().background_pixel(0xffffff);
+        self.conn.change_window_attributes(window, &white).unwrap();
+        self.conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+        self.conn.sync().unwrap();
+    }
+
+    /// The picture of the whole screen, or of the app alone that the person picked.
+    fn photo(&self, picked: bool) -> Shown {
+        self.paint(self.window);
+        self.paint(self.other);
+        let process = process_identity(self.programs[0].0.id()).unwrap();
+        let driver = || match picked {
+            true => NativePlatformDriver::for_app(self.seat.clone(), self.window.into(), process),
+            false => NativePlatformDriver::for_seat(self.seat.clone()),
+        };
+        let scope = match picked {
+            true => CaptureScope::PrivateApp { pid: process.pid, start_time_ns: process.start_time_ns, app_name: "app".into() },
+            false => CaptureScope::WholeDisplay { display_index: 0 },
+        };
+        let mut raw = block_on(driver().capture_raw(&scope)).unwrap().expect("a picture");
+        assert_eq!(raw.scale, 1.0);
+        blackout_rgba_rects(&mut raw.rgba, raw.width, raw.height, &raw.sensitive_rects);
+        let is_sent = !raw.password_detection_uncertain;
+        Shown { raw, is_sent }
+    }
+
+    /// What an order gets.
+    fn is_held(&self) -> bool {
+        let sent = block_on(self.target.refresh_hot_frame(&CaptureScope::WholeDisplay { display_index: 0 }));
+        sent.is_err_and(|why| why.to_string().contains(PICTURE_HELD))
+    }
+}
+
+#[test]
+fn a_password_field_is_black_in_the_picture_and_nothing_else_of_the_app() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(ENTRY, "Your name", SAVE);
+    stage.put(PASSWORD, "", SECRET);
+    // Some apps can be asked for their password fields, others have to be searched.
+    for finds in [Some(Duration::ZERO), None] {
+        stage.told.lock().unwrap().finds = finds;
+        for picked in [false, true] {
+            let shown = stage.photo(picked);
+            assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, and_around(SECRET, 1)), "{finds:?} {picked}");
+        }
+        assert!(!stage.is_held());
+    }
+}
+
+/// On a scaled screen some apps count in larger steps.
+#[test]
+fn a_password_field_is_black_where_the_screen_shows_it_and_not_where_the_app_tells() {
+    let Some(stage) = Stage::set() else { return };
+    stage.told.lock().unwrap().elements[0].frame = [50, 50, 150, 100];
+    stage.put(PASSWORD, "", SECRET.map(|number| number / 2));
+    for picked in [false, true] {
+        assert_eq!(stage.photo(picked).black(ACCOUNT), and_around(SECRET, 2));
+    }
+}
+
+#[test]
+fn a_password_field_is_black_however_much_is_before_it_and_whatever_it_is_in() {
+    let Some(stage) = Stage::set() else { return };
+    for _ in 0..1_100 {
+        stage.put(BUTTON, "Row", SAVE);
+    }
+    let link = stage.put(LINK, "Sign in", [110, 190, 280, 60]);
+    stage.put_in(link, PASSWORD, "", SECRET);
+    for finds in [Some(Duration::ZERO), None] {
+        stage.told.lock().unwrap().finds = finds;
+        let shown = stage.photo(false);
+        assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, and_around(SECRET, 1)), "{finds:?}");
+    }
+}
+
+#[test]
+fn a_picture_of_an_app_that_does_not_tell_is_held() {
+    let Some(stage) = Stage::set() else { return };
+    let held = |why: &str| {
+        let started = Instant::now();
+        assert!(!stage.photo(false).is_sent, "{why}");
+        assert!(!stage.photo(true).is_sent, "{why}, picked");
+        assert!(stage.is_held(), "{why}");
+        assert!(started.elapsed() < Duration::from_millis(3 * 2_500), "{why}: {:?}", started.elapsed());
+    };
+    held("nothing is in its window");
+    stage.put(PASSWORD, "", SECRET);
+    assert!(stage.photo(false).is_sent);
+    for mute in ["GetMatches", "GetState", "GetExtents", "Parent"] {
+        stage.told.lock().unwrap().mute = Some(mute);
+        held(mute);
+    }
+    stage.told.lock().unwrap().mute = None;
+    stage.told.lock().unwrap().hangs = true;
+    held("it hangs");
+    stage.told.lock().unwrap().hangs = false;
+    assert!(stage.photo(false).is_sent);
+}
+
+/// Control asks before every step in such an app, so an order there goes on. The picture shows
+/// nothing of the app.
+#[test]
+fn an_app_that_is_not_on_the_bus_is_black_also_in_front() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    stage.bring_forward(stage.other);
+    let shown = stage.photo(false);
+    assert!(shown.is_sent && !stage.is_held());
+    assert_eq!((shown.is_white(600, 200), shown.is_white(200, 250)), (false, true));
+}
+
+/// A page of WebKit in a window of GTK 3 is another program, and the window does not find what
+/// is in it.
+#[test]
+fn a_password_field_that_a_window_does_not_find_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(PASSWORD, "", SECRET);
+    (stage.told.lock().unwrap().kit, stage.told.lock().unwrap().forgets) = ("gtk", true);
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1));
+}
+
+/// WebKit says that the boxes around its page do not show, and tells a wrong place for the one
+/// around a page in a page.
+#[test]
+fn a_password_field_in_a_page_of_webkit_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    stage.told.lock().unwrap().kit = "gtk";
+    let around = stage.put(SCROLL_PANE, "", [105, 105, 290, 190]);
+    let page = stage.put_in(around, PAGE, "", [105, 105, 290, 190]);
+    let frame = stage.put_in(page, SCROLL_PANE, "", [210, 270, 230, 60]);
+    let inner = stage.put_in(frame, PAGE, "", [110, 190, 230, 60]);
+    let field = stage.put_in(inner, PASSWORD, "", SECRET);
+    for hidden in [around, frame] {
+        stage.told.lock().unwrap().elements[hidden].states = 0;
+    }
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1));
+    // On a tab that is not open.
+    stage.told.lock().unwrap().elements[field].states = 0;
+    assert_eq!(stage.photo(false).black(ACCOUNT), None);
+}
+
+/// GTK 4 begins to count in each box anew. A page of WebKit in it is another program and does not.
+#[test]
+fn a_password_field_in_a_page_of_webkit_in_gtk_4_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    stage.is_of_gtk_4();
+    let all = stage.put(PANEL, "", [0, 0, 300, 200]);
+    let bar = stage.put_in(all, PANEL, "", [0, 0, 280, 34]);
+    stage.put_in(bar, BUTTON, "Back", [0, 0, 67, 34]);
+    let below = stage.put_in(all, PANEL, "", [0, 0, 300, 160]);
+    let around = stage.put_in(below, SCROLL_PANE, "", [0, 40, 300, 160]);
+    stage.told.lock().unwrap().elements[around].states = 0;
+    stage.told.lock().unwrap().page_from = Some((around, 40));
+    let page = stage.put_in(around, PAGE, "", [0, 40, 300, 160]);
+    let part = stage.put_in(page, PANEL, "", [10, 50, 280, 140]);
+    let [left, top, width, height] = SECRET;
+    stage.put_in(part, PASSWORD, "", [left - 100, top - 100, width, height]);
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1));
+}
+
+#[test]
+fn a_password_field_after_many_others_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    for _ in 0..100 {
+        stage.put(ENTRY, "Field", SAVE);
+    }
+    let group = stage.put(PANEL, "", [110, 190, 280, 60]);
+    stage.put_in(group, PASSWORD, "", SECRET);
+    stage.told.lock().unwrap().finds = None;
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1));
+}
+
+/// Nobody has asked this window yet when the picture is taken.
+#[test]
+fn a_question_that_opens_while_the_app_is_read_is_not_in_the_picture_unread() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    let pid = stage.programs[0].0.id();
+    let (root, first, other) = (stage.root, stage.window, stage.other);
+    stage.told.lock().unwrap().then = Some(Box::new(move || {
+        let (conn, _) = x11rb::connect(None).unwrap();
+        let conn = Box::leak(Box::new(conn));
+        let looks = CreateWindowAux::new().background_pixel(0xffffff).override_redirect(0);
+        let window = conn.generate_id().unwrap();
+        conn.create_window(0, window, root, 420, 100, 60, 200, 0, WindowClass::INPUT_OUTPUT, 0, &looks).unwrap();
+        for (of, name, kind, value) in [
+            (window, "_NET_WM_PID", AtomEnum::CARDINAL, vec![pid]),
+            (root, "_NET_CLIENT_LIST", AtomEnum::WINDOW, vec![other, first, window]),
+        ] {
+            let name = conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+            conn.change_property32(PropMode::REPLACE, of, name, kind, &value).unwrap();
+        }
+        conn.map_window(window).unwrap();
+        conn.sync().unwrap();
+    }));
+    let shown = stage.photo(true);
+    assert!(stage.told.lock().unwrap().then.is_none());
+    assert!(!shown.is_sent || !shown.is_white(450, 200), "nobody knows what it shows");
+}
+
+/// Some programs ask for a password in a window that no window manager knows.
+#[test]
+fn a_window_that_belongs_to_no_known_app_is_black_unless_a_person_only_reads_in_it() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    let list = |windows: &[u32]| stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, windows);
+    let prompt = stage.open("Password", 1, [450, 400, 100, 50]);
+    stage.paint(prompt);
+    let shown = stage.photo(false);
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT), shown.is_white(500, 420)), (true, None, false));
+    stage.is(prompt, "NOTIFICATION");
+    assert!(stage.photo(false).is_white(500, 420));
+    // The window manager tells nothing at all.
+    list(&[]);
+    let shown = stage.photo(false);
+    assert!(!shown.is_sent || !shown.is_white(200, 250) && !shown.is_white(600, 200));
+}
+
+#[test]
+fn a_password_field_on_a_small_window_is_black_also_over_another_app() {
+    let Some(stage) = Stage::set() else { return };
+    // The other app lies over the window, and what the window opened lies over both.
+    let place = x11rb::protocol::xproto::ConfigureWindowAux::new().x(100).y(100);
+    stage.conn.configure_window(stage.other, &place).unwrap();
+    stage.is(stage.other, "DOCK");
+    let popup = stage.pop_up([110, 190, 220, 50]);
+    let above = x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE);
+    stage.conn.configure_window(stage.other, &above).unwrap();
+    stage.conn.configure_window(popup, &above).unwrap();
+    let group = stage.put(PANEL, "", [110, 190, 220, 50]);
+    stage.put_in(group, PASSWORD, "", SECRET);
+    stage.paint(popup);
+    for finds in [Some(Duration::ZERO), None] {
+        stage.told.lock().unwrap().finds = finds;
+        let shown = stage.photo(false);
+        assert!(shown.is_sent && !shown.is_white(150, 210) && !shown.is_white(310, 220), "{finds:?}");
+    }
+}
+
+/// Chromium goes through the whole page to find them, and a page can be very long.
+#[test]
+fn an_app_in_front_that_needs_long_to_find_its_password_fields_is_waited_for() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(PASSWORD, "", SECRET);
+    stage.told.lock().unwrap().finds = Some(Duration::from_millis(700));
+    let shown = stage.photo(false);
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, and_around(SECRET, 1)));
+}
+
+/// Clicks do not get through a window of this program, so the model may not see what it hides.
+#[test]
+fn this_program_itself_is_black_in_the_picture_and_the_app_beside_it_is_not() {
+    use x11rb::protocol::{shape::{ConnectionExt as _, SK, SO}, xproto::ClipOrdering};
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    let own = stage.open("Mini", std::process::id(), [300, 150, 150, 50]);
+    stage.paint(stage.window);
+    stage.paint(own);
+    // What it shows over the whole screen lets clicks through, and hides nothing.
+    let glass = stage.open("Mini", std::process::id(), [0, 0, 800, 600]);
+    stage.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, glass, 0, 0, &[]).unwrap().check().unwrap();
+    let driver = NativePlatformDriver::for_other_apps(stage.seat.clone());
+    let mut raw = block_on(driver.capture_raw(&CaptureScope::OtherApps { display_index: 0 })).unwrap().expect("a picture");
+    blackout_rgba_rects(&mut raw.rgba, raw.width, raw.height, &raw.sensitive_rects);
+    let shown = Shown { is_sent: !raw.password_detection_uncertain, raw };
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, Some([300, 150, 100, 50])));
+}
+
+/// Behind the app in front lies another one, and that can show a password as well.
+#[test]
+fn what_nobody_knows_beside_the_app_in_front_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    let shown = stage.photo(false);
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT), shown.black(NOTES)), (true, None, Some(NOTES)));
+    // Only what can be seen of it.
+    let place = x11rb::protocol::xproto::ConfigureWindowAux::new().x(300).y(150);
+    stage.conn.configure_window(stage.other, &place).unwrap();
+    let shown = stage.photo(false);
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, None));
+    assert_eq!(shown.black([400, 100, 200, 250]), Some([400, 100, 200, 250]));
+    // Nobody types a password into a bar of the desktop.
+    stage.is(stage.other, "DOCK");
+    assert!(stage.photo(false).is_white(450, 200));
+}
+
+#[test]
+fn a_password_field_of_the_app_behind_is_black() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(PASSWORD, "", SECRET);
+    // Another window of the same app is in front, and that tells its own things.
+    let pid = stage.programs[0].0.id();
+    let second = stage.open("Second", pid, [420, 100, 60, 200]);
+    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, stage.window, second]);
+    let frame = [420, 100, 60, 200];
+    stage.told.lock().unwrap().elements.push(Said { outer: APP, role: FRAME, name: "Second", states: HERE, frame, really: None });
+    let top = stage.told.lock().unwrap().elements.len() - 1;
+    stage.put_in(top, BUTTON, "Save", [430, 120, 40, 30]);
+    stage.bring_forward(second);
+    stage.paint(second);
+    for picked in [false, true] {
+        let shown = stage.photo(picked);
+        assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, and_around(SECRET, 1)), "{picked}");
+        assert!(shown.is_white(450, 200), "{picked}");
+    }
+}
+
+#[test]
+fn a_field_that_moves_while_the_picture_is_taken_is_black_where_it_was() {
+    let Some(stage) = Stage::set() else { return };
+    let field = stage.put(PASSWORD, "", SECRET);
+    stage.told.lock().unwrap().moves = 1;
+    let shown = stage.photo(false);
+    let [left, top, width, height] = SECRET;
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, and_around([left, top + 7, width, height], 1)));
+    // It never comes to rest: nobody can tell where it was.
+    stage.told.lock().unwrap().elements[field].frame = [120, 100, 200, 30];
+    stage.told.lock().unwrap().moves = usize::MAX;
+    assert!(!stage.photo(false).is_sent);
+}
+
+#[test]
+fn a_page_that_a_browser_has_not_read_yet_is_not_one_without_passwords() {
+    let Some(stage) = Stage::set() else { return };
+    stage.told.lock().unwrap().kit = "Chromium";
+    stage.put(BUTTON, "Reload", DELETE);
+    assert!(!stage.photo(false).is_sent, "no page at all");
+    let page = stage.put(PAGE, "", [110, 110, 280, 180]);
+    stage.told.lock().unwrap().elements[page].states |= LOADING;
+    assert!(!stage.photo(false).is_sent, "not read");
+    stage.told.lock().unwrap().elements[page].states = HERE;
+    assert!(stage.photo(false).is_sent, "an empty page");
+    stage.put_in(page, PASSWORD, "", SECRET);
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1));
+}
+
+#[test]
+fn a_small_window_that_the_app_does_not_tell_is_black_unless_it_is_a_menu() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    (stage.told.lock().unwrap().finds, stage.told.lock().unwrap().kit) = (None, "Qt");
+    let popup = stage.pop_up([200, 200, 100, 60]);
+    stage.paint(popup);
+    assert_eq!(stage.photo(false).black(ACCOUNT), Some([200, 200, 100, 60]));
+    stage.is(popup, "POPUP_MENU");
+    assert_eq!(stage.photo(false).black(ACCOUNT), None);
+}
+
+/// GTK 4 calls such a field a text like any other, and gives away what was typed.
+#[test]
+fn a_hidden_text_of_gtk_4_is_a_password_field() {
+    let Some(stage) = Stage::set() else { return };
+    stage.is_of_gtk_4();
+    let [left, top, width, height] = SECRET;
+    let field = stage.put(TEXT, "Code", [left - 100, top - 100, width, height]);
+    stage.told.lock().unwrap().elements[field].states |= EDITABLE;
+    for (drawn, is_secret) in [("", false), ("Anna", false), ("●●●●", true), ("****", true), ("*.pdf", false)] {
+        stage.told.lock().unwrap().drawn = drawn;
+        let there = stage.read();
+        let field = there.iter().find(|el| el.role == "field").unwrap();
+        assert_eq!((&field.label[..], field.sensitive), (if is_secret { "Password field" } else { "Code" }, is_secret), "{drawn}");
+        let shown = stage.photo(false);
+        // GTK 4 does not tell the space around it, so some more may be black.
+        let is_black = shown.black(SECRET) == Some(SECRET);
+        assert_eq!((shown.is_sent, is_black, shown.black(ACCOUNT).is_some()), (true, is_secret, is_secret), "{drawn}");
+    }
+}
+
+/// The field shines through such a window. A window that hides it leaves nothing to black out.
+#[test]
+fn a_password_field_is_black_under_a_window_that_does_not_hide_it() {
+    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+    let Some(stage) = Stage::set() else { return };
+    stage.put(PASSWORD, "", SECRET);
+    let above = stage.open("Notice", 1, [100, 100, 300, 200]);
+    stage.is(above, "NOTIFICATION");
+    stage.paint(above);
+    assert_eq!(stage.photo(false).black(ACCOUNT), None);
+    stage.list("_NET_WM_WINDOW_OPACITY", AtomEnum::CARDINAL, above, &[u32::MAX / 2]);
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1), "see-through");
+    stage.list("_NET_WM_WINDOW_OPACITY", AtomEnum::CARDINAL, above, &[u32::MAX]);
+    let none = x11rb::protocol::xproto::ClipOrdering::UNSORTED;
+    stage.conn.shape_rectangles(SO::SET, SK::INPUT, none, above, 0, 0, &[]).unwrap();
+    stage.conn.sync().unwrap();
+    assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1), "clicks go through it");
+}
+
+/// This program cannot ask itself, and it has fields for keys.
+#[test]
+fn windows_of_this_program_are_black_where_they_take_clicks() {
+    let Some(stage) = Stage::set() else { return };
+    stage.put(BUTTON, "Save", SAVE);
+    let own = stage.open("Mini", std::process::id(), [450, 400, 100, 50]);
+    stage.paint(own);
+    let shown = stage.photo(false);
+    assert_eq!((shown.is_sent, shown.black(ACCOUNT), shown.is_white(500, 420)), (true, None, false));
 }
