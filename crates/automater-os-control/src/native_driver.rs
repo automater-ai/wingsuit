@@ -846,9 +846,9 @@ fn launch_target_url_or_app(target: &str) -> Result<()> {
 fn capture_platform_frame(_scope: &CaptureScope) -> Result<Option<RawFrame>> {
     let grim = std::env::var_os("WAYLAND_DISPLAY").is_some() && tool_exists("grim");
     // 1. Primary: pure-Rust X11 GetImage (fast, zero subprocesses), or ImageMagick (`import`).
-    let shown = crate::linux_tree::picture(None, || match linux_capture_x11() {
+    let shown = crate::linux_tree::picture(None, |sources| match linux_capture_x11(sources) {
         Ok(frame) if !is_all_black_rgba(&frame.rgba, frame.width, frame.height) => Ok(Some(frame)),
-        _ if !grim && tool_exists("import") => linux_capture_tool("import", &["-window", "root", "png:-"]),
+        _ if sources.is_none() && !grim && tool_exists("import") => linux_capture_tool("import", &["-window", "root", "png:-"]),
         _ => Ok(None),
     })?;
     // 2. Wayland (`grim`). Nobody can tell where its windows are and where they show a password,
@@ -885,7 +885,7 @@ fn linux_capture_tool(program: &str, args: &[&str]) -> Result<Option<RawFrame>> 
 
 /// The screen as it is. Whoever takes it has to find out where it shows a password.
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
+pub(crate) fn linux_capture_x11(sources: Option<&[crate::xwayland::Source]>) -> Result<RawFrame> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 
@@ -898,13 +898,39 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
         bail!("x11 root screen has zero dimensions");
     }
 
-    let reply = conn
-        .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, width, height, !0u32)?
-        .reply()
-        .context("x11 get_image reply failed")?;
+    let (w, h) = (u32::from(width), u32::from(height));
+    let image = conn.get_image(ImageFormat::Z_PIXMAP, root, 0, 0, width, height, !0u32)?.reply();
+    // Rootless XWayland has no desktop pixmap. Keep the ordinary X11 path when it works.
+    let rgba = match (image, sources) {
+        (Err(x11rb::errors::ReplyError::X11Error(err)), Some(sources))
+            if err.error_kind == x11rb::protocol::ErrorKind::Match =>
+        {
+            crate::xwayland::capture(&conn, w, h, sources)?
+        }
+        (reply, sources) => {
+            let reply = reply.context("x11 get_image reply failed")?;
+            let pixels = x11_pixels(&reply, w, h)?;
+            match sources {
+                Some(sources) if is_all_black_rgba(&pixels, w, h) => crate::xwayland::capture(&conn, w, h, sources)?,
+                _ => pixels,
+            }
+        }
+    };
+    let process = linux_active_window_pid_on(&conn, root).and_then(read_linux_process_identity);
+    Ok(RawFrame {
+        width: w,
+        height: h,
+        scale: 1.0,
+        captured_ms: now_ms(),
+        process,
+        rgba,
+        sensitive_rects: Vec::new(),
+        password_detection_uncertain: true,
+    })
+}
 
-    let w = width as u32;
-    let h = height as u32;
+#[cfg(target_os = "linux")]
+fn x11_pixels(reply: &x11rb::protocol::xproto::GetImageReply, w: u32, h: u32) -> Result<Vec<u8>> {
     let pixel_count = (w as usize) * (h as usize);
     let mut rgba = vec![0u8; pixel_count * 4];
 
@@ -933,18 +959,7 @@ pub(crate) fn linux_capture_x11() -> Result<RawFrame> {
             reply.depth
         );
     }
-
-    let process = linux_active_window_pid_on(&conn, root).and_then(read_linux_process_identity);
-    Ok(RawFrame {
-        width: w,
-        height: h,
-        scale: 1.0,
-        captured_ms: now_ms(),
-        process,
-        rgba,
-        sensitive_rects: Vec::new(),
-        password_detection_uncertain: true,
-    })
+    Ok(rgba)
 }
 
 #[cfg(target_os = "linux")]

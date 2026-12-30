@@ -23,6 +23,8 @@ pub mod native_driver;
 mod picked_app;
 pub mod platforms;
 pub mod privacy;
+#[cfg(target_os = "linux")]
+mod xwayland;
 
 pub use accessibility::{accessibility_on, turn_on_accessibility};
 pub use background::BackgroundApp;

@@ -371,7 +371,7 @@ cargo build -p automater-mini --release --locked --no-default-features --feature
 Built by **Alien Lab**. Our own AI usage, live on the Automater leaderboard. Mini uploads no usage.
 
 <p align="center">
-  <a href="https://automater.ai/leaderboard/u/alienlab?utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=leaderboard-badge&src=github-wingsuit-readme">
+  <a href="https://automater.ai/leaderboard/?utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=leaderboard-badge&src=github-wingsuit-readme">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://automater.ai/leaderboard/cards/alienlab.svg?format=insights&period=all_time&theme=dark">
       <source media="(prefers-color-scheme: light)" srcset="https://automater.ai/leaderboard/cards/alienlab.svg?format=insights&period=all_time&theme=light">

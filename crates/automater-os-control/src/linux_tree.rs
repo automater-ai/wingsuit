@@ -422,7 +422,7 @@ struct Walked<E> {
 }
 
 /// What can be seen of these places when `cover` lies over them.
-fn uncovered(places: Vec<Rect>, cover: &Rect) -> Vec<Rect> {
+pub(crate) fn uncovered(places: Vec<Rect>, cover: &Rect) -> Vec<Rect> {
     let edges = |place: &Rect| [place.x, place.y, place.x + place.width as i32, place.y + place.height as i32];
     let [left, top, right, bottom] = edges(cover);
     places.into_iter().flat_map(|place| {
@@ -646,7 +646,7 @@ fn uncover<E: Clone + PartialEq>(
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
-    use crate::{driver::RawFrame, native_driver::linux_windows, picked_app::{Layer, Screen}};
+    use crate::{driver::RawFrame, native_driver::linux_windows, picked_app::{Layer, Screen}, xwayland::Source};
     use automater_std::{
         dbus::{encode_method_call, Connection, DbusError, Value},
         err::{bail, Context as _, Result},
@@ -888,7 +888,7 @@ mod native {
     impl Reader {
         /// `None`: the app tells nothing about itself. An error: it did not answer in time.
         fn open(screen: &Screen, window: u32) -> Result<Option<Self>> {
-            let Some((mut reader, mut roots, place, popups)) = Self::find(screen, window)? else { return Ok(None) };
+            let Some((mut reader, mut roots, place, popups)) = Self::find(screen, window, false)? else { return Ok(None) };
             reader.bus.go_on();
             reader.fill(&roots, &place, &popups);
             if reader.kit == "Qt" && !reader.blind.is_empty() && !reader.bus.late {
@@ -912,7 +912,7 @@ mod native {
 
         /// The app that a window belongs to, before anything in it is read. With it come its
         /// windows on the bus, the place of this one, and the small ones over it.
-        fn find(screen: &Screen, window: u32) -> Result<Option<(Self, Vec<Id>, Rect, Vec<Rect>)>> {
+        fn find(screen: &Screen, window: u32, require_owner: bool) -> Result<Option<(Self, Vec<Id>, Rect, Vec<Rect>)>> {
             let [pid] = screen.told(window, "_NET_WM_PID")[..] else { return Ok(None) };
             // An app that asks itself waits for its own answer.
             if pid == std::process::id() {
@@ -935,6 +935,11 @@ mod native {
             let mut own: Vec<_> = its_own.map(|(app, _)| app.clone()).collect();
             // In a sandbox a program has another number than outside. Then its window has to do.
             let boxed = own.is_empty();
+            // Mutter exposes another process with the same title and geometry for the
+            // window frame. It cannot vouch for password fields inside the XWayland client.
+            if boxed && require_owner {
+                return Ok(None);
+            }
             if boxed {
                 own = apps;
             }
@@ -1648,26 +1653,36 @@ mod native {
         Ok((tree, reader))
     }
 
+    #[derive(PartialEq)]
+    struct Mask {
+        hidden: Vec<Rect>,
+        // The exposed pieces must still belong to the same windows at the same positions.
+        sources: Vec<Source>,
+    }
+
     /// Takes a picture and finds out where it shows passwords. The fields can move or go meanwhile,
     /// so they are read before and after it, and it counts only if both times are the same. `picked`
     /// is the window that the person picked, and tells all windows of its app.
     pub(crate) fn picture(
         picked: Option<(u32, &dyn Fn() -> Vec<u32>)>,
-        take: impl Fn() -> Result<Option<RawFrame>>,
+        take: impl Fn(Option<&[Source]>) -> Result<Option<RawFrame>>,
     ) -> Result<Option<RawFrame>> {
         const TRIES: usize = 4;
         const LONGEST: Duration = Duration::from_secs(3);
         let started = Instant::now();
-        let Some(screen) = Screen::open() else { return take() };
+        let Some(screen) = Screen::open() else { return take(None) };
+        let xwayland = picked.is_none() && screen.is_xwayland();
         let mut silent = HashSet::new();
-        let mut before = hidden(&screen, picked, &mut silent);
+        let mut inspect = || hidden(&screen, picked, &mut silent, xwayland);
+        let mut before = inspect();
         let mut tries = 1;
         loop {
-            let Some(mut frame) = take()? else { return Ok(None) };
-            let after = hidden(&screen, picked, &mut silent);
+            let sources = xwayland.then(|| before.as_ref().map_or(&[][..], |mask| mask.sources.as_slice()));
+            let Some(mut frame) = take(sources)? else { return Ok(None) };
+            let after = inspect();
             match (before, &after) {
                 (Ok(before), Ok(after)) if before == *after => {
-                    (frame.sensitive_rects, frame.password_detection_uncertain) = (before, false);
+                    (frame.sensitive_rects, frame.password_detection_uncertain) = (before.hidden, false);
                     return Ok(Some(frame));
                 }
                 (Err(_), Err(_)) => tries = TRIES,
@@ -1690,7 +1705,8 @@ mod native {
         screen: &Screen,
         picked: Option<(u32, &dyn Fn() -> Vec<u32>)>,
         silent: &mut HashSet<u32>,
-    ) -> Result<Vec<Rect>> {
+        xwayland: bool,
+    ) -> Result<Mask> {
         let front = picked.map(|(window, _)| window).or_else(|| screen.front());
         let own = picked.map(|(_, own)| own());
         let layers = screen.layers(&screen.managed());
@@ -1725,8 +1741,8 @@ mod native {
         let told: Vec<_> = std::thread::scope(|scope| {
             let ask = |window: u32, patience: Duration| {
                 let screen = Screen::open().context("no screen to look at")?;
-                let Some((mut reader, roots, place, popups)) = Reader::find(&screen, window)? else { return Ok(None) };
-                reader.secrets(&roots, &place, &popups, patience).map(|(fields, unknown)| Some((fields, unknown, popups)))
+                let Some((mut reader, roots, place, popups)) = Reader::find(&screen, window, xwayland)? else { return Ok(None) };
+                reader.secrets(&roots, &place, &popups, patience).map(|(fields, unknown)| Some((fields, unknown, popups, place)))
             };
             let start = |(_, window, _): &(usize, u32, Vec<Rect>)| {
                 let (window, is_front) = (*window, Some(*window) == front);
@@ -1738,10 +1754,15 @@ mod native {
         });
         // A small window over two windows of an app is known if one of them knows it.
         let mut blind = HashMap::<Option<u32>, Vec<Rect>>::new();
+        let mut sources = Vec::new();
         for ((i, window, seen), told) in asked.into_iter().zip(told) {
             let pid = layers[i].pid;
             match told {
-                Some(Ok(Some((fields, mut unknown, popups)))) => {
+                Some(Ok(Some((fields, mut unknown, popups, place)))) => {
+                    // Use the very same client origin as the password check.
+                    if xwayland && screen.client_on_screen(window) {
+                        sources.extend(Source::checked(&layers, i, place, seen));
+                    }
                     // A field on what the app opened over its window can lie above everything else.
                     let is_above = |field: &Rect| popups.iter().any(|popup| holds(popup, sight(field)));
                     let (above, fields): (Vec<_>, Vec<_>) = fields.into_iter().partition(is_above);
@@ -1764,7 +1785,7 @@ mod native {
         hidden.extend(blind.into_values().flatten());
         hidden.sort_by_key(|place| (place.y, place.x, place.width, place.height));
         hidden.dedup();
-        Ok(hidden)
+        Ok(Mask { hidden, sources })
     }
 
     fn count(tree: &mut SemanticTree) {

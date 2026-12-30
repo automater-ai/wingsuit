@@ -804,9 +804,9 @@ mod native {
         pub(crate) fn picture(&self) -> Result<Option<RawFrame>> {
             let Some(screen) = Screen::open() else { return Ok(None) };
             let own = || screen.own(self).into_iter().map(|(_, window)| window).collect();
-            linux_tree::picture(Some((self.window as u32, &own)), || {
+            linux_tree::picture(Some((self.window as u32, &own)), |_| {
                 let before = screen.windows(self);
-                let mut frame = linux_capture_x11()?;
+                let mut frame = linux_capture_x11(None)?;
                 frame.process = Some(self.process);
                 // A window that came or went while the picture was taken may be in it.
                 let shows = [before, screen.windows(self)].iter().all(|windows| keep_only(&mut frame, windows));
@@ -878,6 +878,31 @@ mod native {
 
         fn atom(&self, name: &str) -> Option<u32> {
             Some(self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom)
+        }
+
+        pub(crate) fn is_xwayland(&self) -> bool {
+            self.conn.query_extension(b"XWAYLAND").ok().and_then(|reply| reply.reply().ok()).is_some_and(|ext| ext.present)
+        }
+
+        /// A minimized client can still be mapped and readable on Mutter. KWin can
+        /// also keep clients on another workspace in the normal state.
+        pub(crate) fn client_on_screen(&self, window: u32) -> bool {
+            const NORMAL: u32 = 1;
+            if self.told(window, "WM_STATE").first() != Some(&NORMAL) || !self.is_shown(window) {
+                return false;
+            }
+            let states = self.told(window, "_NET_WM_STATE");
+            for name in ["_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_SHADED"] {
+                if self.atom(name).is_none_or(|state| states.contains(&state)) {
+                    return false;
+                }
+            }
+            // Mutter uses the iconic state for other workspaces and may omit the root property.
+            match self.told(self.root, "_NET_CURRENT_DESKTOP")[..] {
+                [current] => matches!(self.told(window, "_NET_WM_DESKTOP")[..], [on] if on == current || on == u32::MAX),
+                [] => true,
+                _ => false,
+            }
         }
 
         /// What a window tells about itself, in numbers.

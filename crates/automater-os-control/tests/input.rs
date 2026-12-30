@@ -58,6 +58,12 @@ mod watch {
             let look = CreateWindowAux::new().override_redirect(1).event_mask(input);
             let kind = WindowClass::INPUT_ONLY;
             screen.create_window(0, window, root, 0, 0, width, height, 0, kind, 0, &look).unwrap().check().unwrap();
+            // The input-only window belongs to this test. Without its PID a look
+            // mistakes it for another app that cannot report its buttons.
+            let pid = screen.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+            screen
+                .change_property32(PropMode::REPLACE, window, pid, AtomEnum::CARDINAL, &[std::process::id()])
+                .unwrap().check().unwrap();
             screen.map_window(window).unwrap().check().unwrap();
             screen.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap().check().unwrap();
             // A key that stays down would type again and again.
