@@ -1593,7 +1593,7 @@ impl BarWindow for TauriBar {
         let _ = self.window.set_always_on_top(false);
         self.skip_taskbar(false);
         let _ = self.window.unminimize();
-        let _ = self.window.set_focus();
+        crate::settings_window::focus_webview_window(&self.window);
     }
 
     fn set_drawer_height(&mut self, height: f64) {
@@ -1657,7 +1657,7 @@ impl BarWindow for TauriBar {
         if activate {
             let _ = self.window.unminimize();
             let _ = self.window.show();
-            let _ = self.window.set_focus();
+            crate::settings_window::focus_webview_window(&self.window);
         }
     }
 

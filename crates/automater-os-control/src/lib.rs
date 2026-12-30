@@ -25,6 +25,10 @@ pub mod platforms;
 pub mod privacy;
 #[cfg(target_os = "linux")]
 mod xwayland;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+pub use wayland::{Wayland, WaylandMonitor, WaylandScreen};
 
 pub use accessibility::{accessibility_on, turn_on_accessibility};
 pub use background::BackgroundApp;
@@ -52,4 +56,73 @@ pub fn input_allowed() -> bool {
     return mac_input::input_allowed();
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// Focuses a native Win32 window without injecting synthetic left-Alt keystrokes.
+///
+/// `tao::Window::set_focus()` falls through to `force_window_active`, which synthesizes a
+/// left-Alt press+release via `SendInput` whenever `SetForegroundWindow` is refused —
+/// firing third-party bare-Alt push-to-talk hooks system-wide. Using `AttachThreadInput`
+/// borrows foreground activation privilege with zero injected input.
+///
+/// Returns `true` on Windows when handled natively (callers must NOT fall back to `set_focus()`),
+/// and `false` on non-Windows platforms where callers may invoke their normal window focus API.
+pub fn focus_window_without_synthetic_alt(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+
+        if hwnd == 0 {
+            return true;
+        }
+        let target = HWND(hwnd as *mut core::ffi::c_void);
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground == target {
+            return true;
+        }
+
+        let current_thread = unsafe { GetCurrentThreadId() };
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(foreground, None) }
+        };
+        let target_thread = unsafe { GetWindowThreadProcessId(target, None) };
+        let attached_foreground = foreground_thread != 0
+            && foreground_thread != current_thread
+            && unsafe { AttachThreadInput(current_thread, foreground_thread, true).as_bool() };
+        let attached_target = target_thread != 0
+            && target_thread != current_thread
+            && target_thread != foreground_thread
+            && unsafe { AttachThreadInput(current_thread, target_thread, true).as_bool() };
+
+        let _ = unsafe { SetForegroundWindow(target) };
+
+        if attached_target {
+            let _ = unsafe { AttachThreadInput(current_thread, target_thread, false) };
+        }
+        if attached_foreground {
+            let _ = unsafe { AttachThreadInput(current_thread, foreground_thread, false) };
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::focus_window_without_synthetic_alt;
+
+    #[test]
+    fn zero_hwnd_never_panics_and_reports_platform_handling() {
+        assert_eq!(focus_window_without_synthetic_alt(0), cfg!(target_os = "windows"));
+    }
 }

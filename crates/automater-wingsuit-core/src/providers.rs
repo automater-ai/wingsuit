@@ -417,6 +417,10 @@ impl HttpPlanner {
                 frame.width, frame.height
             ));
         }
+        if req.frame.is_none() && req.tree.elements.iter().all(|el| el.bounds.width == 0 || el.bounds.height == 0) {
+            out.push_str("No screen coordinates are available. Use named controls (press #N, type #N text) \
+                          or explicit instructions from the user. Never guess a location.\n");
+        }
         if let Some(app) = &req.tree.target_app {
             out.push_str(&format!("Target app: {app}\n"));
         }
@@ -444,6 +448,10 @@ impl HttpPlanner {
         if !visible_elements.is_empty() {
             out.push_str("Accessible elements:\n");
             for el in visible_elements {
+                if el.bounds.width == 0 || el.bounds.height == 0 {
+                    out.push_str(&format!("#{} [{}] \"{}\"\n", el.ref_id, el.role, el.label.trim()));
+                    continue;
+                }
                 out.push_str(&format!(
                     "#{} [{}] \"{}\" ({},{},{}x{})\n",
                     el.ref_id,
@@ -1645,6 +1653,14 @@ mod tests {
         assert!(prompt.contains("#3 "));
         assert!(prompt.contains("#57 "));
         assert!(!prompt.contains("#58 "));
+
+        let mut by_name = req.clone();
+        for el in &mut by_name.tree.elements { el.bounds = Rect::default(); }
+        let prompt = HttpPlanner::format_user_prompt(&by_name);
+        assert!(prompt.contains("press #N"));
+        assert!(prompt.contains("#3 [Button] \"Item 3\"\n"));
+        assert!(!prompt.contains("0,0,0x0"));
+        assert!(!prompt.contains("Password"));
 
         let sys = HttpPlanner::build_system_prompt(&req);
         assert!(sys.contains("under 12 words"));

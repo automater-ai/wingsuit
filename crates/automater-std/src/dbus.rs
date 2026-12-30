@@ -12,6 +12,9 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_os = "linux")]
+mod descriptor;
+
 const MAX_DBUS_DEPTH: usize = 64;
 
 #[derive(Debug)]
@@ -482,6 +485,13 @@ pub struct Connection {
 }
 
 #[cfg(unix)]
+impl std::os::fd::AsFd for Connection {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+#[cfg(unix)]
 impl Connection {
     pub fn session() -> Result<Self, DbusError> {
         let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -490,15 +500,15 @@ impl Connection {
     }
 
     pub fn connect_address(addr: &str) -> Result<Self, DbusError> {
-        Self::connect(addr, None)
+        Self::connect(addr, None, false)
     }
 
     /// Gives up when the other side takes longer than this for an answer, now and later on.
     pub fn connect_within(addr: &str, timeout: std::time::Duration) -> Result<Self, DbusError> {
-        Self::connect(addr, Some(timeout))
+        Self::connect(addr, Some(timeout), false)
     }
 
-    fn connect(addr: &str, timeout: Option<std::time::Duration>) -> Result<Self, DbusError> {
+    fn connect(addr: &str, timeout: Option<std::time::Duration>, negotiate_fds: bool) -> Result<Self, DbusError> {
         let stream = connect_unix_address(addr)?;
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
@@ -508,7 +518,7 @@ impl Connection {
             pending_incoming: std::collections::VecDeque::new(),
             unique_name: String::new(),
         };
-        conn.sasl_auth()?;
+        conn.sasl_auth(negotiate_fds)?;
         let reply = conn.call_method(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -602,7 +612,7 @@ impl Connection {
         Ok(serial)
     }
 
-    fn sasl_auth(&mut self) -> Result<(), DbusError> {
+    fn sasl_auth(&mut self, negotiate_fds: bool) -> Result<(), DbusError> {
         let uid = unsafe { libc::getuid() };
         let uid_str = uid.to_string();
         let uid_hex = crate::hex::encode(uid_str.as_bytes());
@@ -614,6 +624,14 @@ impl Connection {
         let line = read_crlf_line(&mut self.stream)?;
         if !line.starts_with("OK ") {
             return Err(DbusError::Protocol(format!("D-Bus SASL rejected: {line}")));
+        }
+        if negotiate_fds {
+            self.stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+            let response = read_crlf_line(&mut self.stream)?;
+            // A broker without descriptor passing can still carry ordinary calls.
+            if response != "AGREE_UNIX_FD" && !response.starts_with("ERROR") {
+                return Err(DbusError::Protocol("invalid FD negotiation response".into()));
+            }
         }
         self.stream.write_all(b"BEGIN\r\n")?;
         self.stream.flush()?;
@@ -851,6 +869,10 @@ pub fn encode_signal(
 }
 
 pub fn read_message<R: Read>(r: &mut R) -> Result<Message, DbusError> {
+    read_wire_message(r, false).map(|(message, _)| message)
+}
+
+fn read_wire_message<R: Read>(r: &mut R, allow_fd: bool) -> Result<(Message, bool), DbusError> {
     let mut fixed = [0u8; 16];
     r.read_exact(&mut fixed)?;
     let le = match fixed[0] {
@@ -916,13 +938,17 @@ pub fn read_message<R: Read>(r: &mut R) -> Result<Message, DbusError> {
         _ => None,
     };
     let body_sig = get_str(8).unwrap_or_default();
-    let body = if body_sig.is_empty() || body_bytes.is_empty() {
+    // The only descriptor-bearing reply supported here is a single handle
+    // referencing entry zero of a single-element SCM_RIGHTS array.
+    let descriptor = allow_fd && body_sig == "h" && body_bytes == [0; 4]
+        && matches!(fields.get(&9), Some(Value::Uint32(1)));
+    let body = if descriptor || body_sig.is_empty() || body_bytes.is_empty() {
         Vec::new()
     } else {
         WireReader::new(&body_bytes, le).read_values(&body_sig)?
     };
 
-    Ok(Message {
+    Ok((Message {
         msg_type,
         flags,
         serial,
@@ -934,7 +960,7 @@ pub fn read_message<R: Read>(r: &mut R) -> Result<Message, DbusError> {
         destination: get_str(6),
         sender: get_str(7),
         body,
-    })
+    }, descriptor))
 }
 
 #[cfg(unix)]

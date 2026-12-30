@@ -79,3 +79,15 @@ pub fn show_window(app: &AppHandle) {
         crate::bar::summon_compact(&app, true);
     });
 }
+
+/// Show or hide Mini's own Tauri tray icon without dropping it (preserving
+/// Linux D-Bus AppIndicator stability when yielding to Core's single tray icon).
+#[cfg(feature = "official")]
+pub fn set_visible(app: &AppHandle, visible: bool) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_handle.tray_by_id("mini") {
+            let _ = tray.set_visible(visible);
+        }
+    });
+}

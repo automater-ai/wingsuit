@@ -562,6 +562,8 @@ export interface WingsuitState {
     codeSent: boolean;
     credits: number | null;
     included: number | null;
+    includedLimit?: number | null;
+    plannerModel?: string | null;
     ready: boolean;
     audioAllowed?: boolean;
     isSuperAdmin?: boolean;

@@ -24,6 +24,7 @@ pub mod seat;
 pub mod session;
 pub mod surface;
 pub mod target;
+pub mod tray_projector;
 
 pub const PROTOCOL_VERSION: &str = "wingsuit.v1";
 

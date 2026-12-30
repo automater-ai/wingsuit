@@ -12,6 +12,8 @@ mod calibration;
 mod capture;
 mod chats;
 mod commands;
+#[cfg(feature = "official")]
+mod core_supervisor;
 mod corrections;
 mod dictation;
 mod dictionary;
@@ -132,7 +134,7 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir()?;
             let resource_dir = app.path().resource_dir().ok();
             let version = app.package_info().version.to_string();
-            let mut host = state::MiniHost::for_app_data_dir(app_data_dir, resource_dir, version);
+            let mut host = state::MiniHost::for_app_data_dir(app_data_dir.clone(), resource_dir, version);
             let (keys, key_events) = mpsc::channel();
             let plugin = hotkey::PluginRegistrar { app: app.handle().clone(), keys: keys.clone() };
             // Windows listens beside other apps' hotkeys; elsewhere the plugin registers it.
@@ -173,6 +175,11 @@ pub fn run() {
                 let _ = handle.emit("mini://wingsuit-voice-final", cmd);
             });
             tray::install(app.handle())?;
+            #[cfg(feature = "official")]
+            {
+                let bridge = core_supervisor::start(app.handle(), &app_data_dir);
+                app.manage(bridge);
+            }
             // Dedicated non-fatal global summon chords (`Ctrl+Alt+W/K/N/V`):
             // - Record registration success in `MiniState.shortcut_status`.
             // - Skip when Mini's hotkey recorder is active in a focused window.
@@ -598,6 +605,10 @@ pub fn run() {
             // Quit during a take still gives the seat back, and the speak
             // endpoint takes its file with it.
             if let RunEvent::Exit = event {
+                #[cfg(feature = "official")]
+                if let Some(bridge) = app.try_state::<core_supervisor::OfficialCoreBridge>() {
+                    bridge.shutdown();
+                }
                 settings_window::close(app);
                 bar::flush_saved_position(app);
                 let host = app.state::<state::MiniHost>();

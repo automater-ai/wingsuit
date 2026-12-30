@@ -7,7 +7,7 @@
 use automater_wingsuit_core::{Rect, SemanticElement};
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::{look, picture, read};
+pub(crate) use native::{look, picture, read, WaylandView};
 
 /// An app may have thousands of elements. Reading more of them would only slow the order down.
 const MOST_VISITED: usize = 1000;
@@ -1651,6 +1651,163 @@ mod native {
             tree.elements.extend(windows);
         }
         Ok((tree, reader))
+    }
+
+    /// Native Wayland does not disclose screen coordinates for other applications.
+    /// Keep the accessibility object's identity and invoke it by that identity. Window
+    /// offsets must never become monitor coordinates or password blackout rectangles.
+    #[derive(Default)]
+    pub(crate) struct WaylandView {
+        pub(crate) tree: SemanticTree,
+        ids: Vec<Id>,
+        top: Option<Id>,
+        others: Vec<Id>,
+    }
+
+    impl WaylandView {
+        pub(crate) fn available() -> bool {
+            Bus::open().is_some()
+        }
+
+        pub(crate) fn read() -> Result<Self> {
+            Self::inspect(false)
+        }
+
+        /// Window-relative offsets cannot mask a monitor. If a protected field
+        /// could be visible, use named controls alone. A positive result is only
+        /// a preflight for local review, never proof of global window coverage.
+        pub(crate) fn for_picture() -> Option<Self> {
+            let view = Self::inspect(true).ok()?;
+            (view.top.is_some() && !view.ids.is_empty()
+                && !view.tree.elements.iter().any(|el| el.sensitive)).then_some(view)
+        }
+
+        pub(crate) fn unchanged(&self, other: &Self) -> bool {
+            self.top == other.top && self.others == other.others && self.ids == other.ids
+                && self.tree.elements == other.tree.elements
+        }
+
+        fn inspect(picture: bool) -> Result<Self> {
+            let Some(mut bus) = Bus::open() else { return Ok(Self::default()) };
+            let root = ("org.a11y.atspi.Registry".into(), "/org/a11y/atspi/accessible/root".into());
+            let apps = ids(bus.one((&root, ACCESSIBLE, "GetChildren", vec![])));
+            let post = ("org.freedesktop.DBus".into(), "/org/freedesktop/DBus".into());
+            let owners = bus.ask(&apps.iter().map(|app| {
+                (&post, "org.freedesktop.DBus", "GetConnectionUnixProcessID", vec![Value::String(app.0.clone())])
+            }).collect::<Vec<_>>());
+            if picture && owners.iter().any(|pid| pid.as_ref().and_then(number).is_none()) {
+                return Ok(Self::default());
+            }
+            let others = apps.iter().zip(owners).filter_map(|(app, owner)| {
+                let pid = number(owner.as_ref()?)? as u32;
+                (pid != std::process::id()).then_some(app)
+            });
+            let children = bus.all(others, "GetChildren");
+            if picture && children.iter().any(Option::is_none) { return Ok(Self::default()) }
+            let tops: Vec<_> = children.into_iter().flat_map(ids).collect();
+            let states = bus.all(&tops, "GetState");
+            if picture && states.iter().any(Option::is_none) { return Ok(Self::default()) }
+            let mut main = None;
+            let mut others = Vec::new();
+            let visible: Vec<_> = tops.into_iter().zip(states).filter_map(|(top, flags)| {
+                let flags = bits(flags);
+                let active = flags & state::ACTIVE != 0;
+                (flags & state::SHOWING != 0 && (picture || active)).then_some((top, active))
+            }).collect();
+            let roles = bus.all(visible.iter().map(|(top, _)| top), "GetRole");
+            if bus.late { return Ok(Self::default()) }
+            for ((top, active), role) in visible.into_iter().zip(roles) {
+                // GNOME Shell's stage stays ACTIVE while an app has the keyboard.
+                // Only application frames, dialogs and alerts identify a foreground app.
+                match role.as_ref().and_then(number) {
+                    Some(2 | 16 | 23) if active => {
+                        if main.replace(top).is_some() { return Ok(Self::default()) }
+                    }
+                    Some(2 | 16 | 23) => others.push(top),
+                    None if picture => return Ok(Self::default()),
+                    _ => {}
+                }
+            }
+            let Some(top) = main else { return Ok(Self::default()) };
+            // Background windows (including Plasma's desktop and panel) can
+            // show passwords too. Bound the work and withhold on uncertainty.
+            if others.len() > 16 { return Ok(Self::default()) }
+            for other in &others {
+                let Some((reader, _, _)) = Self::window(bus, other, true)? else { return Ok(Self::default()) };
+                bus = reader.bus;
+                bus.go_on();
+            }
+            let Some((mut reader, name, window)) = Self::window(bus, &top, picture)? else {
+                return Ok(Self::default());
+            };
+            reader.bus.go_on();
+            reader.fill(std::slice::from_ref(&top), &window, &[]);
+            if reader.bus.late { return Ok(Self::default()) }
+            let mut tree = SemanticTree { target_app: name, ..SemanticTree::default() };
+            let mut ids = Vec::new();
+            for found in reader.found.into_iter().filter(|f| f.told && f.spot.id.0 == top.0) {
+                ids.push(found.spot.id);
+                tree.elements.push(SemanticElement { bounds: Rect::default(), ..found.element });
+            }
+            count(&mut tree);
+            Ok(Self { tree, ids, top: Some(top), others })
+        }
+
+        fn window(mut bus: Bus, top: &Id, picture: bool) -> Result<Option<(Reader, Option<String>, Rect)>> {
+            let app = (top.0.clone(), "/org/a11y/atspi/accessible/root".to_string());
+            let name = bus.one(get(&app, "Name")).as_ref().and_then(text);
+            let kit = bus.one(property(&app, "org.a11y.atspi.Application", "ToolkitName"));
+            let kit = kit.as_ref().and_then(text).unwrap_or_default();
+            let gtk4 = kit == "GTK";
+            let size = bus.one((top, COMPONENT, "GetExtents", vec![Value::Uint32(gtk4.into())]));
+            let [x, y, w, h] = frame_of(size);
+            if w <= 0 || h <= 0 || bus.late { return Ok(None) }
+            let mut reader = Reader {
+                bus, window: 0, active: true, gtk3: kit == "gtk", gtk4,
+                browser: matches!(&kit[..], "Chromium" | "Gecko"), kit, is_twin: false,
+                top: top.clone(), fit: Fit { from: [x.into(), y.into()], to: [0., 0.], scale: 1. },
+                found: vec![], menu_open: false, parts: vec![], blank: 0, page: Page::Unread,
+                blind: vec![], tips: vec![], small: vec![], last: 0,
+            };
+            let window = Rect { width: w as u32, height: h as u32, ..Rect::default() };
+            if picture {
+                let (secrets, unknown) = reader.secrets(std::slice::from_ref(top), &window, &[], IN_FRONT)?;
+                if !secrets.is_empty() || !unknown.is_empty() { return Ok(None) }
+            }
+            Ok(Some((reader, name, window)))
+        }
+
+        pub(crate) fn require_focus(&self, reference: u32) -> Result<()> {
+            let current = Self::read()?;
+            let index = reference.wrapping_sub(1) as usize;
+            if current.top != self.top || current.ids.get(index) != self.ids.get(index) ||
+                !current.tree.find_ref(reference).is_some_and(|el| el.focused && !el.sensitive && el.enabled) {
+                bail!("The field did not take focus. Nothing was typed.");
+            }
+            Ok(())
+        }
+
+        pub(crate) fn act(&self, reference: u32, focus: bool, check: impl FnOnce() -> Result<()>) -> Result<()> {
+            let current = Self::read()?;
+            let index = reference.wrapping_sub(1) as usize;
+            let id = self.ids.get(index).context("This control is no longer available.")?;
+            let element = self.tree.find_ref(reference).context("Unknown control.")?;
+            if current.top != self.top || current.ids.get(index) != Some(id) ||
+                current.tree.find_ref(reference) != Some(element) || !element.enabled || element.sensitive {
+                bail!("The control changed or is protected. Try again.");
+            }
+            let mut bus = Bus::open().context("The accessibility service is unavailable.")?;
+            check()?;
+            let reply = if focus {
+                bus.one((id, COMPONENT, "GrabFocus", vec![]))
+            } else {
+                bus.one((id, "org.a11y.atspi.Action", "DoAction", vec![Value::Int32(0)]))
+            };
+            if !matches!(reply, Some(Value::Bool(true))) {
+                bail!("The app did not accept the action.");
+            }
+            Ok(())
+        }
     }
 
     #[derive(PartialEq)]

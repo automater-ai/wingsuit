@@ -96,6 +96,8 @@ pub struct RawFrame {
 pub trait PlatformDriver: Send + Sync {
     fn platform_name(&self) -> &'static str;
     fn capabilities(&self) -> TargetCapabilities;
+    /// Per-frame desktop grants must be checked again even within the hot-frame TTL.
+    fn reuse_frame(&self) -> bool { true }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>> {
         Ok(None)
     }
@@ -202,7 +204,7 @@ impl<D: PlatformDriver + 'static> WingsuitTarget for LocalDesktopTarget<D> {
         scope: &'a CaptureScope,
     ) -> BoxFuture<'a, Result<Option<FrameEnvelope>>> {
         Box::pin(async move {
-            if is_of_the_screen(scope) {
+            if self.driver.reuse_frame() && is_of_the_screen(scope) {
                 if let Ok(slot) = self.hot_frame.lock() {
                     if let Some((at, of, env)) = slot.as_ref() {
                         if of == scope && at.elapsed() <= HOT_FRAME_TTL {
@@ -253,7 +255,7 @@ impl<D: PlatformDriver + 'static> WingsuitTarget for LocalDesktopTarget<D> {
                 jpeg_bytes,
                 password_blackout_applied: true,
             };
-            if is_of_the_screen(scope) {
+            if self.driver.reuse_frame() && is_of_the_screen(scope) {
                 if let Ok(mut slot) = self.hot_frame.lock() {
                     *slot = Some((Instant::now(), scope.clone(), env.clone()));
                 }

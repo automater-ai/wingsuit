@@ -200,7 +200,7 @@ pub fn open(app: &AppHandle, requested_tab: Option<&str>, toggle: bool) -> Resul
             }
             let _ = existing.unminimize();
             let _ = existing.show();
-            let _ = existing.set_focus();
+            focus_webview_window(&existing);
             let _ = app_handle.emit_to(SETTINGS_WINDOW, SETTINGS_TAB_EVENT, &tab_owned);
             emit_window_state(&app_handle, true, Some(&tab_owned));
             return;
@@ -248,7 +248,7 @@ pub fn open(app: &AppHandle, requested_tab: Option<&str>, toggle: bool) -> Resul
                     let _ = win.set_position(at);
                 }
                 let _ = win.show();
-                let _ = win.set_focus();
+                focus_webview_window(&win);
                 emit_window_state(&app_handle, true, Some(&tab_owned));
             }
             Err(err) => {
@@ -260,6 +260,21 @@ pub fn open(app: &AppHandle, requested_tab: Option<&str>, toggle: bool) -> Resul
     .map_err(|e| format!("settings_window_dispatch_failed: {e}"))?;
 
     Ok(true)
+}
+
+/// Focuses a Tauri WebviewWindow without triggering tao's synthetic left-Alt injection on Windows.
+pub(crate) fn focus_webview_window(win: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = automater_os_control::focus_window_without_synthetic_alt(hwnd.0 as isize);
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win.set_focus();
+    }
 }
 
 /// Hides the standalone Settings pop-up window cleanly from any thread.

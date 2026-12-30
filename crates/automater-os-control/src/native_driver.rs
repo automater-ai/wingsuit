@@ -337,6 +337,8 @@ fn tool_exists(name: &str) -> bool {
 #[derive(Default)]
 pub struct NativePlatformDriver {
     last_tree: Mutex<SemanticTree>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<Arc<crate::Wayland>>,
     #[cfg(windows)]
     window: Option<Arc<win::BoundWindow>>,
     #[cfg(windows)]
@@ -361,6 +363,11 @@ impl NativePlatformDriver {
     /// they are in no list. `CaptureScope::OtherApps` is the picture that goes with it.
     pub fn for_other_apps(seat: Arc<WingsuitSeatArbiter>) -> Self {
         Self { others: Some(Arc::default()), ..Self::for_seat(seat) }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn for_wayland(seat: Arc<WingsuitSeatArbiter>, wayland: Arc<crate::Wayland>) -> Self {
+        Self { wayland: Some(wayland), ..Self::for_seat(seat) }
     }
 
     /// What this program calls itself when it is in the way. Without this: Mini.
@@ -489,6 +496,14 @@ impl PlatformDriver for NativePlatformDriver {
         if self.window.is_some() {
             return TargetCapabilities { screen_stream: true, accessibility_tree: true, ..Default::default() };
         }
+        #[cfg(target_os = "linux")]
+        if let Some(device) = &self.wayland {
+            return TargetCapabilities {
+                screen_stream: device.can_capture(),
+                accessibility_tree: true, background_act: true, drive_act: true,
+                ..Default::default()
+            };
+        }
         TargetCapabilities {
             screen_stream: true,
             accessibility_tree: true,
@@ -504,11 +519,33 @@ impl PlatformDriver for NativePlatformDriver {
         if self.window.is_some() {
             return Ok(None);
         }
+        #[cfg(target_os = "linux")]
+        if self.wayland.is_some() { return Ok(Some(crate::wayland::HERE)); }
         self.others.as_ref().map_or_else(pointer, |others| others.pointer())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reuse_frame(&self) -> bool {
+        self.wayland.is_none()
     }
 
     fn capture_raw<'a>(&'a self, scope: &'a CaptureScope) -> BoxFuture<'a, Result<Option<RawFrame>>> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(device) = self.wayland.clone() {
+                let control = match scope {
+                    CaptureScope::OtherApps { display_index: 0 } => true,
+                    CaptureScope::WholeDisplay { display_index: 0 } => false,
+                    _ => return Ok(None),
+                };
+                let stops = STOPS.load(SeqCst);
+                let seat = self.seat.clone();
+                return automater_std::runtime::spawn_blocking(move || device.picture(control, || {
+                    go_on(stops)?;
+                    if control { Self::require_owner(seat.as_deref())?; }
+                    Ok(())
+                })).await.context("Wayland capture failed")?;
+            }
             if matches!(scope, CaptureScope::AiFleetOnly) {
                 return Ok(None);
             }
@@ -553,6 +590,10 @@ impl PlatformDriver for NativePlatformDriver {
                     .await
                     .context("background accessibility worker join failed");
             }
+            #[cfg(target_os = "linux")]
+            if let Some(wayland) = self.wayland.clone() {
+                return automater_std::runtime::spawn_blocking(move || wayland.read()).await.context("Wayland reader failed")?;
+            }
             let (app, others) = (self.app.clone(), self.others.is_some());
             let tree = automater_std::runtime::spawn_blocking(move || match app {
                 Some(app) => app.read(),
@@ -576,6 +617,12 @@ impl PlatformDriver for NativePlatformDriver {
             #[cfg(windows)]
             if let Some(background) = &self.background {
                 return Ok(background.shown());
+            }
+            #[cfg(target_os = "linux")]
+            if self.wayland.is_some() {
+                let places = places.to_vec();
+                return automater_std::runtime::spawn_blocking(move || crate::Wayland::look(&places))
+                    .await.context("Wayland inspection failed")?;
             }
             let (app, places) = (self.app.clone(), places.to_vec());
             #[cfg(windows)]
@@ -602,6 +649,16 @@ impl PlatformDriver for NativePlatformDriver {
     fn reach<'a>(&'a self, places: &'a [(i32, i32)]) -> BoxFuture<'a, Result<Option<Result<SemanticTree>>>> {
         Box::pin(async move {
             let stops = STOPS.load(SeqCst);
+            #[cfg(target_os = "linux")]
+            if let Some(wayland) = self.wayland.clone() {
+                let seat = self.seat.clone();
+                let places = places.to_vec();
+                return automater_std::runtime::spawn_blocking(move || wayland.reach(&places, || {
+                    go_on(stops)?;
+                    Self::require_owner(seat.as_deref())
+                }))
+                    .await.context("Wayland inspection failed")?.map(Some).map_err(|why| self.host_error(why));
+            }
             // One window for Guide only, or Background: nothing has to come forward.
             #[cfg(windows)]
             if self.window.is_some() || self.background.is_some() {
@@ -646,6 +703,29 @@ impl PlatformDriver for NativePlatformDriver {
             }
         }
         let started = Instant::now();
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = self.wayland.clone() {
+            let named = matches!(cmd.command, Command::PressElement { .. } | Command::FocusElement { .. });
+            // TypeElement can attest focus, but the portal cannot attest the typed text.
+            if named || matches!(cmd.command, Command::TypeElement { .. }) || is_platform_input(&cmd.command) {
+                let (seat, command) = (self.seat.clone(), cmd.command.clone());
+                automater_std::runtime::spawn_blocking(move || {
+                    wayland.dispatch(&command, || {
+                        go_on(stops)?;
+                        Self::require_owner(seat.as_deref())
+                    })
+                }).await.context("Wayland dispatch failed")?.map_err(|why| self.host_error(why))?;
+                return Ok(ActionResult {
+                    ok: true,
+                    message: if named { "The app accepted the action." } else { "Sent through the Wayland portal." }.into(),
+                    verification: ActionVerification {
+                        state: if named { VerificationState::Verified } else { VerificationState::Unverified },
+                        reason: if named { "atspi_action" } else { "wayland_portal_dispatched" }.into(),
+                    },
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
         match &cmd.command {
             Command::Open { target } => {
                 Self::require_owner(self.seat.as_deref())?;
@@ -796,6 +876,11 @@ impl PlatformDriver for NativePlatformDriver {
                 return Ok(());
             }
             let stops = STOPS.fetch_add(1, SeqCst);
+            #[cfg(target_os = "linux")]
+            if let Some(wayland) = &self.wayland {
+                wayland.stop();
+                return Ok(());
+            }
             automater_std::runtime::spawn_blocking(move || release_platform_inputs(stops))
                 .await
                 .context("release inputs join failed")?
@@ -2471,6 +2556,25 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_does_not_fall_back_to_x11_for_pixels_pointer_or_unowned_input() {
+        let driver = NativePlatformDriver {
+            wayland: Some(Arc::new(crate::Wayland::new(|_| panic!("no input without a seat")))),
+            ..Default::default()
+        }.called("Lite");
+        let caps = driver.capabilities();
+        assert!(!caps.screen_stream && caps.accessibility_tree && caps.background_act && caps.drive_act);
+        assert!(!driver.reuse_frame());
+        assert_eq!(driver.pointer_position().unwrap(), Some(crate::wayland::HERE));
+        let frame = automater_std::runtime::block_on(driver.capture_raw(&CaptureScope::WholeDisplay { display_index: 0 })).unwrap();
+        assert!(frame.is_none());
+        let refused = automater_std::runtime::block_on(driver.reach(&[(4, 8)])).unwrap_err();
+        assert!(refused.to_string().contains("on standby"));
+        let err = driver.host_error(automater_std::err::Error::msg(crate::MINI_IN_THE_WAY));
+        assert_eq!(err.to_string(), "Lite is in the way. Move it, then try again.");
     }
 
     /// Nobody can bring this app to the front: it is not there.

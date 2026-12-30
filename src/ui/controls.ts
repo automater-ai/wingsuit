@@ -528,7 +528,7 @@ function renderGeneralTab(view: View): string {
         <div class="sp-row">
           <div class="sp-row-copy">
             <span class="sp-row-title">Update channel</span>
-            <span class="sp-row-sub">${state.official ? '' : 'Community · '}v${escapeHtml(state.version)} · Local · No account</span>
+            <span class="sp-row-sub">${state.official ? '' : 'Community · '}v${escapeHtml(state.version)} · ${state.official && state.wingsuit?.hosted?.connected ? 'Automater account connected' : 'Local · No account'}</span>
           </div>
           <div class="sp-row-ctrl">
             <div class="sp-seg" role="group" aria-label="Update channel">

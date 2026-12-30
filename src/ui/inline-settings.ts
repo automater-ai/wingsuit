@@ -267,7 +267,7 @@ function renderOfficialAccountCard(view: View): string {
   }
 
   const credits = acct.credits ?? 0;
-  const maxRef = Math.max(250, acct.included ?? 250, credits);
+  const maxRef = Math.max(250, acct.includedLimit ?? acct.included ?? 250, credits);
   const pct = Math.max(4, Math.min(100, Math.round((credits / maxRef) * 100)));
   const low = credits <= 25;
   const creditsLabel = acct.credits == null

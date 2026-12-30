@@ -272,7 +272,12 @@ impl SafetyGate {
                 let typed = typed_by(cmd, &ctx.held);
                 (!typed.is_empty() || presses_the_focused(cmd)).then(Vec::new)?
             }
-            _ => vec![ctx.tree.as_ref()?.find_ref(element_ref_of(cmd)?)?.bounds.center()],
+            _ => {
+                // Object-only accessibility targets have no screen location.
+                // Inspect the active app without moving the pointer to (0, 0).
+                let bounds = &ctx.tree.as_ref()?.find_ref(element_ref_of(cmd)?)?.bounds;
+                if bounds.width == 0 || bounds.height == 0 { vec![] } else { vec![bounds.center()] }
+            }
         })
     }
 
@@ -456,7 +461,8 @@ impl SafetyGate {
             | Command::Scroll { x, y, .. }
             | Command::Drag { x2: x, y2: y, .. } => self.pointer = Some((*x, *y)),
             _ if element_ref_of(cmd).is_some() => {
-                self.pointer = named.map(|el| el.bounds.center()).or(self.pointer);
+                self.pointer = named.filter(|el| el.bounds.width > 0 && el.bounds.height > 0)
+                    .map(|el| el.bounds.center()).or(self.pointer);
             }
             _ => {}
         }
@@ -2302,6 +2308,22 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn named_controls_without_coordinates_are_checked_without_pointing_at_the_origin() {
+        let mut tree = sample_tree();
+        for el in &mut tree.elements { el.bounds = Rect::default(); }
+        let mut gate = SafetyGate::default();
+        let ctx = SafetyContext { mode: ExecutionMode::Drive, tree: Some(tree), ..Default::default() };
+        let press = Command::PressElement { ref_id: 2 };
+        assert_eq!(gate.meets(&press, &ctx), Some(vec![]));
+        assert_eq!(gate.assess(&press, &ctx).tier, SafetyTier::Tier2AlwaysConfirm);
+        assert_eq!(gate.pointer, None);
+        let fill = Command::TypeElement { ref_id: 3, text: "hello".into() };
+        assert_eq!(gate.assess(&fill, &ctx).verdict, SafetyVerdict::Deny);
+        let click = Command::Click { x: 0, y: 0, button: crate::MouseButton::Left, count: 1 };
+        assert_eq!(gate.meets(&click, &ctx), Some(vec![(0, 0)]));
     }
 
     #[test]
