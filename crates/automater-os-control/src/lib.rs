@@ -24,6 +24,8 @@ mod picked_app;
 pub mod platforms;
 pub mod privacy;
 #[cfg(target_os = "linux")]
+pub mod x11;
+#[cfg(target_os = "linux")]
 mod xwayland;
 #[cfg(target_os = "linux")]
 mod wayland;

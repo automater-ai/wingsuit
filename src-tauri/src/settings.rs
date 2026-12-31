@@ -16,8 +16,13 @@ const SETTINGS_FILE: &str = "settings.json";
 pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 pub const MAX_APP_VOICE_PROFILES: usize = 64;
 pub const MAX_APP_PROFILE_KEY_LEN: usize = 64;
-/// Not Ctrl+Alt+Space: on Windows Claude desktop's quick entry registers
-/// that, and macOS switches input sources with Ctrl+Option+Space.
+/// Default global dictation chord: `Ctrl+Win` on Windows (via low-level key
+/// listener, masking Start menu), and `Ctrl+Alt+Shift+Space` on macOS/Linux
+/// (where OS global shortcut registrars require a non-modifier key and
+/// `Ctrl+Alt+Space` / `Ctrl+Option+Space` conflict with Claude / macOS input).
+#[cfg(windows)]
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Win";
+#[cfg(not(windows))]
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+Space";
 pub const DEFAULT_VOICE: &str = "af_heart";
 
@@ -100,14 +105,14 @@ pub enum VoiceLens {
     Code,
 }
 
-/// Horizon Drift surface & accent palette preset (`satin-mist` default | `matte-charcoal` | `lite-blue` | `deep-navy`).
+/// Horizon Drift surface & accent palette preset (`satin-mist` | `matte-charcoal` | `lite-blue` | `deep-navy` default).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorStyle {
-    #[default]
     SatinMist,
     MatteCharcoal,
     LiteBlue,
+    #[default]
     DeepNavy,
 }
 
@@ -139,13 +144,13 @@ pub enum IdlePillStyle {
     ColorBars,
 }
 
-/// Overall vertical & typography spacing density (`compact` | `balanced` | `airy` default).
+/// Overall vertical & typography spacing density (`compact` | `balanced` default | `airy`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DensityStyle {
     Compact,
-    Balanced,
     #[default]
+    Balanced,
     Airy,
 }
 
@@ -221,7 +226,7 @@ fn default_window_width() -> u32 {
 }
 
 fn default_window_height() -> u32 {
-    54
+    52
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -343,16 +348,16 @@ impl Default for Settings {
             engine_provider: EngineProvider::Auto,
             // The bar shows hotkey takes; the pill is the choice in Settings.
             hud_enabled: false,
-            autostart: false,
+            autostart: true,
             update_channel: UpdateChannel::Stable,
             correction_learning: true,
             follow_core_look: false,
             accent: Accent::Mint,
-            color_style: ColorStyle::SatinMist,
+            color_style: ColorStyle::DeepNavy,
             corner_style: CornerStyle::Subtle,
             subnav_style: SubnavStyle::SoftWash,
             idle_pill_style: IdlePillStyle::SmallIcons,
-            density: DensityStyle::Airy,
+            density: DensityStyle::Balanced,
             font_size: FontSizeStyle::Medium,
             bar_layout: BarLayout::AmbientDock,
             bar_layout_v13_migrated: true,
@@ -801,11 +806,11 @@ mod tests {
     fn defaults_match_the_product_defaults() {
         let settings = Settings::default();
         assert_eq!(settings.settings_version, SettingsVersion::V3);
-        assert_eq!(settings.hotkey, "Ctrl+Alt+Shift+Space");
+        assert_eq!(settings.hotkey, DEFAULT_HOTKEY);
         assert_eq!(settings.hotkey_mode, HotkeyMode::Hold);
         assert_eq!(settings.engine_provider, EngineProvider::Auto);
         assert!(!settings.hud_enabled);
-        assert!(!settings.autostart);
+        assert!(settings.autostart);
         assert_eq!(settings.update_channel, UpdateChannel::Stable);
         assert_eq!(settings.mic_device_id, None);
         assert_eq!(settings.models_dir, None);
@@ -846,9 +851,20 @@ mod tests {
         assert_eq!(json["barLayout"], "ambient-dock");
         assert_eq!(json["barLayoutV13Migrated"], true);
         assert_eq!(json["defaultHotkeyAction"], "dictate");
-        assert_eq!(settings.density, DensityStyle::Airy);
-        assert_eq!(json["density"], "airy");
+        assert_eq!(settings.color_style, ColorStyle::DeepNavy);
+        assert_eq!(json["colorStyle"], "deep-navy");
+        assert_eq!(settings.density, DensityStyle::Balanced);
+        assert_eq!(json["density"], "balanced");
+        assert_eq!(settings.font_size, FontSizeStyle::Medium);
+        assert_eq!(json["fontSize"], "medium");
+        assert_eq!(settings.corner_style, CornerStyle::Subtle);
+        assert_eq!(json["cornerStyle"], "subtle");
+        assert_eq!(settings.subnav_style, SubnavStyle::SoftWash);
+        assert_eq!(json["subnavStyle"], "soft-wash");
+        assert_eq!(settings.idle_pill_style, IdlePillStyle::SmallIcons);
+        assert_eq!(json["idlePillStyle"], "small-icons");
         assert_eq!(default_window_width(), 444);
+        assert_eq!(default_window_height(), 52);
     }
 
     #[test]
@@ -1355,11 +1371,11 @@ mod tests {
         // Older file missing appearance/width keys defaults cleanly.
         fs::write(&path, serde_json::json!({ "note": "kept" }).to_string()).expect("write");
         let loaded = load(&path);
-        assert_eq!(loaded.color_style, ColorStyle::SatinMist);
+        assert_eq!(loaded.color_style, ColorStyle::DeepNavy);
         assert_eq!(loaded.corner_style, CornerStyle::Subtle);
         assert_eq!(loaded.subnav_style, SubnavStyle::SoftWash);
         assert_eq!(loaded.idle_pill_style, IdlePillStyle::SmallIcons);
-        assert_eq!(loaded.density, DensityStyle::Airy);
+        assert_eq!(loaded.density, DensityStyle::Balanced);
         assert_eq!(loaded.font_size, FontSizeStyle::Medium);
         assert_eq!(loaded.bar_width, None);
 
@@ -1380,11 +1396,11 @@ mod tests {
         )
         .expect("write");
         let loaded = load(&path);
-        assert_eq!(loaded.color_style, ColorStyle::SatinMist);
+        assert_eq!(loaded.color_style, ColorStyle::DeepNavy);
         assert_eq!(loaded.corner_style, CornerStyle::Subtle);
         assert_eq!(loaded.subnav_style, SubnavStyle::SoftWash);
         assert_eq!(loaded.idle_pill_style, IdlePillStyle::SmallIcons);
-        assert_eq!(loaded.density, DensityStyle::Airy);
+        assert_eq!(loaded.density, DensityStyle::Balanced);
         assert_eq!(loaded.font_size, FontSizeStyle::Medium);
         assert_eq!(loaded.bar_width, Some(MAX_USER_BAR_WIDTH));
 

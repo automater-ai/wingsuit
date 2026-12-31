@@ -1,9 +1,9 @@
-//! Pure-Rust RFC 1951 (DEFLATE) and RFC 1950 (zlib) encoder & decoder,
-//! including persistent multi-chunk zlib stream decompression for RFB/VNC.
+//! Pure-Rust RFC 1951 (DEFLATE), RFC 1950 (zlib), and RFC 1952 (GZIP) encoder & decoder,
+//! including persistent multi-chunk zlib stream decompression for RFB/VNC and multi-member GZIP.
 
 use std::io::{self, Read, Write};
 
-use crate::hash::Adler32;
+use crate::hash::{crc32, Adler32};
 
 const MAX_BITS: usize = 15;
 const WINDOW_SIZE: usize = 32_768;
@@ -251,6 +251,12 @@ fn read_dynamic_tables<R: BitSource>(bits: &mut R) -> io::Result<(HuffmanTable, 
             "dynamic deflate code lengths overflow",
         ));
     }
+    if lengths.get(256).copied().unwrap_or(0) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dynamic deflate table missing end-of-block symbol 256",
+        ));
+    }
     let litlen = HuffmanTable::from_lengths(&lengths[..hlit])?;
     let dist = HuffmanTable::from_lengths(&lengths[hlit..])?;
     Ok((litlen, dist))
@@ -418,22 +424,25 @@ pub fn zlib_decompress_with_limit(input: &[u8], max_output_bytes: usize) -> io::
             "unsupported zlib compression method",
         ));
     }
+    if (cmf >> 4) > 7 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid zlib window size (CINFO > 7)",
+        ));
+    }
     if ((cmf as u16) * 256 + (flg as u16)) % 31 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid zlib header FCHECK",
         ));
     }
-    let mut offset = 2usize;
     if (flg & 0x20) != 0 {
-        offset += 4;
-        if input.len() < offset + 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated zlib preset dictionary",
-            ));
-        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zlib preset dictionary (FDICT) is not supported",
+        ));
     }
+    let offset = 2usize;
     let mut bits = SliceBitReader::new(&input[offset..]);
     let mut out = Vec::new();
     loop {
@@ -485,6 +494,14 @@ impl ZlibStreamDecoder {
         }
     }
 
+    /// Reset decoder state for reuse on a new RFC 1950 zlib stream without reallocating window capacity.
+    pub fn reset(&mut self) {
+        self.header_parsed = false;
+        self.window.clear();
+        self.finished = false;
+        self.adler = Adler32::new();
+    }
+
     /// Decompress a Z_SYNC_FLUSH-terminated zlib chunk (or full zlib stream) using persistent window.
     pub fn decompress_chunk(&mut self, chunk: &[u8]) -> io::Result<Vec<u8>> {
         self.decompress_chunk_with_limit(chunk, self.max_chunk_output_bytes)
@@ -508,19 +525,22 @@ impl ZlibStreamDecoder {
             }
             let cmf = chunk[0];
             let flg = chunk[1];
-            if (cmf & 0x0F) != 8 || ((cmf as u16) * 256 + (flg as u16)) % 31 != 0 {
+            if (cmf & 0x0F) != 8
+                || (cmf >> 4) > 7
+                || ((cmf as u16) * 256 + (flg as u16)) % 31 != 0
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid zlib header",
                 ));
             }
-            offset = if (flg & 0x20) != 0 { 6 } else { 2 };
-            if chunk.len() < offset {
+            if (flg & 0x20) != 0 {
                 return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated zlib FDICT",
+                    io::ErrorKind::InvalidData,
+                    "zlib preset dictionary (FDICT) is not supported",
                 ));
             }
+            offset = 2;
             self.header_parsed = true;
         }
         let mut bits = SliceBitReader::new(&chunk[offset..]);
@@ -757,15 +777,28 @@ pub struct DeflateDecoder<R: Read> {
     reader: R,
     decoded: Option<Vec<u8>>,
     pos: usize,
+    max_output_bytes: usize,
 }
 
 impl<R: Read> DeflateDecoder<R> {
     pub fn new(reader: R) -> Self {
+        Self::with_max_output(reader, DEFAULT_MAX_DEFLATE_OUTPUT)
+    }
+
+    pub fn with_max_output(reader: R, max_output_bytes: usize) -> Self {
         Self {
             reader,
             decoded: None,
             pos: 0,
+            max_output_bytes,
         }
+    }
+
+    /// Replace the underlying reader and reset decoder state (`flate2` 1.2.0 parity).
+    pub fn reset(&mut self, reader: R) -> R {
+        self.decoded = None;
+        self.pos = 0;
+        std::mem::replace(&mut self.reader, reader)
     }
 }
 
@@ -774,7 +807,7 @@ impl<R: Read> Read for DeflateDecoder<R> {
         if self.decoded.is_none() {
             let mut raw = Vec::new();
             self.reader.read_to_end(&mut raw)?;
-            self.decoded = Some(deflate_decompress(&raw)?);
+            self.decoded = Some(deflate_decompress_with_limit(&raw, self.max_output_bytes)?);
         }
         let data = self.decoded.as_ref().unwrap();
         let avail = data.len().saturating_sub(self.pos);
@@ -782,6 +815,252 @@ impl<R: Read> Read for DeflateDecoder<R> {
         buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+/// Pure-Rust RFC 1952 GZIP encoder (single member).
+pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
+    let deflated = deflate_compress(input);
+    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
+    // 10-byte RFC 1952 header: ID1=0x1F, ID2=0x8B, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=255
+    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
+    out.extend_from_slice(&deflated);
+    // 8-byte trailer: CRC32 (LE) + ISIZE mod 2^32 (LE)
+    out.extend_from_slice(&crc32(input).to_le_bytes());
+    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    out
+}
+
+/// Pure-Rust RFC 1952 GZIP decoder supporting all header flags (`FEXTRA`, `FNAME`,
+/// `FCOMMENT`, `FHCRC`), strict `CRC32` + `ISIZE` trailer checks, and concatenated multi-member streams.
+pub fn gzip_decompress(input: &[u8]) -> io::Result<Vec<u8>> {
+    gzip_decompress_with_limit(input, DEFAULT_MAX_DEFLATE_OUTPUT)
+}
+
+pub fn gzip_decompress_with_limit(input: &[u8], max_output_bytes: usize) -> io::Result<Vec<u8>> {
+    if input.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty gzip stream",
+        ));
+    }
+
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+
+    while pos < input.len() {
+        let member_header_start = pos;
+        if input.len() - pos < 18 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "gzip member too short",
+            ));
+        }
+        if input[pos] != 0x1F || input[pos + 1] != 0x8B {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid gzip magic header",
+            ));
+        }
+        if input[pos + 2] != 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported gzip compression method",
+            ));
+        }
+        let flg = input[pos + 3];
+        if (flg & 0xE0) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reserved gzip header flag bits set",
+            ));
+        }
+        pos += 10;
+
+        // FEXTRA (0x04)
+        if (flg & 0x04) != 0 {
+            if input.len() - pos < 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip FEXTRA length",
+                ));
+            }
+            let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+            pos += 2;
+            if input.len() - pos < xlen {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip FEXTRA payload",
+                ));
+            }
+            pos += xlen;
+        }
+
+        // FNAME (0x08) - NUL-terminated
+        if (flg & 0x08) != 0 {
+            let Some(nul_rel) = input[pos..].iter().position(|&b| b == 0) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unterminated gzip FNAME",
+                ));
+            };
+            pos += nul_rel + 1;
+        }
+
+        // FCOMMENT (0x10) - NUL-terminated
+        if (flg & 0x10) != 0 {
+            let Some(nul_rel) = input[pos..].iter().position(|&b| b == 0) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unterminated gzip FCOMMENT",
+                ));
+            };
+            pos += nul_rel + 1;
+        }
+
+        // FHCRC (0x02) - 16-bit LE CRC of header bytes up to here
+        if (flg & 0x02) != 0 {
+            if input.len() - pos < 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip FHCRC",
+                ));
+            }
+            let expected_crc16 = u16::from_le_bytes([input[pos], input[pos + 1]]);
+            let actual_crc16 = (crc32(&input[member_header_start..pos]) & 0xFFFF) as u16;
+            if actual_crc16 != expected_crc16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gzip header FHCRC mismatch",
+                ));
+            }
+            pos += 2;
+        }
+
+        let member_out_start = out.len();
+        let mut bits = SliceBitReader::new(&input[pos..]);
+        loop {
+            if decode_block_stream(&mut bits, &mut out, None, max_output_bytes)? {
+                break;
+            }
+        }
+        bits.align_byte();
+        let mut trailer = [0u8; 8];
+        bits.read_aligned_bytes(&mut trailer)?;
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+
+        let member_slice = &out[member_out_start..];
+        let actual_crc = crc32(member_slice);
+        if actual_crc != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gzip crc32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"),
+            ));
+        }
+        let actual_isize = member_slice.len() as u32;
+        if actual_isize != expected_isize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gzip isize mismatch: expected {expected_isize}, got {actual_isize}"),
+            ));
+        }
+
+        let consumed = bits.pos - (bits.bit_cnt as usize / 8);
+        pos += consumed;
+    }
+
+    Ok(out)
+}
+
+pub struct GzDecoder<R: Read> {
+    reader: R,
+    decoded: Option<Vec<u8>>,
+    pos: usize,
+    max_output_bytes: usize,
+}
+
+impl<R: Read> GzDecoder<R> {
+    pub fn new(reader: R) -> Self {
+        Self::with_max_output(reader, DEFAULT_MAX_DEFLATE_OUTPUT)
+    }
+
+    pub fn with_max_output(reader: R, max_output_bytes: usize) -> Self {
+        Self {
+            reader,
+            decoded: None,
+            pos: 0,
+            max_output_bytes,
+        }
+    }
+
+    pub fn reset(&mut self, reader: R) -> R {
+        self.decoded = None;
+        self.pos = 0;
+        std::mem::replace(&mut self.reader, reader)
+    }
+}
+
+impl<R: Read> Read for GzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.decoded.is_none() {
+            let mut raw = Vec::new();
+            self.reader.read_to_end(&mut raw)?;
+            self.decoded = Some(gzip_decompress_with_limit(&raw, self.max_output_bytes)?);
+        }
+        let data = self.decoded.as_ref().unwrap();
+        let avail = data.len().saturating_sub(self.pos);
+        let n = avail.min(buf.len());
+        buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+pub struct GzEncoder<W: Write> {
+    writer: W,
+    buf: Vec<u8>,
+    finished: bool,
+}
+
+impl<W: Write> GzEncoder<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            buf: Vec::new(),
+            finished: false,
+        }
+    }
+
+    pub fn reset(&mut self, mut writer: W) -> io::Result<W> {
+        if !self.finished {
+            let compressed = gzip_compress(&self.buf);
+            self.writer.write_all(&compressed)?;
+        }
+        self.buf.clear();
+        self.finished = false;
+        std::mem::swap(&mut self.writer, &mut writer);
+        Ok(writer)
+    }
+
+    pub fn finish(mut self) -> io::Result<W> {
+        if !self.finished {
+            let compressed = gzip_compress(&self.buf);
+            self.writer.write_all(&compressed)?;
+            self.finished = true;
+        }
+        Ok(self.writer)
+    }
+}
+
+impl<W: Write> Write for GzEncoder<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 

@@ -216,7 +216,7 @@ fn match_gh_key(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.len().saturating_sub(start) < 4 {
         return None;
     }
-    if bytes[start].to_ascii_lowercase() != b'g' || bytes[start + 1].to_ascii_lowercase() != b'h' {
+    if !bytes[start].eq_ignore_ascii_case(&b'g') || !bytes[start + 1].eq_ignore_ascii_case(&b'h') {
         return None;
     }
     if !matches!(
@@ -359,7 +359,7 @@ mod tests {
         );
         assert_eq!(painted, 4);
         // Inside (1,1) is solid black opaque.
-        let inner = (1 * 4 + 1) * 4;
+        let inner = (4 + 1) * 4;
         assert_eq!(&rgba[inner..inner + 4], &[0, 0, 0, 255]);
         // Outside (0,0) untouched.
         assert_eq!(&rgba[0..4], &[200, 200, 200, 200]);

@@ -85,6 +85,17 @@ pub fn open_for_sign_in() {
     let _ = platform::open_for_sign_in();
 }
 
+const CUSTOM_SECRET_B64_PREFIX: &str = "automater-secret-b64:";
+
+fn encode_prefixed_b64(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(
+        CUSTOM_SECRET_B64_PREFIX.len() + bytes.len().div_ceil(3) * 4,
+    );
+    encoded.push_str(CUSTOM_SECRET_B64_PREFIX);
+    encoded.push_str(&crate::base64::encode_standard(bytes));
+    encoded
+}
+
 pub mod credential {
     use std::any::Any;
     use super::Result;
@@ -93,6 +104,41 @@ pub mod credential {
         fn set_password(&self, password: &str) -> Result<()>;
         fn get_password(&self) -> Result<String>;
         fn delete_password(&self) -> Result<()>;
+        fn set_secret(&self, secret: &[u8]) -> Result<()> {
+            match std::str::from_utf8(secret) {
+                Ok(s) if !s.starts_with(super::CUSTOM_SECRET_B64_PREFIX) => self.set_password(s),
+                _ => {
+                    let mut encoded = super::encode_prefixed_b64(secret);
+                    let res = self.set_password(&encoded);
+                    crate::zeroize::Zeroize::zeroize(&mut encoded);
+                    res
+                }
+            }
+        }
+        fn get_secret(&self) -> Result<Vec<u8>> {
+            let mut s = self.get_password()?;
+            if let Some(b64) = s.strip_prefix(super::CUSTOM_SECRET_B64_PREFIX) {
+                let decoded = crate::base64::decode_standard(b64);
+                let bad_bytes = if decoded.is_err() {
+                    Some(s.as_bytes().to_vec())
+                } else {
+                    None
+                };
+                crate::zeroize::Zeroize::zeroize(&mut s);
+                return match decoded {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_) => Err(super::Error::BadEncoding(bad_bytes.unwrap())),
+                };
+            }
+            Ok(s.into_bytes())
+        }
+        /// Whether this backend stores arbitrary binary secrets via the default
+        /// `CUSTOM_SECRET_B64_PREFIX` password envelope (true for password-only custom
+        /// backends, false for native binary-capable backends).
+        #[doc(hidden)]
+        fn uses_b64_secret_envelope(&self) -> bool {
+            true
+        }
         fn as_any(&self) -> &dyn Any;
     }
 
@@ -128,10 +174,7 @@ pub fn default_credential_builder() -> Box<credential::CredentialBuilder> {
             service: &str,
             user: &str,
         ) -> Result<Box<credential::Credential>> {
-            let e = match target {
-                Some(t) => Entry::new_with_target(t, service, user)?,
-                None => Entry::new(service, user)?,
-            };
+            let e = Entry::new_native(target, service, user)?;
             Ok(Box::new(e))
         }
         fn as_any(&self) -> &dyn std::any::Any {
@@ -151,17 +194,28 @@ impl credential::CredentialApi for Entry {
     fn delete_password(&self) -> Result<()> {
         self.delete_password()
     }
+    fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        self.set_secret(secret)
+    }
+    fn get_secret(&self) -> Result<Vec<u8>> {
+        self.get_secret()
+    }
+    fn uses_b64_secret_envelope(&self) -> bool {
+        false
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 }
+
+type InMemoryVault = std::sync::Arc<Mutex<BTreeMap<(String, String), Vec<u8>>>>;
 
 #[derive(Clone)]
 pub struct Entry {
     target: Option<String>,
     service: String,
     user: String,
-    mock: Option<std::sync::Arc<Mutex<BTreeMap<(String, String), Vec<u8>>>>>,
+    mock: Option<InMemoryVault>,
     custom: Option<std::sync::Arc<credential::Credential>>,
 }
 
@@ -176,26 +230,18 @@ impl fmt::Debug for Entry {
 }
 
 impl Entry {
-    pub fn new(service: &str, user: &str) -> Result<Self> {
+    fn new_native(target: Option<&str>, service: &str, user: &str) -> Result<Self> {
         if service.is_empty() || user.is_empty() {
             return Err(Error::Invalid(
                 "service/user".into(),
                 "must be non-empty".into(),
             ));
         }
-        if let Some(builder) = DEFAULT_BUILDER
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let cred = builder.build(None, service, user)?;
-            return Ok(Self::new_with_credential(cred));
-        }
         #[cfg(windows)]
         {
-            let cred = Box::new(windows::WinCredential::new(None, service, user)?);
+            let cred = Box::new(windows::WinCredential::new(target, service, user)?);
             return Ok(Self {
-                target: None,
+                target: target.map(str::to_string),
                 service: service.to_string(),
                 user: user.to_string(),
                 mock: None,
@@ -204,7 +250,7 @@ impl Entry {
         }
         #[cfg(not(windows))]
         Ok(Self {
-            target: None,
+            target: target.map(str::to_string),
             service: service.to_string(),
             user: user.to_string(),
             mock: None,
@@ -212,37 +258,51 @@ impl Entry {
         })
     }
 
+    pub fn new(service: &str, user: &str) -> Result<Self> {
+        if service.is_empty() || user.is_empty() {
+            return Err(Error::Invalid(
+                "service/user".into(),
+                "must be non-empty".into(),
+            ));
+        }
+        // Clone the builder Arc and release the RwLock read guard BEFORE invoking
+        // `builder.build(...)` so builders cannot deadlock or recurse under lock.
+        let builder = DEFAULT_BUILDER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(builder) = builder {
+            let cred = builder.build(None, service, user)?;
+            return Ok(Self {
+                target: None,
+                service: service.to_string(),
+                user: user.to_string(),
+                mock: None,
+                custom: Some(std::sync::Arc::from(cred)),
+            });
+        }
+        Self::new_native(None, service, user)
+    }
+
     pub fn new_with_target(target: &str, service: &str, user: &str) -> Result<Self> {
         if service.is_empty() || user.is_empty() {
             return Err(Error::Invalid("service/user".into(), "must be non-empty".into()));
         }
-        if let Some(builder) = DEFAULT_BUILDER
+        let builder = DEFAULT_BUILDER
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+            .clone();
+        if let Some(builder) = builder {
             let cred = builder.build(Some(target), service, user)?;
-            return Ok(Self::new_with_credential(cred));
-        }
-        #[cfg(windows)]
-        {
-            let cred = Box::new(windows::WinCredential::new(Some(target), service, user)?);
             return Ok(Self {
                 target: Some(target.to_string()),
                 service: service.to_string(),
                 user: user.to_string(),
                 mock: None,
-                custom: Some(std::sync::Arc::from(cred as Box<credential::Credential>)),
+                custom: Some(std::sync::Arc::from(cred)),
             });
         }
-        #[cfg(not(windows))]
-        Ok(Self {
-            target: Some(target.to_string()),
-            service: service.to_string(),
-            user: user.to_string(),
-            mock: None,
-            custom: None,
-        })
+        Self::new_native(Some(target), service, user)
     }
 
     pub fn get_credential(&self) -> &credential::Credential {
@@ -264,7 +324,7 @@ impl Entry {
 
     /// Create an isolated in-memory vault entry (deterministic testing without OS daemon).
     pub fn new_in_memory(
-        store: std::sync::Arc<Mutex<BTreeMap<(String, String), Vec<u8>>>>,
+        store: InMemoryVault,
         service: &str,
         user: &str,
     ) -> Result<Self> {
@@ -282,6 +342,12 @@ impl Entry {
 
     pub fn set_password(&self, password: &str) -> Result<()> {
         if let Some(c) = &self.custom {
+            if c.uses_b64_secret_envelope() && password.starts_with(CUSTOM_SECRET_B64_PREFIX) {
+                let mut encoded = encode_prefixed_b64(password.as_bytes());
+                let res = c.set_password(&encoded);
+                crate::zeroize::Zeroize::zeroize(&mut encoded);
+                return res;
+            }
             return c.set_password(password);
         }
         self.set_secret(password.as_bytes())
@@ -289,7 +355,32 @@ impl Entry {
 
     pub fn get_password(&self) -> Result<String> {
         if let Some(c) = &self.custom {
-            return c.get_password();
+            let mut s = c.get_password()?;
+            if c.uses_b64_secret_envelope() {
+                if let Some(b64) = s.strip_prefix(CUSTOM_SECRET_B64_PREFIX) {
+                    let decoded = crate::base64::decode_standard(b64);
+                    let bad_bytes = if decoded.is_err() {
+                        Some(s.as_bytes().to_vec())
+                    } else {
+                        None
+                    };
+                    crate::zeroize::Zeroize::zeroize(&mut s);
+                    let bytes = match decoded {
+                        Ok(b) => b,
+                        Err(_) => return Err(Error::BadEncoding(bad_bytes.unwrap())),
+                    };
+                    return match String::from_utf8(bytes) {
+                        Ok(text) => Ok(text),
+                        Err(err) => {
+                            let mut raw = err.into_bytes();
+                            let bad = raw.clone();
+                            crate::zeroize::Zeroize::zeroize(&mut raw);
+                            Err(Error::BadEncoding(bad))
+                        }
+                    };
+                }
+            }
+            return Ok(s);
         }
         let bytes = self.get_secret()?;
         match String::from_utf8(bytes) {
@@ -304,6 +395,9 @@ impl Entry {
     }
 
     pub fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        if let Some(c) = &self.custom {
+            return c.set_secret(secret);
+        }
         if let Some(store) = &self.mock {
             let mut g = store.lock().unwrap();
             g.insert((self.service.clone(), self.user.clone()), secret.to_vec());
@@ -313,6 +407,9 @@ impl Entry {
     }
 
     pub fn get_secret(&self) -> Result<Vec<u8>> {
+        if let Some(c) = &self.custom {
+            return c.get_secret();
+        }
         if let Some(store) = &self.mock {
             let g = store.lock().unwrap();
             return g
@@ -402,6 +499,31 @@ pub mod windows {
 
         fn delete_password(&self) -> Result<()> {
             platform::delete_credential(self.target.as_deref(), &self.service, &self.user)
+        }
+
+        fn set_secret(&self, secret: &[u8]) -> Result<()> {
+            let mut encoded = super::encode_win32_secret(secret);
+            let res = platform::set_secret(
+                self.target.as_deref(),
+                &self.service,
+                &self.user,
+                &encoded,
+            );
+            crate::zeroize::Zeroize::zeroize(&mut encoded);
+            res
+        }
+
+        fn get_secret(&self) -> Result<Vec<u8>> {
+            let bytes = platform::get_secret(
+                self.target.as_deref(),
+                &self.service,
+                &self.user,
+            )?;
+            Ok(super::decode_win32_secret(bytes))
+        }
+
+        fn uses_b64_secret_envelope(&self) -> bool {
+            false
         }
 
         fn as_any(&self) -> &dyn Any {
@@ -595,6 +717,18 @@ pub mod macos {
             platform::delete_credential(self.target.as_deref(), &self.service, &self.user)
         }
 
+        fn set_secret(&self, secret: &[u8]) -> Result<()> {
+            platform::set_secret(self.target.as_deref(), &self.service, &self.user, secret)
+        }
+
+        fn get_secret(&self) -> Result<Vec<u8>> {
+            platform::get_secret(self.target.as_deref(), &self.service, &self.user)
+        }
+
+        fn uses_b64_secret_envelope(&self) -> bool {
+            false
+        }
+
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -619,16 +753,98 @@ pub mod macos {
         }
         Box::new(MacBuilder)
     }
+
+    /// List non-empty `kSecAttrAccount` values for all generic password entries
+    /// matching `service` using attributes-only search (never reads secret bytes
+    /// and therefore never prompts the user).
+    #[cfg(target_os = "macos")]
+    pub fn list_generic_password_accounts(
+        service: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        platform::list_generic_password_accounts(service)
+    }
+
+    /// RAII guard that disables macOS Security.framework user interaction prompts
+    /// and restores the previous setting once the last active guard is dropped.
+    #[cfg(target_os = "macos")]
+    #[derive(Debug)]
+    pub struct ScopedDisableUserInteraction {
+        _private: (),
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ScopedDisableUserInteraction {
+        fn drop(&mut self) {
+            platform::release_disable_user_interaction();
+        }
+    }
+
+    /// Disable macOS keychain user-interaction prompts for the lifetime of the
+    /// returned [`ScopedDisableUserInteraction`] guard.
+    #[cfg(target_os = "macos")]
+    pub fn disable_user_interaction(
+    ) -> std::result::Result<ScopedDisableUserInteraction, String> {
+        platform::acquire_disable_user_interaction()?;
+        Ok(ScopedDisableUserInteraction { _private: () })
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct UserInteractionGuardState {
+    active_guards: usize,
+    saved_allowed: Option<u8>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl UserInteractionGuardState {
+    fn acquire<FGet, FSet>(
+        &mut self,
+        get_allowed: FGet,
+        set_allowed: FSet,
+    ) -> std::result::Result<(), String>
+    where
+        FGet: FnOnce() -> std::result::Result<u8, String>,
+        FSet: FnOnce(u8) -> std::result::Result<(), String>,
+    {
+        if self.active_guards == 0 {
+            let prev = get_allowed()?;
+            set_allowed(0)?;
+            self.saved_allowed = Some(prev);
+        }
+        self.active_guards += 1;
+        Ok(())
+    }
+
+    fn release<FSet>(&mut self, set_allowed: FSet)
+    where
+        FSet: FnOnce(u8),
+    {
+        if self.active_guards == 0 {
+            return;
+        }
+        self.active_guards -= 1;
+        if self.active_guards == 0 {
+            if let Some(prev) = self.saved_allowed.take() {
+                set_allowed(prev);
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod platform {
     use super::{Error, Result};
-    use core::ffi::{c_char, c_void};
+    #[cfg(target_os = "macos")]
+    use core::ffi::c_char;
+    use core::ffi::c_void;
 
     type CFTypeRef = *const c_void;
     type CFStringRef = *const c_void;
     type CFDataRef = *const c_void;
+    #[cfg(target_os = "macos")]
+    type CFArrayRef = *const c_void;
+    type CFTypeID = usize;
     type CFMutableDictionaryRef = *mut c_void;
     type CFDictionaryRef = *const c_void;
     type CFAllocatorRef = *const c_void;
@@ -639,12 +855,17 @@ mod platform {
     const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
+    #[repr(C)]
+    struct CfTypeCallbacks {
+        _private: [u8; 0],
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFAllocatorDefault: CFAllocatorRef;
         static kCFBooleanTrue: CFTypeRef;
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFTypeDictionaryKeyCallBacks: CfTypeCallbacks;
+        static kCFTypeDictionaryValueCallBacks: CfTypeCallbacks;
         fn CFRelease(cf: CFTypeRef);
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
@@ -663,6 +884,31 @@ mod platform {
             value_callbacks: *const c_void,
         ) -> CFMutableDictionaryRef;
         fn CFDictionarySetValue(dict: CFMutableDictionaryRef, key: *const c_void, value: *const c_void);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        #[cfg(target_os = "macos")]
+        fn CFArrayGetTypeID() -> CFTypeID;
+        #[cfg(target_os = "macos")]
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        #[cfg(target_os = "macos")]
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFDataGetTypeID() -> CFTypeID;
+        #[cfg(target_os = "macos")]
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        #[cfg(target_os = "macos")]
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+        #[cfg(target_os = "macos")]
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        #[cfg(target_os = "macos")]
+        fn CFStringGetLength(the_string: CFStringRef) -> isize;
+        #[cfg(target_os = "macos")]
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        #[cfg(target_os = "macos")]
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
     }
 
     #[link(name = "Security", kind = "framework")]
@@ -671,14 +917,24 @@ mod platform {
         static kSecClassGenericPassword: CFTypeRef;
         static kSecAttrService: CFTypeRef;
         static kSecAttrAccount: CFTypeRef;
+        static kSecAttrAccessible: CFTypeRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFTypeRef;
         static kSecValueData: CFTypeRef;
         static kSecReturnData: CFTypeRef;
+        #[cfg(target_os = "macos")]
+        static kSecReturnAttributes: CFTypeRef;
         static kSecMatchLimit: CFTypeRef;
         static kSecMatchLimitOne: CFTypeRef;
+        #[cfg(target_os = "macos")]
+        static kSecMatchLimitAll: CFTypeRef;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
         fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+        #[cfg(target_os = "macos")]
+        fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> OSStatus;
+        #[cfg(target_os = "macos")]
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> OSStatus;
     }
 
     struct CfOwn(CFTypeRef);
@@ -690,7 +946,7 @@ mod platform {
         }
     }
 
-    fn cf_str(s: &str) -> CfOwn {
+    fn cf_str(s: &str) -> Result<CfOwn> {
         let p = unsafe {
             CFStringCreateWithBytes(
                 kCFAllocatorDefault,
@@ -700,26 +956,50 @@ mod platform {
                 0,
             )
         };
-        CfOwn(p)
+        if p.is_null() {
+            return Err(Error::PlatformFailure(
+                "CFStringCreateWithBytes returned null".into(),
+            ));
+        }
+        Ok(CfOwn(p))
     }
 
-    fn base_query(service: &str, user: &str) -> (CfOwn, CfOwn, CfOwn) {
-        let svc = cf_str(service);
-        let usr = cf_str(user);
+    fn cf_data(bytes: &[u8]) -> Result<CfOwn> {
+        let p = unsafe { CFDataCreate(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as isize) };
+        if p.is_null() {
+            return Err(Error::PlatformFailure("CFDataCreate returned null".into()));
+        }
+        Ok(CfOwn(p))
+    }
+
+    fn cf_mutable_dict(capacity: isize) -> Result<CfOwn> {
         let dict = unsafe {
             CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
-                8,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
+                capacity,
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
             )
         };
-        unsafe {
-            CFDictionarySetValue(dict, kSecClass, kSecClassGenericPassword);
-            CFDictionarySetValue(dict, kSecAttrService, svc.0);
-            CFDictionarySetValue(dict, kSecAttrAccount, usr.0);
+        if dict.is_null() {
+            return Err(Error::PlatformFailure(
+                "CFDictionaryCreateMutable returned null".into(),
+            ));
         }
-        (CfOwn(dict.cast()), svc, usr)
+        Ok(CfOwn(dict.cast()))
+    }
+
+    fn base_query(service: &str, user: &str) -> Result<(CfOwn, CfOwn, CfOwn)> {
+        let svc = cf_str(service)?;
+        let usr = cf_str(user)?;
+        let dict = cf_mutable_dict(8)?;
+        unsafe {
+            let mdict = dict.0 as CFMutableDictionaryRef;
+            CFDictionarySetValue(mdict, kSecClass, kSecClassGenericPassword);
+            CFDictionarySetValue(mdict, kSecAttrService, svc.0);
+            CFDictionarySetValue(mdict, kSecAttrAccount, usr.0);
+        }
+        Ok((dict, svc, usr))
     }
 
     pub(super) fn set_secret(
@@ -728,38 +1008,26 @@ mod platform {
         user: &str,
         secret: &[u8],
     ) -> Result<()> {
-        let (query, _s, _u) = base_query(service, user);
-        let data = unsafe { CFDataCreate(kCFAllocatorDefault, secret.as_ptr(), secret.len() as isize) };
-        let data_own = CfOwn(data);
-        let update = unsafe {
-            CFDictionaryCreateMutable(
-                kCFAllocatorDefault,
-                2,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
-            )
-        };
-        let update_own = CfOwn(update.cast());
+        let (query, svc, usr) = base_query(service, user)?;
+        let data_own = cf_data(secret)?;
+        let update_own = cf_mutable_dict(2)?;
         unsafe {
-            CFDictionarySetValue(update, kSecValueData, data_own.0);
+            CFDictionarySetValue(update_own.0 as CFMutableDictionaryRef, kSecValueData, data_own.0);
         }
 
-        let mut add_dict = unsafe {
-            CFDictionaryCreateMutable(
-                kCFAllocatorDefault,
-                6,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
-            )
-        };
-        let add_own = CfOwn(add_dict.cast());
+        let add_own = cf_mutable_dict(6)?;
         unsafe {
+            let add_dict = add_own.0 as CFMutableDictionaryRef;
             CFDictionarySetValue(add_dict, kSecClass, kSecClassGenericPassword);
-            CFDictionarySetValue(add_dict, kSecAttrService, _s.0);
-            CFDictionarySetValue(add_dict, kSecAttrAccount, _u.0);
+            CFDictionarySetValue(add_dict, kSecAttrService, svc.0);
+            CFDictionarySetValue(add_dict, kSecAttrAccount, usr.0);
+            CFDictionarySetValue(
+                add_dict,
+                kSecAttrAccessible,
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            );
             CFDictionarySetValue(add_dict, kSecValueData, data_own.0);
         }
-        let _ = (&mut add_dict, &update_own);
         let status = unsafe { SecItemAdd(add_own.0, std::ptr::null_mut()) };
         if status == ERR_SEC_SUCCESS {
             return Ok(());
@@ -779,7 +1047,7 @@ mod platform {
         service: &str,
         user: &str,
     ) -> Result<Vec<u8>> {
-        let (query, _s, _u) = base_query(service, user);
+        let (query, _s, _u) = base_query(service, user)?;
         unsafe {
             CFDictionarySetValue(query.0 as CFMutableDictionaryRef, kSecReturnData, kCFBooleanTrue);
             CFDictionarySetValue(query.0 as CFMutableDictionaryRef, kSecMatchLimit, kSecMatchLimitOne);
@@ -795,14 +1063,24 @@ mod platform {
             )));
         }
         let res_own = CfOwn(result);
-        let len = unsafe { CFDataGetLength(res_own.0) } as usize;
+        if unsafe { CFGetTypeID(res_own.0) != CFDataGetTypeID() } {
+            return Err(Error::PlatformFailure(
+                "SecItemCopyMatching returned non-CFData result".into(),
+            ));
+        }
+        let raw_len = unsafe { CFDataGetLength(res_own.0) };
+        if raw_len < 0 {
+            return Err(Error::PlatformFailure(
+                "CFDataGetLength returned negative length".into(),
+            ));
+        }
+        let len = raw_len as usize;
         let ptr = unsafe { CFDataGetBytePtr(res_own.0) };
         let bytes = if ptr.is_null() || len == 0 {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
         };
-        let _ = core::mem::size_of::<c_char>();
         Ok(bytes)
     }
 
@@ -811,7 +1089,7 @@ mod platform {
         service: &str,
         user: &str,
     ) -> Result<()> {
-        let (query, _s, _u) = base_query(service, user);
+        let (query, _s, _u) = base_query(service, user)?;
         let status = unsafe { SecItemDelete(query.0) };
         if status == ERR_SEC_ITEM_NOT_FOUND {
             return Err(Error::NoEntry);
@@ -820,6 +1098,156 @@ mod platform {
             return Err(Error::PlatformFailure(format!("SecItemDelete failed: {status}")));
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let len = CFStringGetLength(s);
+        if len <= 0 {
+            return Some(String::new());
+        }
+        let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8);
+        if max_size < 0 {
+            return None;
+        }
+        let buf_size = max_size.checked_add(1)?;
+        let mut buf = vec![0u8; usize::try_from(buf_size).ok()?];
+        let ok = CFStringGetCString(
+            s,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf_size,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        buf.truncate(nul_pos);
+        String::from_utf8(buf).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn extract_account_from_dict(dict: CFDictionaryRef) -> Option<String> {
+        let val = CFDictionaryGetValue(dict, kSecAttrAccount);
+        if val.is_null() {
+            return None;
+        }
+        let ty = CFGetTypeID(val);
+        let account = if ty == CFStringGetTypeID() {
+            cf_string_to_rust(val)?
+        } else if ty == CFDataGetTypeID() {
+            let len = CFDataGetLength(val);
+            if len <= 0 {
+                return None;
+            }
+            let ptr = CFDataGetBytePtr(val);
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            String::from_utf8(bytes).ok()?
+        } else {
+            return None;
+        };
+        if account.is_empty() {
+            None
+        } else {
+            Some(account)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn list_generic_password_accounts(
+        service: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let svc = cf_str(service).map_err(|e| e.to_string())?;
+        let query = cf_mutable_dict(4).map_err(|e| e.to_string())?;
+        unsafe {
+            let dict = query.0 as CFMutableDictionaryRef;
+            CFDictionarySetValue(dict, kSecClass, kSecClassGenericPassword);
+            CFDictionarySetValue(dict, kSecAttrService, svc.0);
+            CFDictionarySetValue(dict, kSecReturnAttributes, kCFBooleanTrue);
+            CFDictionarySetValue(dict, kSecMatchLimit, kSecMatchLimitAll);
+        }
+
+        let mut result: CFTypeRef = std::ptr::null();
+        let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if status != ERR_SEC_SUCCESS {
+            return Err(format!("OSStatus {status}"));
+        }
+        if result.is_null() {
+            return Ok(Vec::new());
+        }
+        let res_own = CfOwn(result);
+
+        let mut accounts = Vec::new();
+        unsafe {
+            let res_type = CFGetTypeID(res_own.0);
+            let dict_type = CFDictionaryGetTypeID();
+            if res_type == CFArrayGetTypeID() {
+                let count = CFArrayGetCount(res_own.0);
+                for idx in 0..count {
+                    let item = CFArrayGetValueAtIndex(res_own.0, idx);
+                    if !item.is_null() && CFGetTypeID(item) == dict_type {
+                        if let Some(acct) = extract_account_from_dict(item) {
+                            accounts.push(acct);
+                        }
+                    }
+                }
+            } else if res_type == dict_type {
+                if let Some(acct) = extract_account_from_dict(res_own.0) {
+                    accounts.push(acct);
+                }
+            }
+        }
+        Ok(accounts)
+    }
+
+    #[cfg(target_os = "macos")]
+    static USER_INTERACTION_GUARD: std::sync::Mutex<super::UserInteractionGuardState> =
+        std::sync::Mutex::new(super::UserInteractionGuardState {
+            active_guards: 0,
+            saved_allowed: None,
+        });
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn acquire_disable_user_interaction() -> std::result::Result<(), String> {
+        let mut state = USER_INTERACTION_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.acquire(
+            || {
+                let mut prev: u8 = 1;
+                let status = unsafe { SecKeychainGetUserInteractionAllowed(&mut prev) };
+                if status != ERR_SEC_SUCCESS {
+                    return Err(format!("OSStatus {status}"));
+                }
+                Ok(prev)
+            },
+            |allowed| {
+                let status = unsafe { SecKeychainSetUserInteractionAllowed(allowed) };
+                if status != ERR_SEC_SUCCESS {
+                    return Err(format!("OSStatus {status}"));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn release_disable_user_interaction() {
+        let mut state = USER_INTERACTION_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.release(|allowed| unsafe {
+            let _ = SecKeychainSetUserInteractionAllowed(allowed);
+        });
     }
 }
 
@@ -1186,15 +1614,52 @@ mod platform {
         .map_err(|error| if error == Error::Locked { Error::NoStore } else { error })
     }
 
-    fn attrs_dict(service: &str, user: &str) -> Value {
-        Value::Dict(
-            "s".into(),
-            "s".into(),
-            vec![
-                (Value::String("service".into()), Value::String(service.into())),
-                (Value::String("username".into()), Value::String(user.into())),
-            ],
-        )
+    pub(super) fn attrs_dict(target: Option<&str>, service: &str, user: &str) -> Value {
+        let mut pairs = Vec::with_capacity(3);
+        pairs.push((Value::String("service".into()), Value::String(service.into())));
+        pairs.push((Value::String("username".into()), Value::String(user.into())));
+        if let Some(t) = target.filter(|t| !t.is_empty()) {
+            pairs.push((Value::String("target".into()), Value::String(t.into())));
+        }
+        Value::Dict("s".into(), "s".into(), pairs)
+    }
+
+    fn extract_target_attr(attrs: Option<&Value>) -> Option<Option<&str>> {
+        let Some(Value::Dict(_, _, pairs)) = attrs else {
+            return None;
+        };
+        for (k, v) in pairs {
+            if matches!(k, Value::String(key) if key == "target") {
+                if let Value::String(val) = v {
+                    if !val.is_empty() {
+                        return Some(Some(val.as_str()));
+                    }
+                }
+            }
+        }
+        Some(None)
+    }
+
+    pub(super) fn item_matches_target(
+        requested_target: Option<&str>,
+        item_attrs: Option<&Value>,
+    ) -> bool {
+        let requested = requested_target.filter(|t| !t.is_empty());
+        let item_target = extract_target_attr(item_attrs);
+        match requested {
+            Some(req) => match item_target {
+                Some(Some(actual)) => actual == req,
+                Some(None) => false,
+                // If item attributes could not be inspected, rely on SearchItems's
+                // server-side `target=req` filter.
+                None => true,
+            },
+            None => match item_target {
+                // Untargeted queries must NEVER read or delete an item scoped to a target.
+                Some(Some(_)) => false,
+                Some(None) | None => true,
+            },
+        }
     }
 
     fn open_plain_session(conn: &mut Connection) -> Result<String> {
@@ -1219,6 +1684,7 @@ mod platform {
     /// Matching items, each with whether it is locked; the unlocked ones come first.
     fn search_items(
         conn: &mut Connection,
+        target: Option<&str>,
         service: &str,
         user: &str,
     ) -> Result<Vec<(String, bool)>> {
@@ -1228,39 +1694,50 @@ mod platform {
                 SERVICE_PATH,
                 SERVICE_IFACE,
                 "SearchItems",
-                &[attrs_dict(service, user)],
+                &[attrs_dict(target, service, user)],
             )
             .map_err(|e| Error::PlatformFailure(e.to_string()))?;
-        let mut paths = Vec::new();
+        let mut candidates = Vec::new();
         for (arr, is_locked) in reply.iter().zip([false, true]) {
             if let Value::Array(_, items) = arr {
                 for item in items {
                     if let Value::ObjectPath(p) = item {
-                        paths.push((p.clone(), is_locked));
+                        candidates.push((p.clone(), is_locked));
                     }
                 }
             }
         }
-        Ok(paths)
+        let mut matched = Vec::with_capacity(candidates.len());
+        for (path, is_locked) in candidates {
+            let item_attrs = property(conn, &path, ITEM_IFACE, "Attributes");
+            if item_matches_target(target, item_attrs.as_ref()) {
+                matched.push((path, is_locked));
+            }
+        }
+        Ok(matched)
     }
 
     pub(super) fn set_secret(
-        _target: Option<&str>,
+        target: Option<&str>,
         service: &str,
         user: &str,
         secret: &[u8],
     ) -> Result<()> {
+        let label = match target.filter(|t| !t.is_empty()) {
+            Some(t) => format!("{t}:{service}:{user}"),
+            None => format!("{service}:{user}"),
+        };
         let props = Value::Dict(
             "s".into(),
             "v".into(),
             vec![
                 (
                     Value::String("org.freedesktop.Secret.Item.Label".into()),
-                    Value::Variant(Box::new(Value::String(format!("{service}:{user}")))),
+                    Value::Variant(Box::new(Value::String(label))),
                 ),
                 (
                     Value::String("org.freedesktop.Secret.Item.Attributes".into()),
-                    Value::Variant(Box::new(attrs_dict(service, user))),
+                    Value::Variant(Box::new(attrs_dict(target, service, user))),
                 ),
             ],
         );
@@ -1297,12 +1774,12 @@ mod platform {
     }
 
     pub(super) fn get_secret(
-        _target: Option<&str>,
+        target: Option<&str>,
         service: &str,
         user: &str,
     ) -> Result<Vec<u8>> {
         let mut client = open_before_search(Client::connect()?, true)?;
-        let items = search_items(&mut client, service, user)?;
+        let items = search_items(&mut client, target, service, user)?;
         let (item, is_locked) = items.into_iter().next().ok_or(Error::NoEntry)?;
         if is_locked {
             client = unlock(client, &item, true)?;
@@ -1332,13 +1809,13 @@ mod platform {
     }
 
     pub(super) fn delete_credential(
-        _target: Option<&str>,
+        target: Option<&str>,
         service: &str,
         user: &str,
     ) -> Result<()> {
         // Always asks: only a person removes something from a locked store.
         let mut client = open_before_search(Client::connect()?, false)?;
-        let items = search_items(&mut client, service, user)?;
+        let items = search_items(&mut client, target, service, user)?;
         if items.is_empty() {
             return Err(Error::NoEntry);
         }
@@ -1416,6 +1893,31 @@ mod platform {
     }
 }
 
+/// Unambiguous 8-byte magic header prefixing binary secrets written via
+/// `WinCredential::set_secret`. Its first two bytes decode as an unpaired UTF-16LE
+/// high surrogate (`0xD800`) followed by non-surrogate `0x4D41`, so no valid
+/// UTF-16LE Windows Credential Manager password can ever collide with it.
+#[cfg(any(windows, test))]
+const WIN32_SECRET_MAGIC: [u8; 8] = [0x00, 0xD8, b'A', b'M', b'S', b'E', b'C', 0x01];
+
+#[cfg(any(windows, test))]
+fn encode_win32_secret(secret: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(WIN32_SECRET_MAGIC.len() + secret.len());
+    out.extend_from_slice(&WIN32_SECRET_MAGIC);
+    out.extend_from_slice(secret);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn decode_win32_secret(mut bytes: Vec<u8>) -> Vec<u8> {
+    if let Some(rest) = bytes.strip_prefix(&WIN32_SECRET_MAGIC) {
+        let out = rest.to_vec();
+        crate::zeroize::Zeroize::zeroize(&mut bytes);
+        return out;
+    }
+    bytes
+}
+
 #[cfg(any(windows, test))]
 fn encode_win32_password_utf16le(password: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(password.len().saturating_mul(2));
@@ -1430,7 +1932,20 @@ fn decode_win32_password(mut bytes: Vec<u8>) -> Result<String> {
     if bytes.is_empty() {
         return Ok(String::new());
     }
-    if bytes.len() % 2 == 0 {
+    if let Some(rest) = bytes.strip_prefix(&WIN32_SECRET_MAGIC) {
+        let payload = rest.to_vec();
+        crate::zeroize::Zeroize::zeroize(&mut bytes);
+        return match String::from_utf8(payload) {
+            Ok(s) => Ok(s),
+            Err(err) => {
+                let mut raw = err.into_bytes();
+                let bad = raw.clone();
+                crate::zeroize::Zeroize::zeroize(&mut raw);
+                Err(Error::BadEncoding(bad))
+            }
+        };
+    }
+    if bytes.len().is_multiple_of(2) {
         let mut units: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -1459,6 +1974,288 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::dbus::Value;
     use std::sync::Arc;
+
+    static TEST_DEFAULT_BUILDER_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn default_builder_routes_set_secret_get_secret_and_preserves_metadata() {
+        use std::any::Any;
+
+        struct ResetBuilderGuard;
+        impl Drop for ResetBuilderGuard {
+            fn drop(&mut self) {
+                *DEFAULT_BUILDER.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        type MockMap = Arc<Mutex<BTreeMap<(Option<String>, String, String), String>>>;
+
+        struct MockPasswordOnlyCred {
+            store: MockMap,
+            target: Option<String>,
+            service: String,
+            user: String,
+        }
+
+        impl credential::CredentialApi for MockPasswordOnlyCred {
+            fn set_password(&self, password: &str) -> Result<()> {
+                self.store.lock().unwrap().insert(
+                    (self.target.clone(), self.service.clone(), self.user.clone()),
+                    password.to_string(),
+                );
+                Ok(())
+            }
+            fn get_password(&self) -> Result<String> {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .get(&(self.target.clone(), self.service.clone(), self.user.clone()))
+                    .cloned()
+                    .ok_or(Error::NoEntry)
+            }
+            fn delete_password(&self) -> Result<()> {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .remove(&(self.target.clone(), self.service.clone(), self.user.clone()))
+                    .map(|_| ())
+                    .ok_or(Error::NoEntry)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        struct MockBuilder {
+            store: MockMap,
+        }
+
+        impl credential::CredentialBuilderApi for MockBuilder {
+            fn build(
+                &self,
+                target: Option<&str>,
+                service: &str,
+                user: &str,
+            ) -> Result<Box<credential::Credential>> {
+                Ok(Box::new(MockPasswordOnlyCred {
+                    store: Arc::clone(&self.store),
+                    target: target.map(str::to_string),
+                    service: service.to_string(),
+                    user: user.to_string(),
+                }))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let _lock = TEST_DEFAULT_BUILDER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetBuilderGuard;
+
+        let store: MockMap = Arc::new(Mutex::new(BTreeMap::new()));
+        set_default_credential_builder(Box::new(MockBuilder {
+            store: Arc::clone(&store),
+        }));
+
+        let entry = Entry::new("com.example.vault", "example-user").unwrap();
+        assert_eq!(entry.service, "com.example.vault");
+        assert_eq!(entry.user, "example-user");
+        assert_eq!(entry.get_secret(), Err(Error::NoEntry));
+
+        // UTF-8 secret passes cleanly through custom builder and interoperates with get_password
+        entry.set_secret(b"plain-utf8-token").unwrap();
+        assert_eq!(entry.get_secret().unwrap(), b"plain-utf8-token");
+        assert_eq!(entry.get_password().unwrap(), "plain-utf8-token");
+
+        // Arbitrary non-UTF-8 binary secret round-trips losslessly through custom password-only builder
+        // and get_password returns Err(Error::BadEncoding) instead of leaking the raw b64 prefix.
+        let binary = [0x00u8, 0x01, 0x80, 0xfe, 0xff, 0x42];
+        entry.set_secret(&binary).unwrap();
+        assert_eq!(entry.get_secret().unwrap(), binary);
+        assert_eq!(entry.get_password(), Err(Error::BadEncoding(binary.to_vec())));
+
+        // Cross-method case 1: set_secret(&[0xff, 0xfe]) -> get_password returns Err(BadEncoding)
+        entry.set_secret(&[0xff, 0xfe]).unwrap();
+        assert_eq!(entry.get_secret().unwrap(), vec![0xff, 0xfe]);
+        assert_eq!(entry.get_password(), Err(Error::BadEncoding(vec![0xff, 0xfe])));
+
+        // Cross-method case 2: set_secret(b"automater-secret-b64:literal") -> get_password & get_secret match
+        let prefixed = b"automater-secret-b64:literal";
+        entry.set_secret(prefixed).unwrap();
+        assert_eq!(entry.get_secret().unwrap(), prefixed);
+        assert_eq!(entry.get_password().unwrap(), "automater-secret-b64:literal");
+
+        // Cross-method case 3 & 4: set_password("automater-secret-b64:YWJj") -> both get_secret and get_password return exact string
+        entry.set_password("automater-secret-b64:YWJj").unwrap();
+        assert_eq!(entry.get_secret().unwrap(), b"automater-secret-b64:YWJj");
+        assert_eq!(entry.get_password().unwrap(), "automater-secret-b64:YWJj");
+
+        // Corrupted base64 under CUSTOM_SECRET_B64_PREFIX returns Err(BadEncoding), never raw prefixed bytes
+        store.lock().unwrap().insert(
+            (None, "com.example.vault".into(), "example-user".into()),
+            "automater-secret-b64:!!!not-valid-b64!!!".into(),
+        );
+        assert!(matches!(entry.get_secret(), Err(Error::BadEncoding(_))));
+        assert!(matches!(entry.get_password(), Err(Error::BadEncoding(_))));
+
+        entry.delete_credential().unwrap();
+        assert_eq!(entry.get_secret(), Err(Error::NoEntry));
+
+        // new_with_target also preserves target/service/user and routes set_secret/get_secret
+        let targeted =
+            Entry::new_with_target("profile-a", "com.example.vault", "example-user").unwrap();
+        assert_eq!(targeted.target.as_deref(), Some("profile-a"));
+        assert_eq!(targeted.service, "com.example.vault");
+        assert_eq!(targeted.user, "example-user");
+        targeted.set_secret(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert_eq!(targeted.get_secret().unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn setting_default_credential_builder_to_native_does_not_recurse() {
+        struct ResetBuilderGuard;
+        impl Drop for ResetBuilderGuard {
+            fn drop(&mut self) {
+                *DEFAULT_BUILDER.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        let _lock = TEST_DEFAULT_BUILDER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetBuilderGuard;
+
+        set_default_credential_builder(default_credential_builder());
+        let entry = Entry::new("com.example.native", "alice").unwrap();
+        assert_eq!(entry.service, "com.example.native");
+        assert_eq!(entry.user, "alice");
+
+        let targeted = Entry::new_with_target("profile-1", "com.example.native", "alice").unwrap();
+        assert_eq!(targeted.target.as_deref(), Some("profile-1"));
+        assert_eq!(targeted.service, "com.example.native");
+        assert_eq!(targeted.user, "alice");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_secret_service_attrs_and_target_isolation() {
+        let untargeted = platform::attrs_dict(None, "com.example.svc", "alice");
+        assert_eq!(
+            untargeted,
+            Value::Dict(
+                "s".into(),
+                "s".into(),
+                vec![
+                    (Value::String("service".into()), Value::String("com.example.svc".into())),
+                    (Value::String("username".into()), Value::String("alice".into())),
+                ],
+            )
+        );
+        // Empty target behaves identically to None
+        assert_eq!(
+            platform::attrs_dict(Some(""), "com.example.svc", "alice"),
+            untargeted
+        );
+
+        let targeted_work = platform::attrs_dict(Some("work"), "com.example.svc", "alice");
+        let targeted_personal = platform::attrs_dict(Some("personal"), "com.example.svc", "alice");
+        assert_eq!(
+            targeted_work,
+            Value::Dict(
+                "s".into(),
+                "s".into(),
+                vec![
+                    (Value::String("service".into()), Value::String("com.example.svc".into())),
+                    (Value::String("username".into()), Value::String("alice".into())),
+                    (Value::String("target".into()), Value::String("work".into())),
+                ],
+            )
+        );
+
+        // Untargeted queries match legacy untargeted items and unavailable-attr items,
+        // and NEVER match items scoped to a target.
+        assert!(platform::item_matches_target(None, Some(&untargeted)));
+        assert!(platform::item_matches_target(None, None));
+        assert!(!platform::item_matches_target(None, Some(&targeted_work)));
+        assert!(!platform::item_matches_target(None, Some(&targeted_personal)));
+
+        // Targeted queries match ONLY their exact target.
+        assert!(platform::item_matches_target(Some("work"), Some(&targeted_work)));
+        assert!(!platform::item_matches_target(Some("work"), Some(&targeted_personal)));
+        assert!(!platform::item_matches_target(Some("work"), Some(&untargeted)));
+    }
+
+    #[test]
+    fn user_interaction_guard_refcounts_nested_and_out_of_order_guards() {
+        use std::cell::Cell;
+
+        let os_allowed = Cell::new(1u8);
+        let mut state = UserInteractionGuardState::default();
+
+        // First guard reads OS state (1) and disables interaction (0)
+        state
+            .acquire(
+                || Ok(os_allowed.get()),
+                |v| {
+                    os_allowed.set(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(os_allowed.get(), 0);
+        assert_eq!(state.active_guards, 1);
+
+        // Second concurrent guard increments refcount without clobbering saved_allowed (1)
+        state
+            .acquire(
+                || Ok(os_allowed.get()),
+                |v| {
+                    os_allowed.set(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(os_allowed.get(), 0);
+        assert_eq!(state.active_guards, 2);
+
+        // First guard drops before second: MUST keep interaction disabled (0)
+        state.release(|v| os_allowed.set(v));
+        assert_eq!(os_allowed.get(), 0);
+        assert_eq!(state.active_guards, 1);
+
+        // Last guard drops: MUST restore original OS state (1)
+        state.release(|v| os_allowed.set(v));
+        assert_eq!(os_allowed.get(), 1);
+        assert_eq!(state.active_guards, 0);
+
+        // If interaction was already disabled (0) before first guard, restoring preserves 0
+        os_allowed.set(0);
+        state
+            .acquire(
+                || Ok(os_allowed.get()),
+                |v| {
+                    os_allowed.set(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        state.release(|v| os_allowed.set(v));
+        assert_eq!(os_allowed.get(), 0);
+
+        // Failed acquire leaves state untouched
+        os_allowed.set(1);
+        assert!(state
+            .acquire(|| Err("boom".into()), |v| {
+                os_allowed.set(v);
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(os_allowed.get(), 1);
+        assert_eq!(state.active_guards, 0);
+        assert_eq!(state.saved_allowed, None);
+    }
 
     #[test]
     fn in_memory_vault_crud_roundtrip() {
@@ -1491,6 +2288,32 @@ mod tests {
             decode_win32_password(invalid_both),
             Err(Error::BadEncoding(_))
         ));
+
+        // Even-length UTF-8 written via set_secret decodes cleanly as UTF-8, never UTF-16 mojibake!
+        let enc_utf8 = encode_win32_secret(b"abcd");
+        assert_eq!(decode_win32_secret(enc_utf8.clone()), b"abcd");
+        assert_eq!(decode_win32_password(enc_utf8).unwrap(), "abcd");
+
+        // Even-length binary written via set_secret round-trips in get_secret and fails cleanly in get_password!
+        let enc_bin = encode_win32_secret(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(decode_win32_secret(enc_bin.clone()), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            decode_win32_password(enc_bin),
+            Err(Error::BadEncoding(vec![0xde, 0xad, 0xbe, 0xef]))
+        );
+
+        let enc_bom_like = encode_win32_secret(&[0xff, 0xfe]);
+        assert_eq!(
+            decode_win32_password(enc_bom_like),
+            Err(Error::BadEncoding(vec![0xff, 0xfe]))
+        );
+
+        // Literal bytes matching WIN32_SECRET_MAGIC still round-trip losslessly via set_secret/get_secret
+        let enc_magic = encode_win32_secret(&WIN32_SECRET_MAGIC);
+        assert_eq!(decode_win32_secret(enc_magic), WIN32_SECRET_MAGIC);
+
+        // Legacy untagged raw bytes remain intact via decode_win32_secret
+        assert_eq!(decode_win32_secret(vec![1, 2, 3]), vec![1, 2, 3]);
     }
 
     /// A password store on a bus of its own, made and unlocked by answering its dialog.
@@ -1622,6 +2445,9 @@ mod tests {
     #[test]
     fn a_password_store_is_made_and_unlocked_through_its_own_dialog() {
         use std::time::{Duration, Instant};
+        let _builder_lock = TEST_DEFAULT_BUILDER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("automater-keyring-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bus = std::os::unix::net::UnixListener::bind(dir.join("bus")).unwrap();

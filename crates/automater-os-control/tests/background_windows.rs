@@ -18,7 +18,7 @@ use std::{
     os::windows::process::CommandExt,
     process::Child,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime},
@@ -40,7 +40,7 @@ use windows::{
                 InitCommonControlsEx, BST_CHECKED, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES,
                 INITCOMMONCONTROLSEX, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_INSERTITEMW, LVN_ITEMCHANGED, LVS_LIST,
                 NMHDR, NMLISTVIEW, TBBUTTON, TBSTATE_ENABLED, TBSTYLE_LIST, TB_ADDBUTTONSW, TB_BUTTONSTRUCTSIZE,
-                TCIF_TEXT, TCITEMW, TCM_INSERTITEMW, TCN_SELCHANGE,
+                TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMW, TCM_INSERTITEMW, TCN_SELCHANGE,
             },
             HiDpi::{
                 GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -82,128 +82,26 @@ const BE_SECRET: u32 = WM_APP + 3;
 const GREY: u32 = 0xd0d0d0;
 const PINK: u32 = 0xff00ff;
 
-/// An app made with Windows Forms. Its title tells what happened in it.
-const FORMS: &str = "
-Add-Type -AssemblyName System.Windows.Forms
-$form = New-Object Windows.Forms.Form -Property @{ Text = $env:AUTOMATER_BACKGROUND_TEST_APP; StartPosition = 'Manual' }
-$form.SetBounds(60, 60, 560, 300)
-function Add($kind, $text, $left, $top, $width, $height) {
-    $part = New-Object Windows.Forms.$kind
-    $part.Text = $text
-    $part.SetBounds($left, $top, $width, $height)
-    $form.Controls.Add($part)
-    $part
-}
-$ask = Add Button 'Ask' 10 40 100 26
-$ask.add_Click({ $form.Text += ' ' + [Windows.Forms.MessageBox]::Show($form, 'Really?', 'Question', 'YesNo') })
-$null = Add RadioButton 'Small' 120 40 80 26
-$large = Add RadioButton 'Large' 210 40 80 26
-$large.add_CheckedChanged({ $form.Text += ' [Large]' })
-$list = Add ListBox '' 10 80 150 80
-$list.Items.AddRange(@('Item A', 'Item B'))
-$list.add_SelectedIndexChanged({ $form.Text += ' [' + $list.SelectedItem + ']' })
-$tabs = Add TabControl '' 180 80 250 80
-$tabs.TabPages.Add('Page A')
-$tabs.TabPages.Add('Page B')
-$tabs.add_SelectedIndexChanged({ $form.Text += ' [' + $tabs.SelectedTab.Text + ']' })
-$menu = New-Object Windows.Forms.MenuStrip
-$menu.Items.Add('Do it').add_Click({ $form.Text += ' [Do it]' })
-$menu.Items.Add('Twin').add_Click({ $form.Text += ' [Twin]' })
-$menu.Items.Add('Twin').add_Click({ $form.Text += ' [Twin]' })
-$form.Controls.Add($menu)
-[Windows.Forms.Application]::Run($form)
-";
+/// Fixture kind for the Win32 helper launched via `itself()` (no console host).
+const KIND: &str = "AUTOMATER_BACKGROUND_TEST_KIND";
+const KIND_FORMS: &str = "forms";
+const KIND_WPF: &str = "wpf";
+const KIND_NO_FRAME: &str = "no_frame";
 
-/// An app made with WPF. It stops answering once its button is pressed or its box is
-/// ticked, and its row cannot be selected, only opened.
-const WPF: &str = "
-Add-Type -AssemblyName PresentationFramework
-$parts = 'PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml', 'UIAutomationTypes', 'UIAutomationProvider'
-Add-Type -ReferencedAssemblies $parts -TypeDefinition @'
-using System.Windows.Automation;
-using System.Windows.Automation.Peers;
-using System.Windows.Automation.Provider;
-public class Row : System.Windows.Controls.Button {
-    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
-    class Peer : ButtonAutomationPeer, ISelectionItemProvider {
-        public Peer(Row row) : base(row) { }
-        protected override AutomationControlType GetAutomationControlTypeCore() { return AutomationControlType.ListItem; }
-        public override object GetPattern(PatternInterface kind) {
-            return kind == PatternInterface.SelectionItem ? this : base.GetPattern(kind);
-        }
-        public bool IsSelected { get { return false; } }
-        public IRawElementProviderSimple SelectionContainer { get { return null; } }
-        public void Select() { }
-        public void AddToSelection() { }
-        public void RemoveFromSelection() { }
-    }
-}
-public class Roll : System.Windows.Controls.Button {
-    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
-    class Peer : ButtonAutomationPeer, IScrollProvider {
-        int left = 2;
-        public Peer(Roll roll) : base(roll) { }
-        public override object GetPattern(PatternInterface kind) {
-            return kind == PatternInterface.Scroll ? this : base.GetPattern(kind);
-        }
-        public bool HorizontallyScrollable { get { return false; } }
-        public bool VerticallyScrollable { get { return true; } }
-        public double HorizontalScrollPercent { get { throw new System.InvalidOperationException(); } }
-        public double VerticalScrollPercent { get { return 100 - 50 * left; } }
-        public double HorizontalViewSize { get { return 100; } }
-        public double VerticalViewSize { get { return 50; } }
-        public void SetScrollPercent(double across, double down) { }
-        public void Scroll(ScrollAmount across, ScrollAmount down) {
-            if (left == 0) throw new System.InvalidOperationException();
-            left--;
-        }
-    }
-}
-'@
-$window = New-Object Windows.Window -Property @{ Title = $env:AUTOMATER_BACKGROUND_TEST_APP; Left = 60; Top = 60; Width = 400; Height = 200 }
-$window.Content = New-Object Windows.Controls.StackPanel
-$hang = New-Object Windows.Controls.Button -Property @{ Content = 'Hang' }
-$hang.add_Click({ Start-Sleep 90 })
-$busy = New-Object Windows.Controls.CheckBox -Property @{ Content = 'Busy' }
-$busy.add_Checked({ $window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Send, [Action]{ Start-Sleep 90 }) })
-$row = New-Object Row -Property @{ Content = 'Row' }
-$row.add_Click({ $window.Title += ' [Row]' })
-$roll = New-Object Roll -Property @{ Content = 'Roll' }
-$hang, $busy, $row, $roll | ForEach-Object { $null = $window.Content.Children.Add($_) }
-$null = $window.ShowDialog()
-";
-
-/// An app that has no frame of Windows, and tells it for each pixel how much of that can be seen.
-/// Some programs keep such a window over the whole screen with nothing in it, and this one does.
-const NO_FRAME: &str = "
-Add-Type -AssemblyName PresentationFramework
-$window, $nothing = 1..2 | ForEach-Object {
-    New-Object Windows.Window -Property @{ WindowStyle = 'None'; AllowsTransparency = $true; Left = 60; Top = 60 }
-}
-$window.Title = $env:AUTOMATER_BACKGROUND_TEST_APP
-$window.Background = 'Lime'
-$window.Width, $window.Height = 400, 300
-$own = Add-Type -Name Own -PassThru -MemberDefinition '
-    [DllImport(\"user32.dll\")] public static extern bool SetWindowDisplayAffinity(IntPtr window, uint how);'
-# The first click opens a small sign on the empty window, the second one keeps this app secret.
-$window.add_MouseLeftButtonDown({
-    if ($nothing.Content) {
-        $handle = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
-        $null = $own::SetWindowDisplayAffinity($handle, 1)
-    }
-    $nothing.Content = New-Object Windows.Shapes.Rectangle -Property @{
-        Fill = 'Red'; Width = 20; Height = 20; HorizontalAlignment = 'Left'; VerticalAlignment = 'Top'; Margin = '80,80,0,0'
-    }
-    $window.Title += ' [clicked]'
-})
-$nothing.Title = $env:AUTOMATER_BACKGROUND_TEST_APP + ' nothing'
-$nothing.Background = 'Transparent'
-$nothing.ShowActivated = $false
-$nothing.Left, $nothing.Top = 0, 0
-$nothing.Width, $nothing.Height = [Windows.SystemParameters]::PrimaryScreenWidth, [Windows.SystemParameters]::PrimaryScreenHeight
-$window.add_Loaded({ $nothing.Show() })
-$null = $window.ShowDialog()
-";
+/// Menu / control ids used by the forms and wpf fixture windows.
+const DO_IT: i32 = 100;
+const TWIN_A: i32 = 101;
+const TWIN_B: i32 = 102;
+const HANG: i32 = 110;
+const BUSY: i32 = 111;
+const ROW_LIST: i32 = 112;
+const ROLL: i32 = 113;
+const FORMS_ASK: i32 = 120;
+const FORMS_LARGE: i32 = 121;
+const FORMS_LIST: i32 = 122;
+const FORMS_TABS: i32 = 123;
+/// Posted after Hang is pressed so Invoke can return before the UI thread sleeps.
+const BE_HANG: u32 = WM_APP + 4;
 
 /// A page in a browser. Its title tells what the page itself noticed.
 const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>TITLE</title>
@@ -232,83 +130,300 @@ document.addEventListener("scroll", event => document.title += ` [${event.target
 #[ignore = "helper: the app that the other tests act on"]
 fn app_under_test() {
     let Ok(title) = std::env::var(HOST) else { return };
+    let kind = std::env::var(KIND).unwrap_or_default();
     unsafe {
         let classes = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES,
         };
         assert!(InitCommonControlsEx(&classes).as_bool());
-        let app = window(w!("AutomaterBackgroundApp"), &title, Some(app_proc), GREY, 60, 60, 620, 620);
-        let part = |class: PCWSTR, text: &str, style: u32, id: i32, (x, y, w, h): (i32, i32, i32, i32)| {
-            let style = WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE;
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0), class, &HSTRING::from(text), style, x, y, w, h,
-                Some(app), Some(HMENU(id as usize as *mut _)), None, None,
-            )
-            .unwrap()
-        };
-        let (button, edit, label) = (w!("BUTTON"), w!("EDIT"), w!("STATIC"));
-        let border = WS_BORDER.0;
-        part(button, "Save it", BS_PUSHBUTTON as u32, SAVE, (10, 40, 120, 28));
-        part(button, "Remember me", BS_AUTOCHECKBOX as u32, REMEMBER, (140, 40, 140, 28));
-        part(button, "Blue", BS_AUTORADIOBUTTON as u32 | WS_GROUP.0, 3, (290, 40, 80, 28));
-        part(button, "Red", BS_AUTORADIOBUTTON as u32, RED, (380, 40, 80, 28));
-        part(button, "Ask me", BS_PUSHBUTTON as u32, ASK, (470, 40, 110, 28));
-        for (row, (name, text, style, id)) in [
-            ("Name", "", 0, NAME),
-            ("City", "Berlin", 0, CITY),
-            ("Locked", "", ES_READONLY as u32, LOCKED),
-            ("Secret", "", ES_PASSWORD as u32, SECRET),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 80 + 34 * row as i32;
-            part(label, name, WS_GROUP.0, -1, (10, y, 70, 24));
-            part(edit, text, style | border | ES_AUTOHSCROLL as u32, id, (90, y, 300, 24));
+        match kind.as_str() {
+            KIND_FORMS => forms_app(&title),
+            KIND_WPF => wpf_app(&title),
+            KIND_NO_FRAME => no_frame_app(&title),
+            _ => default_app(&title),
         }
-        let lines = (1..=300).map(|n| format!("Line {n}")).collect::<Vec<_>>().join("\r\n");
-        let long = border | WS_VSCROLL.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32;
-        part(label, "Story", WS_GROUP.0, -1, (10, 220, 70, 24));
-        part(edit, &lines, long, LONG, (90, 220, 300, 110));
-        let list = part(w!("LISTBOX"), "", border | LBS_NOTIFY as u32, LIST, (10, 340, 150, 80));
-        for entry in ["Apple", "Pear", "Plum"] {
-            SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(HSTRING::from(entry).as_ptr() as isize)));
-        }
-        let tabs = part(w!("SysTabControl32"), "", 0, TABS, (170, 340, 300, 80));
-        for (at, name) in ["First", "Second", "Third"].into_iter().enumerate() {
-            let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            let tab = TCITEMW { mask: TCIF_TEXT, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
-            SendMessageW(tabs, TCM_INSERTITEMW, Some(WPARAM(at)), Some(LPARAM(&tab as *const _ as isize)));
-        }
-        let inside = part(button, "Inside", BS_AUTOCHECKBOX as u32, INSIDE, (20, 34, 120, 28));
-        SetParent(inside, Some(tabs)).unwrap();
-        let rows = part(w!("SysListView32"), "", border | LVS_LIST, ROWS, (10, 430, 300, 80));
-        for (at, name) in ["Alpha", "Beta"].into_iter().enumerate() {
-            let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            let row = LVITEMW { mask: LVIF_TEXT, iItem: at as i32, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
-            SendMessageW(rows, LVM_INSERTITEMW, None, Some(LPARAM(&row as *const _ as isize)));
-        }
-        let bar = part(w!("ToolbarWindow32"), "", TBSTYLE_LIST, 12, (0, 0, 600, 30));
-        SendMessageW(bar, TB_BUTTONSTRUCTSIZE, Some(WPARAM(size_of::<TBBUTTON>())), None);
-        let (bold, italic) = (HSTRING::from("Bold"), HSTRING::from("Italic"));
-        let tools = [(20, &bold), (21, &italic)].map(|(id, text)| TBBUTTON {
-            iBitmap: -2, // I_IMAGENONE
-            idCommand: id,
-            fsState: TBSTATE_ENABLED as u8,
-            iString: text.as_ptr() as isize,
-            ..Default::default()
-        });
-        SendMessageW(bar, TB_ADDBUTTONSW, Some(WPARAM(tools.len())), Some(LPARAM(tools.as_ptr() as isize)));
-        let (menu, file) = (CreateMenu().unwrap(), CreatePopupMenu().unwrap());
-        AppendMenuW(file, MF_STRING, 30, w!("Open")).unwrap();
-        AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("File")).unwrap();
-        AppendMenuW(menu, MF_STRING, 31, w!("Act now")).unwrap();
-        SetMenu(app, Some(menu)).unwrap();
-        part(label, "", WS_GROUP.0, STATUS, (10, 520, 560, 24));
-        let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
-        pump();
     }
+}
+
+unsafe fn child(
+    app: HWND, class: PCWSTR, text: &str, style: u32, id: i32, (x, y, w, h): (i32, i32, i32, i32),
+) -> HWND {
+    CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        &HSTRING::from(text),
+        WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
+        x, y, w, h,
+        Some(app),
+        Some(HMENU(id as usize as *mut _)),
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+unsafe fn default_app(title: &str) {
+    let app = window(w!("AutomaterBackgroundApp"), title, Some(app_proc), GREY, 60, 60, 620, 620);
+    let (button, edit, label) = (w!("BUTTON"), w!("EDIT"), w!("STATIC"));
+    let border = WS_BORDER.0;
+    child(app, button, "Save it", BS_PUSHBUTTON as u32, SAVE, (10, 40, 120, 28));
+    child(app, button, "Remember me", BS_AUTOCHECKBOX as u32, REMEMBER, (140, 40, 140, 28));
+    child(app, button, "Blue", BS_AUTORADIOBUTTON as u32 | WS_GROUP.0, 3, (290, 40, 80, 28));
+    child(app, button, "Red", BS_AUTORADIOBUTTON as u32, RED, (380, 40, 80, 28));
+    child(app, button, "Ask me", BS_PUSHBUTTON as u32, ASK, (470, 40, 110, 28));
+    for (row, (name, text, style, id)) in [
+        ("Name", "", 0, NAME),
+        ("City", "Berlin", 0, CITY),
+        ("Locked", "", ES_READONLY as u32, LOCKED),
+        ("Secret", "", ES_PASSWORD as u32, SECRET),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 80 + 34 * row as i32;
+        child(app, label, name, WS_GROUP.0, -1, (10, y, 70, 24));
+        child(app, edit, text, style | border | ES_AUTOHSCROLL as u32, id, (90, y, 300, 24));
+    }
+    let lines = (1..=300).map(|n| format!("Line {n}")).collect::<Vec<_>>().join("\r\n");
+    let long = border | WS_VSCROLL.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32;
+    child(app, label, "Story", WS_GROUP.0, -1, (10, 220, 70, 24));
+    child(app, edit, &lines, long, LONG, (90, 220, 300, 110));
+    let list = child(app, w!("LISTBOX"), "", border | LBS_NOTIFY as u32, LIST, (10, 340, 150, 80));
+    for entry in ["Apple", "Pear", "Plum"] {
+        SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(HSTRING::from(entry).as_ptr() as isize)));
+    }
+    let tabs = child(app, w!("SysTabControl32"), "", 0, TABS, (170, 340, 300, 80));
+    for (at, name) in ["First", "Second", "Third"].into_iter().enumerate() {
+        let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let tab = TCITEMW { mask: TCIF_TEXT, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
+        SendMessageW(tabs, TCM_INSERTITEMW, Some(WPARAM(at)), Some(LPARAM(&tab as *const _ as isize)));
+    }
+    let inside = child(app, button, "Inside", BS_AUTOCHECKBOX as u32, INSIDE, (20, 34, 120, 28));
+    SetParent(inside, Some(tabs)).unwrap();
+    let rows = child(app, w!("SysListView32"), "", border | LVS_LIST, ROWS, (10, 430, 300, 80));
+    for (at, name) in ["Alpha", "Beta"].into_iter().enumerate() {
+        let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let row = LVITEMW { mask: LVIF_TEXT, iItem: at as i32, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
+        SendMessageW(rows, LVM_INSERTITEMW, None, Some(LPARAM(&row as *const _ as isize)));
+    }
+    let bar = child(app, w!("ToolbarWindow32"), "", TBSTYLE_LIST, 12, (0, 0, 600, 30));
+    SendMessageW(bar, TB_BUTTONSTRUCTSIZE, Some(WPARAM(size_of::<TBBUTTON>())), None);
+    let (bold, italic) = (HSTRING::from("Bold"), HSTRING::from("Italic"));
+    let tools = [(20, &bold), (21, &italic)].map(|(id, text)| TBBUTTON {
+        iBitmap: -2, // I_IMAGENONE
+        idCommand: id,
+        fsState: TBSTATE_ENABLED as u8,
+        iString: text.as_ptr() as isize,
+        ..Default::default()
+    });
+    SendMessageW(bar, TB_ADDBUTTONSW, Some(WPARAM(tools.len())), Some(LPARAM(tools.as_ptr() as isize)));
+    let (menu, file) = (CreateMenu().unwrap(), CreatePopupMenu().unwrap());
+    AppendMenuW(file, MF_STRING, 30, w!("Open")).unwrap();
+    AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("File")).unwrap();
+    AppendMenuW(menu, MF_STRING, 31, w!("Act now")).unwrap();
+    SetMenu(app, Some(menu)).unwrap();
+    child(app, label, "", WS_GROUP.0, STATUS, (10, 520, 560, 24));
+    let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
+    pump();
+}
+
+/// Win32 stand-in for the old WinForms PowerShell fixture: title records what happened.
+unsafe fn forms_app(title: &str) {
+    let app = window(w!("AutomaterFormsApp"), title, Some(forms_proc), GREY, 60, 60, 560, 300);
+    let button = w!("BUTTON");
+    let ask = child(app, button, "Ask", BS_PUSHBUTTON as u32, FORMS_ASK, (10, 40, 100, 26));
+    child(app, button, "Small", BS_AUTORADIOBUTTON as u32 | WS_GROUP.0, 130, (120, 40, 80, 26));
+    child(app, button, "Large", BS_AUTORADIOBUTTON as u32, FORMS_LARGE, (210, 40, 80, 26));
+    let list = child(app, w!("LISTBOX"), "", WS_BORDER.0 | LBS_NOTIFY as u32, FORMS_LIST, (10, 80, 150, 80));
+    for entry in ["Item A", "Item B"] {
+        SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(HSTRING::from(entry).as_ptr() as isize)));
+    }
+    let tabs = child(app, w!("SysTabControl32"), "", 0, FORMS_TABS, (180, 80, 250, 80));
+    for (at, name) in ["Page A", "Page B"].into_iter().enumerate() {
+        let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let tab = TCITEMW { mask: TCIF_TEXT, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
+        SendMessageW(tabs, TCM_INSERTITEMW, Some(WPARAM(at)), Some(LPARAM(&tab as *const _ as isize)));
+    }
+    let (menu, _) = (CreateMenu().unwrap(), ());
+    AppendMenuW(menu, MF_STRING, DO_IT as usize, w!("Do it")).unwrap();
+    AppendMenuW(menu, MF_STRING, TWIN_A as usize, w!("Twin")).unwrap();
+    AppendMenuW(menu, MF_STRING, TWIN_B as usize, w!("Twin")).unwrap();
+    SetMenu(app, Some(menu)).unwrap();
+    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(ask));
+    let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
+    pump();
+}
+
+unsafe fn title_note(window: HWND, note: &str) {
+    rename(window, &format!("{}{note}", text_of(window)));
+}
+
+unsafe extern "system" fn forms_proc(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
+    match message {
+        WM_COMMAND => {
+            let (id, code) = ((wide.0 & 0xffff) as i32, (wide.0 >> 16) as u32);
+            if code == 0 && matches!(id, DO_IT | TWIN_A | TWIN_B) {
+                let label = match id {
+                    DO_IT => "Do it",
+                    _ => "Twin",
+                };
+                title_note(window, &format!("[{label}]"));
+            } else if code == BN_CLICKED && id == FORMS_ASK {
+                let answer = MessageBoxW(Some(window), w!("Really?"), w!("Question"), MB_YESNO);
+                title_note(window, if answer == IDYES { " Yes" } else { " No" });
+            } else if code == BN_CLICKED && id == FORMS_LARGE {
+                title_note(window, "[Large]");
+            } else if id == FORMS_LIST && code == LBN_SELCHANGE {
+                let list = GetDlgItem(Some(window), FORMS_LIST).unwrap();
+                let at = SendMessageW(list, LB_GETCURSEL, None, None).0;
+                let mut text = [0u16; 64];
+                let length = SendMessageW(list, LB_GETTEXT, Some(WPARAM(at as usize)), Some(LPARAM(text.as_mut_ptr() as isize)));
+                if length.0 > 0 {
+                    title_note(window, &format!("[{}]", String::from_utf16_lossy(&text[..length.0 as usize])));
+                }
+            }
+        }
+        WM_NOTIFY => {
+            let header = *(long.0 as *const NMHDR);
+            if header.code == TCN_SELCHANGE && header.idFrom == FORMS_TABS as usize {
+                let tabs = GetDlgItem(Some(window), FORMS_TABS).unwrap();
+                let at = SendMessageW(tabs, TCM_GETCURSEL, None, None).0 as usize;
+                let mut buf = [0u16; 64];
+                let mut item = TCITEMW {
+                    mask: TCIF_TEXT,
+                    pszText: windows::core::PWSTR(buf.as_mut_ptr()),
+                    cchTextMax: buf.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(tabs, TCM_GETITEMW, Some(WPARAM(at)), Some(LPARAM(&mut item as *mut _ as isize)));
+                let name = String::from_utf16_lossy(buf.split(|&c| c == 0).next().unwrap_or(&[]));
+                if !name.is_empty() {
+                    title_note(window, &format!("[{name}]"));
+                }
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(window, message, wide, long)
+}
+
+/// Win32 stand-in for the old WPF PowerShell fixture: hang/busy/row/roll behaviours.
+unsafe fn wpf_app(title: &str) {
+    let app = window(w!("AutomaterWpfApp"), title, Some(wpf_proc), GREY, 60, 60, 400, 200);
+    let button = w!("BUTTON");
+    child(app, button, "Hang", BS_PUSHBUTTON as u32, HANG, (10, 10, 80, 28));
+    child(app, button, "Busy", BS_AUTOCHECKBOX as u32, BUSY, (100, 10, 80, 28));
+    // A silent listbox item: Select moves the mark without an app-visible change, so Background
+    // refuses with "needs Drive" instead of invoking a click that would open the row.
+    let rows = child(app, w!("LISTBOX"), "", WS_BORDER.0 | LBS_NOTIFY as u32, ROW_LIST, (10, 50, 120, 50));
+    SendMessageW(rows, LB_ADDSTRING, None, Some(LPARAM(HSTRING::from("Row").as_ptr() as isize)));
+    // Enough lines for one Background scroll notch, then no further — matches the old Roll peer.
+    let lines = (1..=20).map(|n| format!("Line {n}")).collect::<Vec<_>>().join("\r\n");
+    child(
+        app,
+        w!("EDIT"),
+        &lines,
+        WS_BORDER.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+        ROLL,
+        (140, 50, 220, 100),
+    );
+    let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
+    pump();
+}
+
+unsafe extern "system" fn wpf_proc(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
+    match message {
+        WM_COMMAND => {
+            let (id, code) = ((wide.0 & 0xffff) as i32, (wide.0 >> 16) as u32);
+            if code == BN_CLICKED && id == HANG {
+                // Return from Invoke first; sleep on the next turn so reads time out.
+                let _ = PostMessageW(Some(window), BE_HANG, WPARAM(0), LPARAM(0));
+            } else if code == BN_CLICKED && id == BUSY {
+                // Block the UI thread inside the toggle so Background reports "did not answer".
+                std::thread::sleep(Duration::from_secs(90));
+            }
+        }
+        BE_HANG => std::thread::sleep(Duration::from_secs(90)),
+        _ => {}
+    }
+    DefWindowProcW(window, message, wide, long)
+}
+
+static NO_FRAME_CLICKS: AtomicU32 = AtomicU32::new(0);
+static NO_FRAME_NOTHING: AtomicUsize = AtomicUsize::new(0);
+const LIME_BRUSH: u32 = 0x0000_ff00; // COLORREF BGR for RGB lime
+
+/// Borderless lime window plus a transparent full-screen overlay (old NO_FRAME fixture).
+unsafe fn no_frame_app(title: &str) {
+    NO_FRAME_CLICKS.store(0, Ordering::SeqCst);
+    let instance = GetModuleHandleW(None).unwrap().into();
+    let class = w!("AutomaterNoFrameApp");
+    let kind = WNDCLASSW {
+        lpfnWndProc: Some(no_frame_proc),
+        hInstance: instance,
+        lpszClassName: class,
+        hbrBackground: CreateSolidBrush(COLORREF(LIME_BRUSH)),
+        ..Default::default()
+    };
+    assert_ne!(RegisterClassW(&kind), 0);
+    let app = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        &HSTRING::from(title),
+        WS_POPUP | WS_VISIBLE,
+        60, 60, 400, 300,
+        None, None, Some(instance), None,
+    )
+    .unwrap();
+
+    let nothing_title = format!("{title} nothing");
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let show = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    let nothing = CreateWindowExW(
+        show,
+        w!("STATIC"),
+        &HSTRING::from(&nothing_title),
+        WS_POPUP,
+        0, 0, screen_w, screen_h,
+        None, None, None, None,
+    )
+    .unwrap();
+    SetLayeredWindowAttributes(nothing, COLORREF(0), 0, LWA_ALPHA).unwrap();
+    NO_FRAME_NOTHING.store(nothing.0 as usize, Ordering::SeqCst);
+    let _ = ShowWindow(nothing, SW_SHOWNOACTIVATE);
+    let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
+    pump();
+}
+
+unsafe extern "system" fn no_frame_proc(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
+    match message {
+        WM_LBUTTONDOWN => {
+            let clicks = NO_FRAME_CLICKS.fetch_add(1, Ordering::SeqCst) + 1;
+            if clicks == 1 {
+                // Red 20×20 sign; colour checks use the window middle, which stays lime.
+                let sign = child(window, w!("STATIC"), "", 0, 1, (80, 80, 20, 20));
+                let _ = SetClassLongPtrW(
+                    sign,
+                    GCLP_HBRBACKGROUND,
+                    CreateSolidBrush(COLORREF(0x0000_00ff)).0 as isize,
+                );
+                let _ = InvalidateRect(Some(sign), None, true);
+            } else if clicks == 2 {
+                SetWindowDisplayAffinity(window, WDA_MONITOR).unwrap();
+            }
+            title_note(window, " [clicked]");
+        }
+        WM_DESTROY => {
+            let nothing = NO_FRAME_NOTHING.swap(0, Ordering::SeqCst);
+            if nothing != 0 {
+                let _ = DestroyWindow(HWND(nothing as *mut _));
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(window, message, wide, long)
 }
 
 static SHY: AtomicBool = AtomicBool::new(false);
@@ -570,11 +685,23 @@ impl Stage {
         Self::with(&Self::title(), itself())
     }
 
-    fn script(script: &str) -> Self {
-        let mut app = std::process::Command::new("powershell.exe");
-        app.creation_flags(CREATE_NO_WINDOW);
-        app.args(["-NoProfile", "-STA", "-Command", script]);
+    /// Launch the Win32 fixture helper (`itself`) in a forms / wpf / no_frame shape.
+    fn kind(kind: &str) -> Self {
+        let mut app = itself();
+        app.env(KIND, kind);
         Self::with(&Self::title(), app)
+    }
+
+    fn forms() -> Self {
+        Self::kind(KIND_FORMS)
+    }
+
+    fn wpf() -> Self {
+        Self::kind(KIND_WPF)
+    }
+
+    fn no_frame() -> Self {
+        Self::kind(KIND_NO_FRAME)
     }
 
     fn browser() -> Self {
@@ -885,7 +1012,7 @@ fn presses_a_button_that_opens_a_question_and_answers_it() {
 #[test]
 #[ignore = "opens windows"]
 fn presses_controls_of_a_windows_forms_app() {
-    let stage = Stage::script(FORMS);
+    let stage = Stage::forms();
     for label in ["Large", "Do it"] {
         let pressed = stage.press(label);
         assert!(pressed.ok, "{label}: {}", pressed.message);
@@ -905,7 +1032,7 @@ fn presses_controls_of_a_windows_forms_app() {
 #[test]
 #[ignore = "opens windows"]
 fn gives_up_soon_on_an_app_that_does_not_answer() {
-    let stage = Stage::script(FORMS);
+    let stage = Stage::forms();
     let ask = stage.find("Ask").ref_id;
     let started = Instant::now();
     let asked = stage.run(Command::PressElement { ref_id: ask });
@@ -918,7 +1045,7 @@ fn gives_up_soon_on_an_app_that_does_not_answer() {
 #[test]
 #[ignore = "opens windows"]
 fn looks_only_briefly_at_an_app_that_hangs() {
-    let stage = Stage::script(WPF);
+    let stage = Stage::wpf();
     assert!(stage.press("Hang").ok);
     for look in 1..=3 {
         let started = Instant::now();
@@ -931,7 +1058,7 @@ fn looks_only_briefly_at_an_app_that_hangs() {
 #[test]
 #[ignore = "opens windows"]
 fn does_not_say_done_when_the_app_goes_silent_right_after_the_step() {
-    let stage = Stage::script(WPF);
+    let stage = Stage::wpf();
     let busy = stage.press("Busy");
     assert!(!busy.ok && busy.message.contains("did not answer"), "{}", busy.message);
 }
@@ -940,7 +1067,7 @@ fn does_not_say_done_when_the_app_goes_silent_right_after_the_step() {
 #[test]
 #[ignore = "opens windows"]
 fn never_opens_a_row_that_does_not_let_itself_be_selected() {
-    let stage = Stage::script(WPF);
+    let stage = Stage::wpf();
     let row = stage.press("Row");
     assert!(!row.ok && row.message.contains("Drive"), "{}", row.message);
     let title = unsafe { text_of(stage.app) };
@@ -989,7 +1116,7 @@ fn scrolls_a_part_of_a_page_that_can_be_seen() {
 #[test]
 #[ignore = "opens windows"]
 fn what_went_some_way_has_scrolled() {
-    let stage = Stage::script(WPF);
+    let stage = Stage::wpf();
     let down = Command::Scroll { x: 0, y: 0, dx: 0, dy: 240 };
     let some_way = stage.run(down.clone());
     assert!(some_way.ok, "{}", some_way.message);
@@ -1180,7 +1307,7 @@ fn a_menu_of_the_picked_app_is_in_its_picture_and_takes_a_click() {
 #[test]
 #[ignore = "opens windows"]
 fn a_picked_app_that_hangs_does_not_hold_up_the_picture() {
-    let stage = Stage::script(WPF).picked();
+    let stage = Stage::wpf().picked();
     assert!(stage.execute(Command::PressElement { ref_id: stage.find("Hang").ref_id }).ok);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_secs(1));
@@ -1271,7 +1398,7 @@ fn a_picked_app_tells_what_a_step_meets_once_it_is_reached() {
 #[test]
 #[ignore = "opens windows"]
 fn the_picked_app_tells_what_a_key_goes_to_once_it_is_reached() {
-    let stage = Stage::script(FORMS).picked();
+    let stage = Stage::forms().picked();
     let focused = |seen: SemanticTree| {
         let mut names: Vec<_> = seen.elements.into_iter().filter(|el| el.focused).map(|el| el.label).collect();
         names.dedup();
@@ -1734,7 +1861,7 @@ fn the_picture_of_the_whole_screen_can_leave_out_mini_itself() {
 #[test]
 #[ignore = "opens windows"]
 fn an_app_without_a_frame_is_in_the_picture_under_mini() {
-    let stage = Stage::script(NO_FRAME).everywhere();
+    let stage = Stage::no_frame().everywhere();
     let place = place_of(stage.app);
     let middle = ((place.left + place.right) / 2, (place.top + place.bottom) / 2);
     let [x, y, w, h] = [40, 40, 700, 500].map(units);

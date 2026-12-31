@@ -255,7 +255,7 @@ function renderGeneralTab(view: View): string {
     return `<button type="button" class="sp-seg-btn${active ? ' is-active' : ''}" aria-pressed="${active}" data-action="set-theme" data-value="${id}">${label}</button>`;
   }).join('');
 
-  const activeColorStyle: MiniColorStyle = state.settings.colorStyle ?? 'satin-mist';
+  const activeColorStyle: MiniColorStyle = state.settings.colorStyle ?? 'deep-navy';
   const colorStyleButtons = COLOR_STYLE_OPTIONS.map(({ id, label }) => {
     const active = activeColorStyle === id;
     return `<button type="button" class="sp-seg-btn${active ? ' is-active' : ''}" aria-pressed="${active}" data-action="set-color-style" data-value="${id}">${label}</button>`;
@@ -279,7 +279,7 @@ function renderGeneralTab(view: View): string {
     return `<button type="button" class="sp-seg-btn${active ? ' is-active' : ''}" aria-pressed="${active}" data-action="set-idle-pill-style" data-value="${id}">${label}</button>`;
   }).join('');
 
-  const activeDensity: MiniDensityStyle = state.settings.density ?? 'airy';
+  const activeDensity: MiniDensityStyle = state.settings.density ?? 'balanced';
   const densityButtons = DENSITY_STYLE_OPTIONS.map(({ id, label }) => {
     const active = activeDensity === id;
     return `<button type="button" class="sp-seg-btn${active ? ' is-active' : ''}" aria-pressed="${active}" data-action="set-density" data-value="${id}">${label}</button>`;

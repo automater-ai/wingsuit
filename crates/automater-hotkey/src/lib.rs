@@ -6,6 +6,15 @@
 use automater_json::{JsonDeserialize, JsonSerialize};
 use std::fmt;
 
+pub mod manager;
+pub mod shortcut;
+
+pub use manager::{GlobalShortcutError, GlobalShortcutManager};
+pub use shortcut::{
+    Code, IntoShortcut, Modifiers, Shortcut, ShortcutEvent, ShortcutParseError, ShortcutState,
+    TryIntoShortcut,
+};
+
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 1_000;
 
 #[derive(Debug, Eq, PartialEq)]

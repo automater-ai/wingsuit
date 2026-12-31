@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The microphone: the input device list, the cpal input stream, mono
-//! mixdown, resampling to 16 kHz and PCM16. Forked from the parts of Lite's
-//! native capture Mini needs (device list, the stream, the averaged
-//! resampler, resample-with-carry, PCM16), without its mic arbitration or
-//! always-on mode.
+//! The microphone: the input device list, the native input stream, mono
+//! mixdown, resampling to 16 kHz and PCM16. Uses Automater's first-party audio
+//! engine (`automater_dictation::audio`: WASAPI, CoreAudio, ALSA) alongside
+//! Mini's averaged resampler, resample-with-carry, and PCM16 encoder, without
+//! Lite's mic arbitration or always-on mode.
 //!
 //! The real-time callback only folds each frame to mono, pushes it into a
 //! lock-free single-producer ring and stores the block's level in an atomic:
@@ -11,10 +11,13 @@
 //! everything else.
 
 use crate::state::Mic;
+use automater_dictation::audio::{
+    list_input_devices, open_input_stream_with_config, AudioError, InputStream,
+};
 use automater_std::base64;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 /// What the speech worker wants: 16 kHz mono.
@@ -84,12 +87,32 @@ pub trait Capture {
     fn read(&mut self, out: &mut Vec<f32>) -> Result<(), CaptureError>;
 }
 
-/// Lite's anti-aliased downsample: each output sample is the area average of
-/// the input window it covers (point sampling would fold 8-24 kHz content
-/// into the speech band). At or below `to_rate` the input passes through.
+/// Resamples mono audio from `from_rate` to `to_rate`:
+/// - Downsampling (`from_rate > to_rate`): Lite's anti-aliased area average
+///   (point sampling would fold 8-24 kHz content into the speech band).
+/// - Upsampling (`from_rate < to_rate`, e.g., 8 kHz Bluetooth HFP/SCO headsets):
+///   linear interpolation using an exact rational phase accumulator.
+/// - Equal rates (`from_rate == to_rate`) or empty input: passthrough.
 pub fn resample_mono_averaged(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate <= to_rate || samples.is_empty() {
+    if from_rate == to_rate || from_rate == 0 || to_rate == 0 || samples.is_empty() {
         return samples.to_vec();
+    }
+    if from_rate < to_rate {
+        let g = gcd(from_rate, to_rate);
+        let from_step = u64::from(from_rate / g);
+        let to_step = u64::from(to_rate / g);
+        let mut last_sample = None;
+        let mut phase_num = from_step;
+        let mut out = Vec::new();
+        upsample_mono_linear(
+            samples,
+            from_step,
+            to_step,
+            &mut last_sample,
+            &mut phase_num,
+            &mut out,
+        );
+        return out;
     }
     let ratio = from_rate as f64 / to_rate as f64;
     // Integer length, so a whole block (441 in at 44.1 kHz) is exactly 160 out.
@@ -119,23 +142,87 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Resample-with-carry over [`resample_mono_averaged`]: input is consumed in
-/// whole `from/gcd` blocks (48 kHz: 3 in, 1 out; 44.1 kHz: 441 in, 160 out)
-/// so chunked input gives the same length as one block; the rest carries
-/// (under 30 ms, dropped at the end of a take).
+/// Streaming phase-continuous linear upsampler using an exact rational phase
+/// accumulator (`phase_num / to_step` in `(0, 1]`, advancing by `from_step` per
+/// output sample). Emits `floor(N * to_rate / from_rate)` samples across any
+/// chunking with bit-for-bit identical output and zero boundary clicks.
+fn upsample_mono_linear(
+    samples: &[f32],
+    from_step: u64,
+    to_step: u64,
+    last_sample: &mut Option<f32>,
+    phase_num: &mut u64,
+    out: &mut Vec<f32>,
+) {
+    if samples.is_empty() {
+        return;
+    }
+    let expected = ((samples.len() as u64).saturating_mul(to_step) / from_step) as usize + 1;
+    out.reserve(expected);
+    let denom = to_step as f64;
+    for &curr in samples {
+        let prev = last_sample.unwrap_or(curr);
+        while *phase_num <= to_step {
+            let alpha = *phase_num as f64 / denom;
+            out.push((prev as f64 + (curr as f64 - prev as f64) * alpha) as f32);
+            *phase_num += from_step;
+        }
+        *phase_num -= to_step;
+        *last_sample = Some(curr);
+    }
+}
+
+/// Streaming mono resampler to [`STT_SAMPLE_RATE`] (16 kHz):
+/// - Downsampling (`from_rate > 16 kHz`): consumes whole `from/gcd` blocks via
+///   [`resample_mono_averaged`] (48 kHz: 3 in, 1 out; 44.1 kHz: 441 in, 160 out)
+///   with bounded carry across chunks.
+/// - Upsampling (`from_rate < 16 kHz`, e.g., 8 kHz Bluetooth HFP/SCO headsets):
+///   linearly interpolates with a continuous rational phase accumulator and
+///   carried previous sample so chunk boundaries have zero clicks.
+/// - Passthrough (`from_rate == 16 kHz`): copies input directly.
 pub struct Resampler {
     from_rate: u32,
     carry: Vec<f32>,
+    up_phase_num: u64,
+    up_last_sample: Option<f32>,
 }
 
 impl Resampler {
     pub fn new(from_rate: u32) -> Self {
-        Self { from_rate: from_rate.max(1), carry: Vec::new() }
+        let from_rate = from_rate.max(1);
+        let up_phase_num = if from_rate < STT_SAMPLE_RATE {
+            u64::from(from_rate / gcd(from_rate, STT_SAMPLE_RATE))
+        } else {
+            0
+        };
+        Self {
+            from_rate,
+            carry: Vec::new(),
+            up_phase_num,
+            up_last_sample: None,
+        }
     }
 
     pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if self.from_rate <= STT_SAMPLE_RATE {
+        if input.is_empty() {
+            return;
+        }
+        if self.from_rate == STT_SAMPLE_RATE {
             out.extend_from_slice(input);
+            return;
+        }
+        if self.from_rate < STT_SAMPLE_RATE {
+            let g = gcd(self.from_rate, STT_SAMPLE_RATE);
+            let from_step = u64::from(self.from_rate / g);
+            let to_step = u64::from(STT_SAMPLE_RATE / g);
+            upsample_mono_linear(
+                input,
+                from_step,
+                to_step,
+                &mut self.up_last_sample,
+                &mut self.up_phase_num,
+                out,
+            );
             return;
         }
         self.carry.extend_from_slice(input);
@@ -236,9 +323,9 @@ impl RingReader {
 }
 
 /// Lite's match of a saved device name against an enumerated one.
+#[cfg(test)]
 fn device_name_matches(preferred: &str, name: &str) -> bool {
-    let (preferred, name) = (preferred.trim(), name.trim());
-    !preferred.is_empty() && (preferred == name || preferred.eq_ignore_ascii_case(name))
+    automater_dictation::audio::device_name_matches(preferred, name)
 }
 
 /// OS refusals read as "access denied" in the backend's message (WASAPI
@@ -254,12 +341,23 @@ fn classify(error: impl std::fmt::Display) -> CaptureError {
     }
 }
 
-/// The system's microphones through cpal (WASAPI, CoreAudio, ALSA).
+fn classify_audio_error(error: AudioError) -> CaptureError {
+    match error {
+        AudioError::Denied(message) => {
+            eprintln!("[mini] capture: audio permission denied: {message}");
+            CaptureError::Denied
+        }
+        other => classify(other),
+    }
+}
+
+/// The system's microphones through Automater's first-party native audio engine
+/// (WASAPI on Windows, CoreAudio on macOS, ALSA on Linux).
 pub struct CpalSource;
 
-struct CpalCapture {
-    // Held for its Drop, which closes the stream.
-    _stream: cpal::Stream,
+struct NativeCapture {
+    // Held for its Drop, which stops and closes the stream.
+    stream: InputStream,
     reader: RingReader,
     failed: Arc<AtomicBool>,
     resampler: Resampler,
@@ -269,111 +367,79 @@ struct CpalCapture {
 
 impl AudioSource for CpalSource {
     fn devices(&self) -> Vec<Mic> {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        let default_name = host.default_input_device().and_then(|device| device.name().ok());
-        let mut devices: Vec<(bool, Mic)> = host
-            .input_devices()
-            .map(|devices| {
-                devices
-                    .filter_map(|device| device.name().ok())
-                    .map(|name| (Some(&name) == default_name.as_ref(), Mic { id: name.clone(), label: name }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        devices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-        devices.into_iter().map(|(_, mic)| mic).collect()
+        list_input_devices()
+            .into_iter()
+            .map(|device| Mic { id: device.name.clone(), label: device.name })
+            .collect()
     }
 
     fn open(&self, device_id: Option<&str>) -> Result<Box<dyn Capture>, CaptureError> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let host = cpal::default_host();
-        let chosen = device_id.and_then(|id| {
-            host.input_devices()
-                .ok()?
-                .find(|device| device.name().is_ok_and(|name| device_name_matches(id, &name)))
-        });
-        if device_id.is_some() && chosen.is_none() {
-            eprintln!("[mini] capture: the chosen microphone is gone; using the default");
-        }
-        let device = chosen
-            .or_else(|| host.default_input_device())
-            .ok_or(CaptureError::Unavailable)?;
-        let config = device.default_input_config().map_err(classify)?;
-        let sample_rate = config.sample_rate().0;
-        let channels = (config.channels() as usize).max(1);
-        // Two seconds at the device rate: the take thread drains every 100 ms.
-        let (writer, reader) = ring(sample_rate as usize * 2);
+        let reader_slot: Arc<Mutex<Option<RingReader>>> = Arc::new(Mutex::new(None));
+        let reader_for_init = Arc::clone(&reader_slot);
         let failed = Arc::new(AtomicBool::new(false));
-        let stream_config: cpal::StreamConfig = config.clone().into();
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, channels, writer, &failed, |v| v),
-            cpal::SampleFormat::I16 => {
-                build_stream::<i16>(&device, &stream_config, channels, writer, &failed, |v| v as f32 / 32768.0)
-            }
-            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, channels, writer, &failed, |v| {
-                (v as f32 - 32768.0) / 32768.0
-            }),
-            other => {
-                eprintln!("[mini] capture: unsupported sample format {other:?}");
-                return Err(CaptureError::Unavailable);
-            }
-        }?;
-        stream.play().map_err(classify)?;
-        Ok(Box::new(CpalCapture {
-            _stream: stream,
+        let failed_for_err = Arc::clone(&failed);
+
+        let (stream, config) = open_input_stream_with_config(
+            device_id,
+            true,
+            move |cfg| {
+                let sample_rate = cfg.sample_rate.max(1);
+                let channels = usize::from(cfg.channels.max(1));
+                // Two seconds at the device rate: the take thread drains every 100 ms.
+                let (writer, reader) = ring(sample_rate as usize * 2);
+                if let Ok(mut slot) = reader_for_init.lock() {
+                    *slot = Some(reader);
+                }
+                // Real-time: fold each frame to mono, push, note the level; nothing else.
+                move |data: &[f32]| {
+                    let (mut squares, mut frames) = (0.0f32, 0usize);
+                    writer.push(data.chunks(channels).map(|frame| {
+                        let mono = frame.iter().copied().sum::<f32>() / frame.len() as f32;
+                        squares += mono * mono;
+                        frames += 1;
+                        mono
+                    }));
+                    if frames > 0 {
+                        let rms = (squares / frames as f32).sqrt();
+                        LEVEL_X1000.store(
+                            next_level(LEVEL_X1000.load(Ordering::Relaxed), rms),
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            },
+            move |error| {
+                failed_for_err.store(true, Ordering::SeqCst);
+                eprintln!("[mini] capture: stream error: {error}");
+            },
+        )
+        .map_err(classify_audio_error)?;
+
+        let reader = reader_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .ok_or(CaptureError::Unavailable)?;
+
+        Ok(Box::new(NativeCapture {
+            stream,
             reader,
             failed,
-            resampler: Resampler::new(sample_rate),
+            resampler: Resampler::new(config.sample_rate),
             scratch: vec![0.0; DRAIN_SCRATCH_SAMPLES],
             reported_drops: 0,
         }))
     }
 }
 
-fn build_stream<T: cpal::SizedSample + Send + 'static>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    channels: usize,
-    writer: RingWriter,
-    failed: &Arc<AtomicBool>,
-    convert: fn(T) -> f32,
-) -> Result<cpal::Stream, CaptureError> {
-    use cpal::traits::DeviceTrait;
-    let failed = Arc::clone(failed);
-    device
-        .build_input_stream(
-            config,
-            // Real-time: fold each frame to mono, push, note the level; nothing else.
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
-                let (mut squares, mut frames) = (0.0f32, 0usize);
-                writer.push(data.chunks(channels).map(|frame| {
-                    let mono = frame.iter().map(|value| convert(*value)).sum::<f32>() / frame.len() as f32;
-                    squares += mono * mono;
-                    frames += 1;
-                    mono
-                }));
-                if frames > 0 {
-                    let rms = (squares / frames as f32).sqrt();
-                    LEVEL_X1000.store(next_level(LEVEL_X1000.load(Ordering::Relaxed), rms), Ordering::Relaxed);
-                }
-            },
-            move |error| {
-                failed.store(true, Ordering::SeqCst);
-                eprintln!("[mini] capture: stream error: {error}");
-            },
-            None,
-        )
-        .map_err(classify)
-}
-
-impl Drop for CpalCapture {
+impl Drop for NativeCapture {
     fn drop(&mut self) {
+        self.stream.stop();
         LEVEL_X1000.store(0, Ordering::Relaxed);
     }
 }
 
-impl Capture for CpalCapture {
+impl Capture for NativeCapture {
     fn read(&mut self, out: &mut Vec<f32>) -> Result<(), CaptureError> {
         if self.failed.load(Ordering::SeqCst) {
             return Err(CaptureError::Unavailable);
@@ -519,7 +585,108 @@ pub(crate) mod tests {
         assert_eq!(resample_mono_averaged(&[0.0; 441], 44_100, 16_000).len(), 160);
         let already = [0.1f32, -0.2, 0.3];
         assert_eq!(resample_in_chunks(&already, 16_000, 2), already);
-        assert_eq!(resample_mono_averaged(&already, 8_000, 16_000), already, "never upsampled");
+        assert_eq!(resample_mono_averaged(&already, 16_000, 16_000), already);
+        assert_eq!(resample_mono_averaged(&already, 8_000, 16_000).len(), 6);
+    }
+
+    #[test]
+    fn upsampling_8k_to_16k_preserves_length_dc_ramp_sine_and_chunk_continuity() {
+        // 1. Exact output length & DC accuracy across arbitrary chunk sizes.
+        let second_8k_dc = vec![0.42f32; 8_000];
+        let single_dc = resample_mono_averaged(&second_8k_dc, 8_000, 16_000);
+        assert_eq!(single_dc.len(), 16_000);
+        assert!(single_dc.iter().all(|s| (s - 0.42).abs() < 1e-6));
+        for chunk in [1, 7, 13, 160, 480, 1_000, 8_000] {
+            let chunked = resample_in_chunks(&second_8k_dc, 8_000, chunk);
+            assert_eq!(chunked.len(), 16_000, "8 kHz DC in chunks of {chunk}");
+            assert_eq!(chunked, single_dc, "DC bit-exact across chunk size {chunk}");
+        }
+
+        // 2. Linear ramp accuracy: exact interpolated midpoints and exact chunk equivalence.
+        let ramp: Vec<f32> = (0..100).map(|n| n as f32 * 0.01).collect();
+        let up_ramp = resample_mono_averaged(&ramp, 8_000, 16_000);
+        assert_eq!(up_ramp.len(), 200);
+        // After the leading hold on sample 0, every sample k >= 1 follows 0.005 * (k - 1).
+        assert!((up_ramp[0] - 0.0).abs() < 1e-6);
+        for (k, &sample) in up_ramp.iter().enumerate().skip(1) {
+            let expected = (k - 1) as f32 * 0.005;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "ramp sample {k}: got {sample}, expected {expected}"
+            );
+        }
+        for chunk in [1, 3, 7, 17, 64, 100] {
+            let chunked = resample_in_chunks(&ramp, 8_000, chunk);
+            assert_eq!(chunked, up_ramp, "ramp continuity failed for chunk size {chunk}");
+        }
+
+        // 3. Sine wave accuracy (400 Hz at 8 kHz -> 400 Hz at 16 kHz, NOT 800 Hz chipmunk)
+        //    plus multi-chunk boundary continuity (zero clicks/jumps across chunk edges).
+        let freq = 400.0f32;
+        let sine_8k: Vec<f32> = (0..8_000)
+            .map(|n| (2.0 * std::f32::consts::PI * freq * n as f32 / 8_000.0).sin())
+            .collect();
+        let sine_16k = resample_mono_averaged(&sine_8k, 8_000, 16_000);
+        assert_eq!(sine_16k.len(), 16_000);
+        // Analytic comparison (accounting for the constant 1-sample causal linear-phase delay).
+        let max_err = sine_16k
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(k, &s)| {
+                let expected = (2.0 * std::f32::consts::PI * freq * (k - 1) as f32 / 16_000.0).sin();
+                (s - expected).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.015, "400 Hz upsampled sine error too high: {max_err}");
+
+        // Verify frequency via positive-going zero crossings (~400 crossings/sec, NOT ~800).
+        let crossings = sine_16k.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!(
+            (395..=405).contains(&crossings),
+            "expected ~400 Hz zero crossings at 16 kHz, got {crossings}"
+        );
+
+        // Multi-chunk streaming MUST be bit-for-bit identical to single-shot (zero boundary click)
+        // and consecutive deltas must stay bounded by the smooth sine slope.
+        let max_slope = 2.0 * std::f32::consts::PI * freq / 16_000.0 + 1e-4;
+        for chunk in [1, 7, 13, 160, 480, 1_000] {
+            let chunked = resample_in_chunks(&sine_8k, 8_000, chunk);
+            assert_eq!(chunked, sine_16k, "sine chunk continuity mismatch for chunk size {chunk}");
+            let max_delta = chunked
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_delta <= max_slope,
+                "chunk boundary click detected for chunk {chunk}: max_delta={max_delta} > {max_slope}"
+            );
+        }
+    }
+
+    #[test]
+    fn upsampling_non_integer_ratio_11025_to_16k_preserves_exact_length_and_continuity() {
+        let input: Vec<f32> = (0..11_025)
+            .map(|n| (2.0 * std::f32::consts::PI * 500.0 * n as f32 / 11_025.0).sin())
+            .collect();
+        let whole = resample_mono_averaged(&input, 11_025, 16_000);
+        assert_eq!(whole.len(), 16_000);
+        for chunk in [1, 19, 256, 441, 1_024] {
+            let chunked = resample_in_chunks(&input, 11_025, chunk);
+            assert_eq!(chunked.len(), 16_000, "11.025 kHz -> 16 kHz in chunks of {chunk}");
+            assert_eq!(chunked, whole, "11.025 kHz chunk continuity mismatch for chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn passthrough_16k_preserves_exact_samples_across_chunks() {
+        let signal: Vec<f32> = (0..3_200)
+            .map(|n| (2.0 * std::f32::consts::PI * 750.0 * n as f32 / 16_000.0).sin())
+            .collect();
+        assert_eq!(resample_mono_averaged(&signal, 16_000, 16_000), signal);
+        for chunk in [1, 17, 160, 1_024, 3_200] {
+            assert_eq!(resample_in_chunks(&signal, 16_000, chunk), signal);
+        }
     }
 
     #[test]
@@ -597,6 +764,10 @@ pub(crate) mod tests {
     fn capture_errors_name_their_codes() {
         assert_eq!(classify("Access is denied. (0x80070005)"), CaptureError::Denied);
         assert_eq!(classify("The requested device is no longer available."), CaptureError::Unavailable);
+        assert_eq!(classify_audio_error(AudioError::Denied("privacy off".into())), CaptureError::Denied);
+        assert_eq!(classify_audio_error(AudioError::Unavailable("missing".into())), CaptureError::Unavailable);
+        assert_eq!(classify_audio_error(AudioError::DeviceLost("unplugged".into())), CaptureError::Unavailable);
+        assert_eq!(classify_audio_error(AudioError::Unsupported("bad rate".into())), CaptureError::Unavailable);
         assert_eq!(CaptureError::Denied.code(), "mic_denied");
         assert_eq!(CaptureError::Unavailable.code(), "mic_unavailable");
         assert!(device_name_matches(" USB Headset ", "usb headset"));

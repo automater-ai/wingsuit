@@ -6,8 +6,12 @@
 #![cfg(target_os = "linux")]
 
 use automater_os_control::{
-    accessibility_on, blackout_rgba_rects, process_identity, turn_on_accessibility, LocalDesktopTarget, NativePlatformDriver,
-    PlatformDriver, RawFrame, PICTURE_HELD,
+    accessibility_on, blackout_rgba_rects, process_identity, turn_on_accessibility,
+    x11::{
+        atom, event_mask, ClipOrdering, ConfigureWindow, InputFocus, ShapeKind, ShapeOp, StackMode,
+        WindowAttrs, WindowClass, X11Connection, X11Event, CURRENT_TIME,
+    },
+    LocalDesktopTarget, NativePlatformDriver, PlatformDriver, RawFrame, PICTURE_HELD,
 };
 use automater_std::{
     dbus::{encode_error_reply, encode_method_reply, read_message, Message, Value},
@@ -29,15 +33,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant, SystemTime},
-};
-use x11rb::{
-    connection::Connection,
-    protocol::{
-        xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass},
-        Event,
-    },
-    rust_connection::RustConnection,
-    wrapper::ConnectionExt as _,
 };
 
 const DIALOG: u32 = 16;
@@ -300,7 +295,7 @@ fn serve(mut stream: UnixStream, told: Shared, address: String) -> std::io::Resu
 /// Two programs on a screen of their own: "Account" with the buttons at 100,100, which has the
 /// keyboard, and "Notes" beside it, which tells nothing.
 struct Stage {
-    conn: RustConnection,
+    conn: X11Connection,
     root: u32,
     window: u32,
     other: u32,
@@ -376,8 +371,8 @@ impl Stage {
             }
         });
 
-        let (conn, screen) = x11rb::connect(None).unwrap();
-        let root = conn.setup().roots[screen].root;
+        let conn = X11Connection::connect().unwrap();
+        let root = conn.root_window();
         let seat = Arc::new(WingsuitSeatArbiter::new(&dir, "mini", "Mini", 1, std::process::id()));
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(seat.try_claim(now, true).unwrap());
@@ -386,35 +381,35 @@ impl Stage {
         stage.window = stage.open("Account", programs[0].0.id(), [100, 100, 300, 200]);
         stage.other = stage.open("Notes", programs[1].0.id(), [500, 100, 200, 200]);
         stage.programs = programs.into_iter().chain([server]).collect();
-        stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, stage.window]);
+        stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.other, stage.window]);
         stage.bring_forward(stage.window);
         Some(stage)
     }
 
-    fn list(&self, name: &str, kind: AtomEnum, window: u32, numbers: &[u32]) {
-        let name = self.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
-        self.conn.change_property32(PropMode::REPLACE, window, name, kind, numbers).unwrap();
+    fn list(&self, name: &str, kind: u32, window: u32, numbers: &[u32]) {
+        let name = self.conn.intern_atom(name, false).unwrap();
+        self.conn.change_property_u32(window, name, kind, numbers).unwrap();
         self.conn.sync().unwrap();
     }
 
     fn open(&self, title: &str, pid: u32, [x, y, width, height]: [i16; 4]) -> u32 {
-        let window = self.conn.generate_id().unwrap();
-        let looks = CreateWindowAux::new().event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS);
+        let looks = WindowAttrs::new().event_mask(event_mask::BUTTON_PRESS | event_mask::KEY_PRESS);
         let (width, height) = (width as u16, height as u16);
-        self.conn.create_window(0, window, self.root, x, y, width, height, 0, WindowClass::INPUT_OUTPUT, 0, &looks).unwrap();
-        let (name, text) = (AtomEnum::WM_NAME, AtomEnum::STRING);
-        self.conn.change_property8(PropMode::REPLACE, window, name, text, title.as_bytes()).unwrap();
-        self.list("_NET_WM_PID", AtomEnum::CARDINAL, window, &[pid]);
+        let window = self
+            .conn
+            .create_window(self.root, x, y, width, height, WindowClass::InputOutput, &looks)
+            .unwrap();
+        self.conn.change_property_bytes(window, atom::WM_NAME, atom::STRING, 8, title.as_bytes()).unwrap();
+        self.list("_NET_WM_PID", atom::CARDINAL, window, &[pid]);
         self.conn.map_window(window).unwrap();
         self.conn.sync().unwrap();
         window
     }
 
     fn bring_forward(&self, window: u32) {
-        use x11rb::protocol::xproto::{ConfigureWindowAux, InputFocus, StackMode};
-        self.conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)).unwrap();
-        self.conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap();
-        self.list("_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, self.root, &[window]);
+        self.conn.configure_window(window, &ConfigureWindow::new().stack_mode(StackMode::Above)).unwrap();
+        self.conn.set_input_focus(InputFocus::Parent, window, CURRENT_TIME).unwrap();
+        self.list("_NET_ACTIVE_WINDOW", atom::WINDOW, self.root, &[window]);
     }
 
     fn put(&self, role: u32, name: &'static str, frame: [i32; 4]) -> usize {
@@ -443,15 +438,15 @@ impl Stage {
     /// A menu, or something else that no window manager knows.
     fn pop_up(&self, place: [i16; 4]) -> u32 {
         let popup = self.open("menu", self.programs[0].0.id(), place);
-        self.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, self.root, &[self.other, self.window]);
+        self.list("_NET_CLIENT_LIST", atom::WINDOW, self.root, &[self.other, self.window]);
         popup
     }
 
     /// What a small window is for, as most apps say.
     fn is(&self, window: u32, kind: &str) {
         let name = format!("_NET_WM_WINDOW_TYPE_{kind}");
-        let kind = self.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
-        self.list("_NET_WM_WINDOW_TYPE", AtomEnum::ATOM, window, &[kind]);
+        let kind = self.conn.intern_atom(&name, false).unwrap();
+        self.list("_NET_WM_WINDOW_TYPE", atom::ATOM, window, &[kind]);
     }
 
     /// Whether the app says what is there. If not, Control asks before the step.
@@ -505,8 +500,8 @@ impl Stage {
         let mut heard = Vec::new();
         while let Some(event) = self.conn.poll_for_event().unwrap() {
             match event {
-                Event::ButtonPress(_) => heard.push("click"),
-                Event::KeyPress(_) => heard.push("key"),
+                X11Event::ButtonPress(_) => heard.push("click"),
+                X11Event::KeyPress(_) => heard.push("key"),
                 _ => {}
             }
         }
@@ -693,13 +688,13 @@ fn what_another_window_covers_is_not_what_a_click_meets() {
     let delete = stage.put(BUTTON, "Delete account", DELETE);
     stage.focus(delete);
     let over = stage.open("Notes", stage.programs[1].0.id(), [100, 100, 300, 200]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, over]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.window, over]);
     assert!(names(&stage.read()).contains(&"Delete account"));
     assert_eq!(stage.hidden(&[(220, 135)]).as_deref(), Some("Notes"));
     // The other way round, the button is in a window that is not in front.
     stage.bring_forward(over);
     stage.bring_forward(stage.window);
-    stage.list("_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, stage.root, &[over]);
+    stage.list("_NET_ACTIVE_WINDOW", atom::WINDOW, stage.root, &[over]);
     let seen = stage.look(&[(220, 135)]);
     assert_eq!((&seen[0].label[..], seen[0].focused), ("Delete account", false));
 }
@@ -1106,7 +1101,7 @@ fn what_covers_the_picked_app_does_not_hide_what_is_in_it() {
     stage.put_a_crowd();
     stage.put(BUTTON, "Delete account", SECRET);
     let over = stage.open("Notes", stage.programs[1].0.id(), [100, 100, 300, 200]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, over]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.window, over]);
     let process = process_identity(stage.programs[0].0.id()).unwrap();
     let driver = NativePlatformDriver::for_app(stage.seat.clone(), stage.window.into(), process);
     let seen = block_on(driver.look(&[(220, 215)])).unwrap().elements;
@@ -1137,7 +1132,7 @@ fn both_ends_of_a_drag_are_known() {
     stage.put(BUTTON, "Delete account", DELETE);
     stage.put_in(APP, FRAME, "Notes", [250, 100, 150, 200]);
     let over = stage.open("Notes", stage.programs[0].0.id(), [250, 100, 150, 200]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, over]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.window, over]);
     assert_eq!(names(&stage.look(&[(130, 135), (300, 135)]))[0], "Delete account");
     assert!(!names(&stage.look(&[(300, 135)])).contains(&"Delete account"));
 }
@@ -1150,7 +1145,7 @@ fn of_two_windows_that_look_the_same_the_one_at_the_place_counts() {
     let second = stage.put_in(APP, FRAME, "Account", [450, 350, 300, 200]);
     stage.put_in(second, BUTTON, "Delete account", [470, 370, 200, 30]);
     let window = stage.open("Account", stage.programs[0].0.id(), [450, 350, 300, 200]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, window, stage.window]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.other, window, stage.window]);
     assert_eq!(stage.first(Some((570, 385))).0, "button Delete account");
     assert_eq!(stage.first(Some((220, 175))).0, "button Save");
     // On a scaled screen the app counts in larger steps.
@@ -1168,17 +1163,17 @@ fn a_look_names_the_window_that_a_step_meets() {
     let asks = stage.put_in(APP, FRAME, "Sure?", [450, 350, 200, 100]);
     stage.put_in(asks, BUTTON, "Delete account", [470, 370, 160, 30]);
     let asks = stage.open("Sure?", stage.programs[0].0.id(), [450, 350, 200, 100]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, stage.window, asks]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.other, stage.window, asks]);
     let name = |places: &[(i32, i32)]| {
         stage.conn.sync().unwrap();
         block_on(NativePlatformDriver::new().look(places)).unwrap().target_app.unwrap()
     };
     assert_eq!((&name(&[])[..], &name(&[(220, 175)])[..]), ("Account", "Account"));
     assert_eq!(name(&[(550, 385)]), "Sure?");
-    stage.list("WM_TRANSIENT_FOR", AtomEnum::WINDOW, asks, &[stage.window]);
+    stage.list("WM_TRANSIENT_FOR", atom::WINDOW, asks, &[stage.window]);
     assert_eq!(name(&[(550, 385)]), "Sure? | Account");
     let account = stage.programs[0].0.id();
-    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.other, &[account]);
+    stage.list("_NET_WM_PID", atom::CARDINAL, stage.other, &[account]);
     let notes = stage.put_in(APP, FRAME, "Notes", [500, 100, 200, 200]);
     assert_eq!(name(&[(220, 175), (600, 200)]), "Account | Notes");
     stage.told.lock().unwrap().elements.truncate(notes);
@@ -1187,12 +1182,12 @@ fn a_look_names_the_window_that_a_step_meets() {
     stage.put_in(menu, MENU_ITEM, "Open", [200, 150, 100, 60]);
     stage.pop_up([200, 150, 100, 60]);
     assert_eq!(name(&[(220, 175)]), "Account");
-    stage.list("_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, stage.root, &[asks]);
+    stage.list("_NET_ACTIVE_WINDOW", atom::WINDOW, stage.root, &[asks]);
     assert_eq!(name(&[]), "Sure? | Account");
     // Two questions without a title are still two.
     let two = [0, 1].map(|_| {
         let asks = stage.open("", stage.programs[1].0.id(), [500, 350, 200, 100]);
-        stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.window, asks]);
+        stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.window, asks]);
         stage.hidden(&[(600, 400)]).expect("it shows nothing")
     });
     assert!(!two[0].is_empty() && two[0] != two[1], "{two:?}");
@@ -1377,10 +1372,10 @@ fn a_menu_and_a_tooltip_of_an_app_that_shows_nothing_ask_as_well() {
     let Some(stage) = Stage::set() else { return };
     let pid = stage.programs[1].0.id();
     stage.bring_forward(stage.other);
-    let of = stage.conn.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+    let of = stage.conn.intern_atom("_NET_WM_PID", false).unwrap();
     for kind in ["POPUP_MENU", "TOOLTIP", ""] {
         let small = stage.pop_up([520, 150, 100, 60]);
-        stage.list("_NET_WM_PID", AtomEnum::CARDINAL, small, &[pid]);
+        stage.list("_NET_WM_PID", atom::CARDINAL, small, &[pid]);
         if !kind.is_empty() {
             stage.is(small, kind);
         }
@@ -1400,13 +1395,13 @@ fn the_empty_desktop_and_this_program_itself_do_not_ask() {
     assert!(stage.tells(&[(50, 550)]), "there is nothing to press");
     let own = [std::process::id()];
     assert!(!stage.tells(&[(600, 200)]) && !stage.tells(&[(520, 120)]), "it is another program");
-    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.other, &own);
+    stage.list("_NET_WM_PID", atom::CARDINAL, stage.other, &own);
     assert!(stage.tells(&[(600, 200)]));
     // It is the only one, so the keys would go to it.
-    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.window, &own);
+    stage.list("_NET_WM_PID", atom::CARDINAL, stage.window, &own);
     stage.bring_forward(stage.window);
     assert!(stage.tells(&[]));
-    stage.list("_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, stage.root, &[0]);
+    stage.list("_NET_ACTIVE_WINDOW", atom::WINDOW, stage.root, &[0]);
     assert!(stage.tells(&[]), "nobody has the keyboard");
 }
 
@@ -1439,12 +1434,12 @@ fn the_app_that_asks_is_never_asked_itself() {
     let Some(stage) = Stage::set() else { return };
     stage.put(BUTTON, "Save", SAVE);
     // Mini is in front when the person has just given the order. The app below it is meant.
-    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.other, &[std::process::id()]);
+    stage.list("_NET_WM_PID", atom::CARDINAL, stage.other, &[std::process::id()]);
     stage.bring_forward(stage.other);
-    stage.list("_NET_CLIENT_LIST_STACKING", AtomEnum::WINDOW, stage.root, &[stage.window, stage.other]);
+    stage.list("_NET_CLIENT_LIST_STACKING", atom::WINDOW, stage.root, &[stage.window, stage.other]);
     assert_eq!(names(&stage.read()), ["Save", "Notes", "Account"]);
     // Without another one it could only wait for itself.
-    stage.list("_NET_WM_PID", AtomEnum::CARDINAL, stage.window, &[std::process::id()]);
+    stage.list("_NET_WM_PID", atom::CARDINAL, stage.window, &[std::process::id()]);
     stage.bring_forward(stage.window);
     stage.told.lock().unwrap().pid = std::process::id();
     assert_eq!(names(&stage.read()), ["Notes", "Account"]);
@@ -1518,7 +1513,7 @@ fn a_question_without_a_title_is_read_as_well() {
     stage.put(BUTTON, "Delete", DELETE);
     stage.told.lock().unwrap().elements[0].name = "Warning";
     let nothing = |name: &str| {
-        let name = stage.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+        let name = stage.conn.intern_atom(name, false).unwrap();
         stage.conn.delete_property(stage.window, name).unwrap();
         stage.conn.sync().unwrap();
     };
@@ -1594,7 +1589,7 @@ fn another_window_of_the_app_that_the_person_picked_is_known_too() {
     stage.put_in(asks, BUTTON, "Delete account", [520, 370, 160, 30]);
     let pid = stage.programs[0].0.id();
     let asks = stage.open("Sure?", pid, [500, 350, 200, 100]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, stage.window, asks]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.other, stage.window, asks]);
     let driver = NativePlatformDriver::for_app(stage.seat.clone(), stage.window.into(), process_identity(pid).unwrap());
     let seen = block_on(driver.look(&[(600, 385)])).unwrap().elements;
     assert_eq!(names(&seen)[0], "Delete account");
@@ -1635,8 +1630,7 @@ fn and_around([left, top, width, height]: [i32; 4], step: i32) -> Option<[i32; 4
 
 impl Stage {
     fn paint(&self, window: u32) {
-        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
-        let white = ChangeWindowAttributesAux::new().background_pixel(0xffffff);
+        let white = WindowAttrs::new().background_pixel(0xffffff);
         self.conn.change_window_attributes(window, &white).unwrap();
         self.conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
         self.conn.sync().unwrap();
@@ -1822,17 +1816,18 @@ fn a_question_that_opens_while_the_app_is_read_is_not_in_the_picture_unread() {
     let pid = stage.programs[0].0.id();
     let (root, first, other) = (stage.root, stage.window, stage.other);
     stage.told.lock().unwrap().then = Some(Box::new(move || {
-        let (conn, _) = x11rb::connect(None).unwrap();
+        let conn = X11Connection::connect().unwrap();
         let conn = Box::leak(Box::new(conn));
-        let looks = CreateWindowAux::new().background_pixel(0xffffff).override_redirect(0);
-        let window = conn.generate_id().unwrap();
-        conn.create_window(0, window, root, 420, 100, 60, 200, 0, WindowClass::INPUT_OUTPUT, 0, &looks).unwrap();
+        let looks = WindowAttrs::new().background_pixel(0xffffff).override_redirect(false);
+        let window = conn
+            .create_window(root, 420, 100, 60, 200, WindowClass::InputOutput, &looks)
+            .unwrap();
         for (of, name, kind, value) in [
-            (window, "_NET_WM_PID", AtomEnum::CARDINAL, vec![pid]),
-            (root, "_NET_CLIENT_LIST", AtomEnum::WINDOW, vec![other, first, window]),
+            (window, "_NET_WM_PID", atom::CARDINAL, vec![pid]),
+            (root, "_NET_CLIENT_LIST", atom::WINDOW, vec![other, first, window]),
         ] {
-            let name = conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
-            conn.change_property32(PropMode::REPLACE, of, name, kind, &value).unwrap();
+            let name = conn.intern_atom(name, false).unwrap();
+            conn.change_property_u32(of, name, kind, &value).unwrap();
         }
         conn.map_window(window).unwrap();
         conn.sync().unwrap();
@@ -1847,7 +1842,7 @@ fn a_question_that_opens_while_the_app_is_read_is_not_in_the_picture_unread() {
 fn a_window_that_belongs_to_no_known_app_is_black_unless_a_person_only_reads_in_it() {
     let Some(stage) = Stage::set() else { return };
     stage.put(BUTTON, "Save", SAVE);
-    let list = |windows: &[u32]| stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, windows);
+    let list = |windows: &[u32]| stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, windows);
     let prompt = stage.open("Password", 1, [450, 400, 100, 50]);
     stage.paint(prompt);
     let shown = stage.photo(false);
@@ -1864,11 +1859,11 @@ fn a_window_that_belongs_to_no_known_app_is_black_unless_a_person_only_reads_in_
 fn a_password_field_on_a_small_window_is_black_also_over_another_app() {
     let Some(stage) = Stage::set() else { return };
     // The other app lies over the window, and what the window opened lies over both.
-    let place = x11rb::protocol::xproto::ConfigureWindowAux::new().x(100).y(100);
+    let place = ConfigureWindow::new().x(100).y(100);
     stage.conn.configure_window(stage.other, &place).unwrap();
     stage.is(stage.other, "DOCK");
     let popup = stage.pop_up([110, 190, 220, 50]);
-    let above = x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE);
+    let above = ConfigureWindow::new().stack_mode(StackMode::Above);
     stage.conn.configure_window(stage.other, &above).unwrap();
     stage.conn.configure_window(popup, &above).unwrap();
     let group = stage.put(PANEL, "", [110, 190, 220, 50]);
@@ -1894,7 +1889,6 @@ fn an_app_in_front_that_needs_long_to_find_its_password_fields_is_waited_for() {
 /// Clicks do not get through a window of this program, so the model may not see what it hides.
 #[test]
 fn this_program_itself_is_black_in_the_picture_and_the_app_beside_it_is_not() {
-    use x11rb::protocol::{shape::{ConnectionExt as _, SK, SO}, xproto::ClipOrdering};
     let Some(stage) = Stage::set() else { return };
     stage.put(BUTTON, "Save", SAVE);
     let own = stage.open("Mini", std::process::id(), [300, 150, 150, 50]);
@@ -1902,7 +1896,10 @@ fn this_program_itself_is_black_in_the_picture_and_the_app_beside_it_is_not() {
     stage.paint(own);
     // What it shows over the whole screen lets clicks through, and hides nothing.
     let glass = stage.open("Mini", std::process::id(), [0, 0, 800, 600]);
-    stage.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, glass, 0, 0, &[]).unwrap().check().unwrap();
+    stage
+        .conn
+        .shape_combine_rectangles(ShapeOp::Set, ShapeKind::Input, ClipOrdering::Unsorted, glass, 0, 0, &[])
+        .unwrap();
     let driver = NativePlatformDriver::for_other_apps(stage.seat.clone());
     let mut raw = block_on(driver.capture_raw(&CaptureScope::OtherApps { display_index: 0 })).unwrap().expect("a picture");
     blackout_rgba_rects(&mut raw.rgba, raw.width, raw.height, &raw.sensitive_rects);
@@ -1918,7 +1915,7 @@ fn what_nobody_knows_beside_the_app_in_front_is_black() {
     let shown = stage.photo(false);
     assert_eq!((shown.is_sent, shown.black(ACCOUNT), shown.black(NOTES)), (true, None, Some(NOTES)));
     // Only what can be seen of it.
-    let place = x11rb::protocol::xproto::ConfigureWindowAux::new().x(300).y(150);
+    let place = ConfigureWindow::new().x(300).y(150);
     stage.conn.configure_window(stage.other, &place).unwrap();
     let shown = stage.photo(false);
     assert_eq!((shown.is_sent, shown.black(ACCOUNT)), (true, None));
@@ -1935,7 +1932,7 @@ fn a_password_field_of_the_app_behind_is_black() {
     // Another window of the same app is in front, and that tells its own things.
     let pid = stage.programs[0].0.id();
     let second = stage.open("Second", pid, [420, 100, 60, 200]);
-    stage.list("_NET_CLIENT_LIST", AtomEnum::WINDOW, stage.root, &[stage.other, stage.window, second]);
+    stage.list("_NET_CLIENT_LIST", atom::WINDOW, stage.root, &[stage.other, stage.window, second]);
     let frame = [420, 100, 60, 200];
     stage.told.lock().unwrap().elements.push(Said { outer: APP, role: FRAME, name: "Second", states: HERE, frame, really: None });
     let top = stage.told.lock().unwrap().elements.len() - 1;
@@ -2013,18 +2010,19 @@ fn a_hidden_text_of_gtk_4_is_a_password_field() {
 /// The field shines through such a window. A window that hides it leaves nothing to black out.
 #[test]
 fn a_password_field_is_black_under_a_window_that_does_not_hide_it() {
-    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
     let Some(stage) = Stage::set() else { return };
     stage.put(PASSWORD, "", SECRET);
     let above = stage.open("Notice", 1, [100, 100, 300, 200]);
     stage.is(above, "NOTIFICATION");
     stage.paint(above);
     assert_eq!(stage.photo(false).black(ACCOUNT), None);
-    stage.list("_NET_WM_WINDOW_OPACITY", AtomEnum::CARDINAL, above, &[u32::MAX / 2]);
+    stage.list("_NET_WM_WINDOW_OPACITY", atom::CARDINAL, above, &[u32::MAX / 2]);
     assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1), "see-through");
-    stage.list("_NET_WM_WINDOW_OPACITY", AtomEnum::CARDINAL, above, &[u32::MAX]);
-    let none = x11rb::protocol::xproto::ClipOrdering::UNSORTED;
-    stage.conn.shape_rectangles(SO::SET, SK::INPUT, none, above, 0, 0, &[]).unwrap();
+    stage.list("_NET_WM_WINDOW_OPACITY", atom::CARDINAL, above, &[u32::MAX]);
+    stage
+        .conn
+        .shape_combine_rectangles(ShapeOp::Set, ShapeKind::Input, ClipOrdering::Unsorted, above, 0, 0, &[])
+        .unwrap();
     stage.conn.sync().unwrap();
     assert_eq!(stage.photo(false).black(ACCOUNT), and_around(SECRET, 1), "clicks go through it");
 }

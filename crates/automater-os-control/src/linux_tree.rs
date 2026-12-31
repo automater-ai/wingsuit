@@ -479,9 +479,11 @@ fn walk<E: Clone + PartialEq>(
             }
             let Spot { web, mut over, mut fit, mut doubt, .. } = spot;
             let mut around = node.stands(spot.around, web);
-            for i in 0..2 {
+            for (i, doubt_axis) in doubt.iter_mut().enumerate() {
                 fit.to[i] += space.likely[i] * fit.scale;
-                (0..2).for_each(|side| doubt[i][side] += space.doubt[i][side] * fit.scale);
+                for (side, slot) in doubt_axis.iter_mut().enumerate() {
+                    *slot += space.doubt[i][side] * fit.scale;
+                }
             }
             if let Some(window) = window.filter(|_| node.is_in_window) {
                 (fit, doubt) = (window, Default::default());
@@ -912,6 +914,7 @@ mod native {
 
         /// The app that a window belongs to, before anything in it is read. With it come its
         /// windows on the bus, the place of this one, and the small ones over it.
+        #[allow(clippy::type_complexity)]
         fn find(screen: &Screen, window: u32, require_owner: bool) -> Result<Option<(Self, Vec<Id>, Rect, Vec<Rect>)>> {
             let [pid] = screen.told(window, "_NET_WM_PID")[..] else { return Ok(None) };
             // An app that asks itself waits for its own answer.
@@ -955,6 +958,7 @@ mod native {
             }
             let states = bus.all(&tops, "GetState");
             bus.again();
+            #[allow(clippy::type_complexity)]
             let mut best: Option<((bool, bool, bool), Id, Fit, String)> = None;
             let mut is_twin = false;
             for ((top, name), states) in tops.iter().zip(names).zip(states) {
@@ -2334,7 +2338,7 @@ mod tests {
         let [window, page] = [node(23, "Mail"), node(kind::DOCUMENT_WEB, "Mail")];
         let delete = node(kind::BUTTON, "Delete account");
         let [words, bin] = ["Delete", "Bin"].map(|name| node(kind::LINK, name));
-        assert_eq!(met(&[window.clone()]), None);
+        assert_eq!(met(std::slice::from_ref(&window)), None);
         assert_eq!(met(&[window.clone(), delete.clone(), words.clone()]), Some((1, "button Delete account".into())));
         // It may do something of its own.
         assert_eq!(met(&[window.clone(), page, bin, delete.clone()]), Some((2, "link Bin (Delete account)".into())));
@@ -2349,7 +2353,7 @@ mod tests {
         assert_eq!(met(&nameless), Some((2, "button Delete account".into())));
         // Whichever of them it is, a password stays one.
         for way in [[node(kind::PASSWORD, ""), delete.clone()], [delete, node(kind::PASSWORD, "")]] {
-            let (_, element) = reached(&[&[window.clone()], &way[..]].concat(), Around::Window).unwrap();
+            let (_, element) = reached(&[std::slice::from_ref(&window), &way[..]].concat(), Around::Window).unwrap();
             assert!(element.sensitive && element.label == "Password field", "{element:?}");
         }
     }

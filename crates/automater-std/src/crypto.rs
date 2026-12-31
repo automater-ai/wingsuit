@@ -1,8 +1,9 @@
 //! Centralized cryptography primitives backed by `ring` (AES-256-GCM, HKDF,
-//! HMAC-SHA256, Ed25519, ECDSA P-256, ephemeral X25519), `x25519-dalek`
-//! (static X25519 for WireGuard key-export compatibility), and audited OS/system
-//! FIPS 3DES-ECB (`BCrypt` / `CommonCrypto` / OpenSSL `libcrypto`) for legacy
-//! VNCAuth wire compatibility. Phones have no OS backend and use `des`.
+//! HMAC-SHA256, Ed25519, ECDSA P-256, ephemeral X25519), a clean-room
+//! constant-time RFC 7748 X25519 implementation (static X25519 for WireGuard
+//! key-export compatibility), and audited OS/system FIPS 3DES-ECB (`BCrypt` /
+//! `CommonCrypto` / OpenSSL `libcrypto`) for legacy VNCAuth wire compatibility.
+//! Phones have no OS backend and use `des`.
 
 use std::fmt;
 
@@ -336,15 +337,300 @@ pub fn x25519_ephemeral_agree(
     .map_err(|_| CryptoError("X25519 agreement failed"))
 }
 
-/// Static X25519 keypair backed by `x25519-dalek` for WireGuard `PrivateKey`
-/// export and deterministic seed derivation (`ring::agreement::EphemeralPrivateKey`
-/// does not expose private scalar bytes).
+/// Clean-room, constant-time RFC 7748 X25519 Montgomery ladder over
+/// $\mathbb{F}_{2^{255}-19}$ using 5×51-bit limbs for static WireGuard
+/// `PrivateKey` export and deterministic seed derivation
+/// (`ring::agreement::EphemeralPrivateKey` does not expose private scalar bytes).
 pub mod x25519 {
     use super::*;
 
+    const MASK51: u64 = (1u64 << 51) - 1;
+    const MASK51_128: u128 = (1u128 << 51) - 1;
+    const A24: u128 = 121_665;
+    /// Bias `4 * (2^255 - 19)` in 5×51-bit limbs to keep subtraction non-negative.
+    const P4_0: u64 = 4 * ((1u64 << 51) - 19);
+    const P4_I: u64 = 4 * ((1u64 << 51) - 1);
+    const BASEPOINT: [u8; 32] = {
+        let mut bp = [0u8; 32];
+        bp[0] = 9;
+        bp
+    };
+
+    #[derive(Clone, Copy)]
+    struct Fe([u64; 5]);
+
+    impl Fe {
+        const ZERO: Self = Self([0, 0, 0, 0, 0]);
+        const ONE: Self = Self([1, 0, 0, 0, 0]);
+
+        #[inline]
+        fn from_bytes(bytes: &[u8; 32]) -> Self {
+            let load64 = |offset: usize| -> u64 {
+                u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+            };
+            // RFC 7748 §5: clear bit 255 (MSB of byte 31). Masking `>> 12` with MASK51
+            // extracts bits [204..255), discarding bit 255 automatically.
+            Self([
+                load64(0) & MASK51,
+                (load64(6) >> 3) & MASK51,
+                (load64(12) >> 6) & MASK51,
+                (load64(19) >> 1) & MASK51,
+                (load64(24) >> 12) & MASK51,
+            ])
+        }
+
+        #[inline]
+        fn reduce_u128(mut t: [u128; 5]) -> Self {
+            t[1] += t[0] >> 51;
+            t[0] &= MASK51_128;
+            t[2] += t[1] >> 51;
+            t[1] &= MASK51_128;
+            t[3] += t[2] >> 51;
+            t[2] &= MASK51_128;
+            t[4] += t[3] >> 51;
+            t[3] &= MASK51_128;
+            t[0] += (t[4] >> 51) * 19;
+            t[4] &= MASK51_128;
+            t[1] += t[0] >> 51;
+            t[0] &= MASK51_128;
+            Self([
+                t[0] as u64,
+                t[1] as u64,
+                t[2] as u64,
+                t[3] as u64,
+                t[4] as u64,
+            ])
+        }
+
+        #[inline]
+        fn add(self, rhs: Self) -> Self {
+            Self([
+                self.0[0] + rhs.0[0],
+                self.0[1] + rhs.0[1],
+                self.0[2] + rhs.0[2],
+                self.0[3] + rhs.0[3],
+                self.0[4] + rhs.0[4],
+            ])
+        }
+
+        #[inline]
+        fn sub(self, rhs: Self) -> Self {
+            let mut c = [
+                (self.0[0] + P4_0) - rhs.0[0],
+                (self.0[1] + P4_I) - rhs.0[1],
+                (self.0[2] + P4_I) - rhs.0[2],
+                (self.0[3] + P4_I) - rhs.0[3],
+                (self.0[4] + P4_I) - rhs.0[4],
+            ];
+            c[1] += c[0] >> 51;
+            c[0] &= MASK51;
+            c[2] += c[1] >> 51;
+            c[1] &= MASK51;
+            c[3] += c[2] >> 51;
+            c[2] &= MASK51;
+            c[4] += c[3] >> 51;
+            c[3] &= MASK51;
+            c[0] += (c[4] >> 51) * 19;
+            c[4] &= MASK51;
+            c[1] += c[0] >> 51;
+            c[0] &= MASK51;
+            Self(c)
+        }
+
+        #[inline]
+        fn mul(self, rhs: Self) -> Self {
+            let a0 = u128::from(self.0[0]);
+            let a1 = u128::from(self.0[1]);
+            let a2 = u128::from(self.0[2]);
+            let a3 = u128::from(self.0[3]);
+            let a4 = u128::from(self.0[4]);
+
+            let b0 = u128::from(rhs.0[0]);
+            let b1 = u128::from(rhs.0[1]);
+            let b2 = u128::from(rhs.0[2]);
+            let b3 = u128::from(rhs.0[3]);
+            let b4 = u128::from(rhs.0[4]);
+
+            let t0 = a0 * b0 + 19 * (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1);
+            let t1 = a0 * b1 + a1 * b0 + 19 * (a2 * b4 + a3 * b3 + a4 * b2);
+            let t2 = a0 * b2 + a1 * b1 + a2 * b0 + 19 * (a3 * b4 + a4 * b3);
+            let t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + 19 * (a4 * b4);
+            let t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+
+            Self::reduce_u128([t0, t1, t2, t3, t4])
+        }
+
+        #[inline]
+        fn square(self) -> Self {
+            let a0 = u128::from(self.0[0]);
+            let a1 = u128::from(self.0[1]);
+            let a2 = u128::from(self.0[2]);
+            let a3 = u128::from(self.0[3]);
+            let a4 = u128::from(self.0[4]);
+
+            let t0 = a0 * a0 + 38 * (a1 * a4 + a2 * a3);
+            let t1 = 2 * a0 * a1 + 38 * a2 * a4 + 19 * a3 * a3;
+            let t2 = 2 * a0 * a2 + a1 * a1 + 38 * a3 * a4;
+            let t3 = 2 * a0 * a3 + 2 * a1 * a2 + 19 * a4 * a4;
+            let t4 = 2 * a0 * a4 + 2 * a1 * a3 + a2 * a2;
+
+            Self::reduce_u128([t0, t1, t2, t3, t4])
+        }
+
+        #[inline]
+        fn mul_a24(self) -> Self {
+            Self::reduce_u128([
+                u128::from(self.0[0]) * A24,
+                u128::from(self.0[1]) * A24,
+                u128::from(self.0[2]) * A24,
+                u128::from(self.0[3]) * A24,
+                u128::from(self.0[4]) * A24,
+            ])
+        }
+
+        #[inline]
+        fn sq_n(mut self, n: usize) -> Self {
+            for _ in 0..n {
+                self = self.square();
+            }
+            self
+        }
+
+        /// Constant-time inversion $z^{p-2} = z^{2^{255}-21}$ via the fixed addition chain
+        /// of 254 squarings and 11 multiplications. Maps `0 -> 0`.
+        fn invert(self) -> Self {
+            let z2 = self.square();
+            let z4 = z2.square();
+            let z8 = z4.square();
+            let z9 = z8.mul(self);
+            let z11 = z9.mul(z2);
+            let z22 = z11.square();
+            let t0 = z22.mul(z9); // 2^5 - 1
+            let t1 = t0.sq_n(5).mul(t0); // 2^10 - 1
+            let t2 = t1.sq_n(10).mul(t1); // 2^20 - 1
+            let t3 = t2.sq_n(20).mul(t2); // 2^40 - 1
+            let t4 = t3.sq_n(10).mul(t1); // 2^50 - 1
+            let t5 = t4.sq_n(50).mul(t4); // 2^100 - 1
+            let t6 = t5.sq_n(100).mul(t5); // 2^200 - 1
+            let t7 = t6.sq_n(50).mul(t4); // 2^250 - 1
+            t7.sq_n(5).mul(z11) // 2^255 - 21
+        }
+
+        /// Constant-time canonical reduction mod $2^{255}-19$ and 32-byte little-endian encoding.
+        fn to_bytes(self) -> [u8; 32] {
+            let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.0;
+
+            for _ in 0..2 {
+                h1 += h0 >> 51;
+                h0 &= MASK51;
+                h2 += h1 >> 51;
+                h1 &= MASK51;
+                h3 += h2 >> 51;
+                h2 &= MASK51;
+                h4 += h3 >> 51;
+                h3 &= MASK51;
+                h0 += (h4 >> 51) * 19;
+                h4 &= MASK51;
+            }
+
+            // Determine whether H >= 2^255 - 19  <=>  H + 19 >= 2^255.
+            let mut q = (h0 + 19) >> 51;
+            q = (h1 + q) >> 51;
+            q = (h2 + q) >> 51;
+            q = (h3 + q) >> 51;
+            q = (h4 + q) >> 51;
+
+            // Conditionally subtract q * (2^255 - 19) without branches.
+            h0 += 19 * q;
+            h1 += h0 >> 51;
+            h0 &= MASK51;
+            h2 += h1 >> 51;
+            h1 &= MASK51;
+            h3 += h2 >> 51;
+            h2 &= MASK51;
+            h4 += h3 >> 51;
+            h3 &= MASK51;
+            h4 &= MASK51;
+
+            let w0 = h0 | (h1 << 51);
+            let w1 = (h1 >> 13) | (h2 << 38);
+            let w2 = (h2 >> 26) | (h3 << 25);
+            let w3 = (h3 >> 39) | (h4 << 12);
+
+            let mut out = [0u8; 32];
+            out[0..8].copy_from_slice(&w0.to_le_bytes());
+            out[8..16].copy_from_slice(&w1.to_le_bytes());
+            out[16..24].copy_from_slice(&w2.to_le_bytes());
+            out[24..32].copy_from_slice(&w3.to_le_bytes());
+            out
+        }
+    }
+
+    #[inline]
+    fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
+        let mask = core::hint::black_box(0u64.wrapping_sub(swap & 1));
+        for i in 0..5 {
+            let diff = mask & (a.0[i] ^ b.0[i]);
+            a.0[i] ^= diff;
+            b.0[i] ^= diff;
+        }
+    }
+
+    #[inline]
+    fn clamp_scalar(mut bytes: [u8; 32]) -> [u8; 32] {
+        bytes[0] &= 248;
+        bytes[31] &= 127;
+        bytes[31] |= 64;
+        bytes
+    }
+
+    /// RFC 7748 §5 constant-time Montgomery ladder scalar multiplication.
+    fn x25519_scalar_mult(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
+        let k = Zeroizing::new(clamp_scalar(*scalar));
+        let x_1 = Fe::from_bytes(u_bytes);
+        let mut x_2 = Fe::ONE;
+        let mut z_2 = Fe::ZERO;
+        let mut x_3 = x_1;
+        let mut z_3 = Fe::ONE;
+        let mut swap = 0u64;
+
+        for t in (0..255).rev() {
+            let k_t = u64::from((k[t >> 3] >> (t & 7)) & 1);
+            swap ^= k_t;
+            cswap(swap, &mut x_2, &mut x_3);
+            cswap(swap, &mut z_2, &mut z_3);
+            swap = k_t;
+
+            let a = x_2.add(z_2);
+            let aa = a.square();
+            let b = x_2.sub(z_2);
+            let bb = b.square();
+            let e = aa.sub(bb);
+            let c = x_3.add(z_3);
+            let d = x_3.sub(z_3);
+            let da = d.mul(a);
+            let cb = c.mul(b);
+
+            x_3 = da.add(cb).square();
+            z_3 = x_1.mul(da.sub(cb).square());
+            x_2 = aa.mul(bb);
+            z_2 = e.mul(aa.add(e.mul_a24()));
+        }
+
+        cswap(swap, &mut x_2, &mut x_3);
+        cswap(swap, &mut z_2, &mut z_3);
+
+        let result = x_2.mul(z_2.invert()).to_bytes();
+        x_2.0.zeroize();
+        z_2.0.zeroize();
+        x_3.0.zeroize();
+        z_3.0.zeroize();
+        result
+    }
+
     #[derive(Clone)]
     pub struct StaticSecret {
-        inner: ::x25519_dalek::StaticSecret,
+        scalar: [u8; 32],
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -362,34 +648,39 @@ pub mod x25519 {
         }
 
         pub fn to_bytes(&self) -> [u8; 32] {
-            self.inner.to_bytes()
+            self.scalar
         }
 
         pub fn public_key(&self) -> PublicKey {
-            PublicKey(::x25519_dalek::PublicKey::from(&self.inner).to_bytes())
+            PublicKey(x25519_scalar_mult(&self.scalar, &BASEPOINT))
         }
 
         pub fn diffie_hellman(&self, their_public: &PublicKey) -> SharedSecret {
-            let pk = ::x25519_dalek::PublicKey::from(their_public.0);
-            SharedSecret(self.inner.diffie_hellman(&pk).to_bytes())
+            SharedSecret(x25519_scalar_mult(&self.scalar, &their_public.0))
         }
     }
 
     impl From<[u8; 32]> for StaticSecret {
         fn from(mut bytes: [u8; 32]) -> Self {
-            let inner = ::x25519_dalek::StaticSecret::from(bytes);
+            let scalar = clamp_scalar(bytes);
             bytes.zeroize();
-            Self { inner }
+            Self { scalar }
         }
     }
 
     impl Zeroize for StaticSecret {
         fn zeroize(&mut self) {
-            self.inner = ::x25519_dalek::StaticSecret::from([0u8; 32]);
+            self.scalar.zeroize();
         }
     }
 
     impl ZeroizeOnDrop for StaticSecret {}
+
+    impl Drop for StaticSecret {
+        fn drop(&mut self) {
+            self.zeroize();
+        }
+    }
 
     impl PublicKey {
         pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -416,6 +707,15 @@ pub mod x25519 {
     impl SharedSecret {
         pub const fn as_bytes(&self) -> &[u8; 32] {
             &self.0
+        }
+
+        /// Constant-time check that the shared secret is not the all-zero low-order output.
+        pub fn was_contributory(&self) -> bool {
+            let mut acc = 0u8;
+            for &b in &self.0 {
+                acc |= b;
+            }
+            core::hint::black_box(acc) != 0
         }
     }
 
@@ -821,5 +1121,109 @@ mod tests {
             let (key, block) = (next(), next());
             assert_eq!(des::encrypt_block(&key, &block), des_ecb_encrypt_block(&key, &block).unwrap());
         }
+    }
+
+    #[test]
+    fn x25519_rfc7748_section_5_2_vectors_iterated_and_clamping() {
+        fn hex32(s: &str) -> [u8; 32] {
+            crate::hex::decode(s).unwrap().try_into().unwrap()
+        }
+
+        // RFC 7748 §5.2 test vector 1
+        let k1 = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u1 = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        let out1 = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+        let shared1 = x25519::StaticSecret::from(k1).diffie_hellman(&x25519::PublicKey::from(u1));
+        assert_eq!(shared1.as_bytes(), &out1);
+        assert!(shared1.was_contributory());
+
+        // RFC 7748 §5.2 test vector 2 (includes bit 255 set in input u-coordinate)
+        let k2 = hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+        let u2 = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+        let out2 = hex32("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+        let shared2 = x25519::StaticSecret::from(k2).diffie_hellman(&x25519::PublicKey::from(u2));
+        assert_eq!(shared2.as_bytes(), &out2);
+        assert!(shared2.was_contributory());
+
+        // Non-canonical u-coordinate with bit 255 toggled yields the identical output
+        let mut u2_cleared = u2;
+        u2_cleared[31] &= 0x7f;
+        assert_eq!(
+            x25519::StaticSecret::from(k2)
+                .diffie_hellman(&x25519::PublicKey::from(u2_cleared))
+                .as_bytes(),
+            &out2
+        );
+
+        // RFC 7748 §5.2 iterated test vector (k = 9, u = 9) for 1 and 1,000 iterations
+        let mut k = [0u8; 32];
+        let mut u = [0u8; 32];
+        k[0] = 9;
+        u[0] = 9;
+        let expected_iter_1 =
+            hex32("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+        let expected_iter_1000 =
+            hex32("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+        for iter in 1..=1000 {
+            let next_k = *x25519::StaticSecret::from(k)
+                .diffie_hellman(&x25519::PublicKey::from(u))
+                .as_bytes();
+            u = k;
+            k = next_k;
+            if iter == 1 {
+                assert_eq!(k, expected_iter_1);
+            }
+        }
+        assert_eq!(k, expected_iter_1000);
+
+        // Low-order Curve25519 points must produce all-zero shared secret (!was_contributory())
+        let alice = x25519::StaticSecret::from(hex32(
+            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        ));
+        let low_order_points = [
+            [0u8; 32],
+            {
+                let mut p = [0u8; 32];
+                p[0] = 1;
+                p
+            },
+            // Order-8 Curve25519 points and non-canonical p-1, p, p+1 encodings
+            hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+            hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880"),
+        ];
+        for pt in low_order_points {
+            let ss = alice.diffie_hellman(&x25519::PublicKey::from(pt));
+            assert_eq!(ss.as_bytes(), &[0u8; 32]);
+            assert!(!ss.was_contributory());
+        }
+
+        // StaticSecret::from clamps scalar and to_bytes() exposes the clamped bytes (x25519-dalek compat)
+        let mut s_all_ones = x25519::StaticSecret::from([0xffu8; 32]);
+        let clamped_ones = s_all_ones.to_bytes();
+        assert_eq!(clamped_ones[0], 0xf8);
+        assert_eq!(clamped_ones[31], 0x7f);
+        assert!(clamped_ones[1..31].iter().all(|&b| b == 0xff));
+
+        let s_all_zeros = x25519::StaticSecret::from([0x00u8; 32]);
+        let clamped_zeros = s_all_zeros.to_bytes();
+        assert_eq!(clamped_zeros[0], 0x00);
+        assert_eq!(clamped_zeros[31], 0x40);
+        assert!(clamped_zeros[1..31].iter().all(|&b| b == 0x00));
+
+        // Zeroize wipes secret scalar bytes
+        s_all_ones.zeroize();
+        assert_eq!(s_all_ones.to_bytes(), [0u8; 32]);
+
+        // Random keypair agreement roundtrip
+        let r1 = x25519::StaticSecret::random().unwrap();
+        let r2 = x25519::StaticSecret::random().unwrap();
+        let ss1 = r1.diffie_hellman(&r2.public_key());
+        let ss2 = r2.diffie_hellman(&x25519::PublicKey::from(&r1));
+        assert_eq!(ss1.as_bytes(), ss2.as_bytes());
+        assert!(ss1.was_contributory());
     }
 }

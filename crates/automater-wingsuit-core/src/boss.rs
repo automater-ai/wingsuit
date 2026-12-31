@@ -256,9 +256,11 @@ impl Watchtower {
 
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CODEX_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_OLDER_TAIL_BYTES: u64 = 512 * 1024;
 const DEEP_TAIL_RECENCY_MS: u64 = 2 * 60 * 60 * 1000;
 const MAX_ANTIGRAVITY_TAIL_BYTES: u64 = 256 * 1024;
+const MAX_ANTIGRAVITY_FULL_TAIL_BYTES: u64 = 512 * 1024;
 const MAX_GROK_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_GROK_ROSTER_BYTES: u64 = 512 * 1024;
 const MAX_GEMINI_FILE_BYTES: u64 = 256 * 1024;
@@ -1202,6 +1204,56 @@ fn parse_question_option(val: &Value) -> Option<AgentQuestionOption> {
     }
 }
 
+/// Salvages complete leading JSON objects from a truncated JSON array string
+/// (e.g. Antigravity's compact `transcript.jsonl` when `truncated_fields` cuts `tool_calls`).
+fn salvage_truncated_json_array(raw: &str) -> Option<Vec<Value>> {
+    let s = raw.trim_start();
+    if !s.starts_with('[') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(start) = obj_start.take() {
+                            if let Ok(v) = automater_json::from_str::<Value>(&s[start..=idx]) {
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Parses Claude `AskUserQuestion`, Codex `request_user_input` / `request_user_input_async`,
 /// Antigravity `ask_question`, and Gemini `ask_user` payloads (JSON objects, arrays, or
 /// JSON-encoded argument strings, including stringified `questions` arrays) into normalized
@@ -1214,7 +1266,14 @@ pub fn parse_question_items(raw_input: &Value) -> Vec<AgentQuestionItem> {
                 parsed_owned = v;
                 &parsed_owned
             }
-            Err(_) => return Vec::new(),
+            Err(_) => {
+                if let Some(arr) = salvage_truncated_json_array(s) {
+                    parsed_owned = Value::Array(arr);
+                    &parsed_owned
+                } else {
+                    return Vec::new();
+                }
+            }
         },
         other => other,
     };
@@ -1235,6 +1294,7 @@ pub fn parse_question_items(raw_input: &Value) -> Vec<AgentQuestionItem> {
     let mut out = Vec::new();
     if let Some(q_val) = obj.get("questions") {
         let parsed_q_owned;
+        let salvaged_q_owned;
         let q_arr = match q_val {
             Value::Array(arr) => Some(arr.as_slice()),
             Value::String(s) => match automater_json::from_str::<Value>(s.trim()) {
@@ -1242,7 +1302,10 @@ pub fn parse_question_items(raw_input: &Value) -> Vec<AgentQuestionItem> {
                     parsed_q_owned = v;
                     parsed_q_owned.as_array().map(Vec::as_slice)
                 }
-                Err(_) => None,
+                Err(_) => {
+                    salvaged_q_owned = salvage_truncated_json_array(s);
+                    salvaged_q_owned.as_deref()
+                }
             },
             _ => None,
         };
@@ -1502,8 +1565,12 @@ fn scan_claude_projects(
 ) {
     let candidates = files.active(root, now_ms, find_claude_chats);
     let mut project_index_cache: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut kept = 0usize;
 
-    for (mtime, size, fp) in candidates.into_iter().take(MAX_CANDIDATES_PER_PROVIDER) {
+    for (mtime, size, fp) in candidates {
+        if kept >= MAX_CANDIDATES_PER_PROVIDER {
+            break;
+        }
         let stem = fp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1561,6 +1628,7 @@ fn scan_claude_projects(
                         (None, None) => proj_index_title().unwrap_or(fallback_title),
                     };
                     out.push(dot);
+                    kept += 1;
                     continue;
                 }
             }
@@ -1888,6 +1956,7 @@ fn scan_claude_projects(
         }
 
         out.push(dot);
+        kept += 1;
     }
 }
 
@@ -1895,9 +1964,13 @@ fn scan_claude_projects(
 fn find_codex_chats(dir: &Path, depth: usize, dates: Dates, found: &mut Vec<(u64, PathBuf)>) {
     for entry in list_dir(dir) {
         if entry.is_dir {
-            // Only the date of a day's folder changes with a new chat.
+            // Appending to an existing rollout inside `<year>/<month>/<day>` does not update the
+            // day folder's mtime, so keep scanning recent day folders within 14 days too.
             let is_day = depth == 2;
-            if depth > 1 && !(is_day && entry.mtime_ms < dates.groups_since_ms) {
+            if depth > 1
+                && !(is_day
+                    && entry.mtime_ms.saturating_add(14 * ACTIVE_WINDOW_MS) < dates.groups_since_ms)
+            {
                 find_codex_chats(&entry.path, depth - 1, dates, found);
             }
         } else if entry.name.ends_with(".jsonl") {
@@ -1934,7 +2007,11 @@ fn scan_codex_sessions(
     out: &mut Vec<AgentSessionDot>,
 ) {
     let candidates = files.active(root, now_ms, |root, dates, found| find_codex_chats(root, 4, dates, found));
-    for (mtime, size, fp) in candidates.into_iter().take(MAX_CANDIDATES_PER_PROVIDER) {
+    let mut kept = 0usize;
+    for (mtime, size, fp) in candidates {
+        if kept >= MAX_CANDIDATES_PER_PROVIDER {
+            break;
+        }
         let stem = fp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1977,6 +2054,7 @@ fn scan_codex_sessions(
                         .find_map(|id| codex_titles.get(id).cloned())
                         .unwrap_or(fallback_title);
                     out.push(dot);
+                    kept += 1;
                     continue;
                 }
             }
@@ -2019,6 +2097,23 @@ fn scan_codex_sessions(
                     }
                     if is_subagent {
                         break;
+                    }
+                    let own_thread_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(file_tid.as_deref());
+                    if let Some(parent_tid) = payload
+                        .get("parent_thread_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if own_thread_id != Some(parent_tid) {
+                            is_subagent = true;
+                            break;
+                        }
                     }
                     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
                         if is_worker_or_probe_path(cwd) {
@@ -2088,15 +2183,18 @@ fn scan_codex_sessions(
             .unwrap_or_else(|| base_fallback.clone());
 
         let tail_budget = if now_ms.saturating_sub(mtime) <= DEEP_TAIL_RECENCY_MS {
-            MAX_TAIL_BYTES
+            MAX_CODEX_TAIL_BYTES
         } else {
             MAX_OLDER_TAIL_BYTES
         };
-        // Pre-filter high-volume token/exec output blobs before heap-copying lines so 2 MiB tails parse in <0.5 ms!
+        // Pre-filter high-volume token, reasoning (`encrypted_content`), and exec output blobs
+        // before heap-copying lines so 8 MiB tails parse in ~1 ms even during `wait` loops!
         let lines = read_tail_lines_filtered(&fp, tail_budget, |l| {
             !l.contains("\"token_count\"")
                 && !l.contains("\"token_usage_record\"")
                 && !l.contains("\"custom_tool_call_output\"")
+                && !l.contains("\"type\":\"reasoning\"")
+                && !l.contains("\"type\": \"reasoning\"")
         });
         let parsed: Vec<Value> = lines
             .iter()
@@ -2116,7 +2214,7 @@ fn scan_codex_sessions(
         let mut saw_sync_turn_boundary = false;
         let mut waiting_found = false;
         let mut until_ms = u64::MAX;
-        const CODEX_ASYNC_QA_POST_COMPLETE_TTL_MS: u64 = 25 * 60 * 1_000;
+        const CODEX_ASYNC_QA_POST_COMPLETE_TTL_MS: u64 = 12 * 60 * 60 * 1_000;
         let mut state = if now_ms.saturating_sub(mtime) <= WORKING_RECENCY_MS {
             AgentDotState::Working
         } else {
@@ -2311,6 +2409,7 @@ fn scan_codex_sessions(
         }
 
         out.push(dot);
+        kept += 1;
     }
 }
 
@@ -2421,11 +2520,18 @@ fn scan_gemini_sessions(
     child_ids: &HashSet<String>,
     out: &mut Vec<AgentSessionDot>,
 ) {
-    for (mtime, size, fp) in files.active(root, now_ms, find_gemini_chats).into_iter().take(8) {
+    let mut kept = 0usize;
+    for (mtime, size, fp) in files.active(root, now_ms, find_gemini_chats) {
+        if kept >= 8 {
+            break;
+        }
         let recent = now_ms.saturating_sub(mtime) <= WORKING_RECENCY_MS;
         let stamp = (mtime, size, recent);
         if let Some(known) = known_dot(&fp, stamp) {
-            out.extend(known.filter(|dot| !child_ids.contains(dot.session_id.trim_start_matches("gemini:"))));
+            if let Some(dot) = known.filter(|dot| !child_ids.contains(dot.session_id.trim_start_matches("gemini:"))) {
+                out.push(dot);
+                kept += 1;
+            }
             continue;
         }
         remember_dot(&fp, stamp, None);
@@ -2590,6 +2696,7 @@ fn scan_gemini_sessions(
         };
         remember_dot(&fp, stamp, Some(dot.clone()));
         out.push(dot);
+        kept += 1;
     }
 }
 
@@ -2819,19 +2926,41 @@ fn load_antigravity_summary_titles(agy_dir: &Path) -> (HashMap<String, String>, 
     (titles, probe_ids)
 }
 
+/// Reads the untruncated `tool_calls` array for a given `step_index` from sibling
+/// `transcript_full.jsonl` when Antigravity's compact `transcript.jsonl` marked
+/// `"truncated_fields": ["tool_calls"]`.
+fn resolve_antigravity_full_tool_calls(transcript_path: &Path, step_record: &Value) -> Option<Vec<Value>> {
+    let step_idx = step_record.get("step_index").and_then(Value::as_u64)?;
+    let full_path = transcript_path.with_file_name("transcript_full.jsonl");
+    let needle_compact = format!("\"step_index\":{step_idx},");
+    let needle_spaced = format!("\"step_index\": {step_idx},");
+    let lines = read_tail_lines_filtered(&full_path, MAX_ANTIGRAVITY_FULL_TAIL_BYTES, |line| {
+        line.contains(&needle_compact) || line.contains(&needle_spaced)
+    });
+    for line in lines.iter().rev() {
+        let Ok(v) = automater_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if v.get("step_index").and_then(Value::as_u64) == Some(step_idx) {
+            if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
+                return Some(arr.clone());
+            }
+        }
+    }
+    None
+}
+
 /// `skip` rejects a conversation by its id.
+/// Always checks every bare-UUID folder in `brain_root`: appending to
+/// `<conv>/.system_generated/logs/transcript.jsonl` does not update `<conv>`'s own mtime.
 fn find_antigravity_chats(
     brain_root: &Path,
-    dates: Dates,
+    _dates: Dates,
     skip: impl Fn(&str) -> bool,
     found: &mut Vec<(u64, PathBuf)>,
 ) {
     for conv in list_dir(brain_root) {
-        if conv.is_dir
-            && conv.mtime_ms >= dates.groups_since_ms
-            && is_bare_uuid(&conv.name)
-            && !skip(&conv.name)
-        {
+        if conv.is_dir && is_bare_uuid(&conv.name) && !skip(&conv.name) {
             let log_path = conv
                 .path
                 .join(".system_generated")
@@ -2863,7 +2992,11 @@ fn scan_antigravity_sessions(
         .map(|(mtime, size, fp)| (mtime, size, folder_above(&fp, 3), fp))
         .filter(|chat| !skip(&chat.2));
 
-    for (mtime, size, conv_id, fp) in candidates.take(16) {
+    let mut kept = 0usize;
+    for (mtime, size, conv_id, fp) in candidates {
+        if kept >= 16 {
+            break;
+        }
         let conv_lower = conv_id.to_ascii_lowercase();
         let cached_entry = {
             let cache = transcript_scan_cache()
@@ -2893,6 +3026,7 @@ fn scan_antigravity_sessions(
                         .cloned()
                         .unwrap_or(fallback_title);
                     out.push(dot);
+                    kept += 1;
                     continue;
                 }
             }
@@ -3007,10 +3141,39 @@ fn scan_antigravity_sessions(
                                     .and_then(Value::as_str)
                                     .is_some_and(is_question_tool_name)
                             }) {
-                                let qs = q_tc
-                                    .get("args")
-                                    .map(parse_question_items)
-                                    .unwrap_or_default();
+                                let tool_calls_truncated = v
+                                    .get("truncated_fields")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|f| f.as_str() == Some("tool_calls"))
+                                    });
+                                let mut qs = if tool_calls_truncated {
+                                    Vec::new()
+                                } else {
+                                    q_tc.get("args")
+                                        .map(parse_question_items)
+                                        .unwrap_or_default()
+                                };
+                                if qs.is_empty() {
+                                    if let Some(full_tcs) = resolve_antigravity_full_tool_calls(&fp, v) {
+                                        if let Some(full_q_tc) = full_tcs.iter().rev().find(|tc| {
+                                            tc.get("name")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(is_question_tool_name)
+                                        }) {
+                                            qs = full_q_tc
+                                                .get("args")
+                                                .map(parse_question_items)
+                                                .unwrap_or_default();
+                                        }
+                                    }
+                                    if qs.is_empty() && tool_calls_truncated {
+                                        qs = q_tc
+                                            .get("args")
+                                            .map(parse_question_items)
+                                            .unwrap_or_default();
+                                    }
+                                }
                                 state = AgentDotState::Waiting;
                                 prompt_kind = Some(AgentPromptKind::Question);
                                 prompt = Some(if !qs.is_empty() {
@@ -3076,6 +3239,7 @@ fn scan_antigravity_sessions(
             );
 
         out.push(dot);
+        kept += 1;
     }
 }
 
@@ -4481,6 +4645,180 @@ mod tests {
         assert_eq!(look(121_000, both, false), ("busy local quiet".into(), true), "they run again");
         assert_eq!(look(240_000, None, false), ("busy local quiet".into(), true));
         assert_eq!(look(271_000, None, false), ("local".into(), true), "no answer for too long");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_truncated_ask_question_resolves_from_full_transcript_and_ignores_subagent_bursts() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-boss-agy-codex-qa-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Create 22 newer Antigravity subagents + 1 older 7-day-old parent conversation with truncated `ask_question`.
+        let brain = dir.join(".gemini").join("antigravity").join("brain");
+        for idx in 0..22u32 {
+            let sub_id = format!("00000000-0000-4000-8000-{idx:012x}");
+            let logs = brain.join(&sub_id).join(".system_generated").join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            let sub_line = automater_json::json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "USER_INPUT",
+                "content": format!("You are a specialized subagent #{idx}. Conversation ID: 99999999-9999-4999-8999-999999999999")
+            });
+            fs::write(logs.join("transcript.jsonl"), format!("{sub_line}\n")).unwrap();
+        }
+
+        let parent_id = "5b0dd5e2-4b48-40f6-bf49-7a1088669b9b";
+        let parent_conv_dir = brain.join(parent_id);
+        let parent_logs = parent_conv_dir.join(".system_generated").join("logs");
+        fs::create_dir_all(&parent_logs).unwrap();
+        let compact_head = automater_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>Antigravity multi-question telemetry review</USER_REQUEST>"
+        });
+        let compact_truncated = automater_json::json!({
+            "step_index": 171,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "truncated_fields": ["tool_calls"],
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {
+                    "questions": "[{\"is_multi_select\":false,\"options\":[\"(Recommended) Ship full telemetry\",\"Keep draft\"..."
+                }
+            }]
+        });
+        let full_untruncated = automater_json::json!({
+            "step_index": 171,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {
+                    "questions": [
+                        {
+                            "is_multi_select": false,
+                            "question": "How should the Telemetry page handle internal/test-only surfaces?",
+                            "options": [
+                                "(Recommended) Remove Internal testing card and show standard empty states",
+                                "Keep internal-install fallback panels"
+                            ]
+                        },
+                        {
+                            "is_multi_select": true,
+                            "question": "Which mobile surfaces should join Today?",
+                            "options": ["Numbers", "Live activity"]
+                        }
+                    ]
+                }
+            }]
+        });
+        let tp = parent_logs.join("transcript.jsonl");
+        fs::write(&tp, format!("{compact_head}\n{compact_truncated}\n")).unwrap();
+        fs::write(parent_logs.join("transcript_full.jsonl"), format!("{compact_head}\n{full_untruncated}\n")).unwrap();
+        // Simulate a 7-day-old parent conversation folder whose nested `transcript.jsonl` just updated.
+        let seven_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 86_400);
+        let _ = fs::File::open(&parent_conv_dir).and_then(|f| f.set_modified(seven_days_ago));
+
+        // 2. Create 26 newer Codex approval-judge sub-threads (`parent_thread_id`) + 1 parent Codex thread in a 10-day-old day folder.
+        let codex_today = dir.join(".codex").join("sessions").join("2026").join("12").join("31");
+        let codex_old_day = dir.join(".codex").join("sessions").join("2026").join("12").join("21");
+        fs::create_dir_all(&codex_today).unwrap();
+        fs::create_dir_all(&codex_old_day).unwrap();
+        let parent_codex_tid = "01a2ca1b-ee57-7881-8df7-4befb5d6d6b1";
+        let parent_codex_fp = codex_old_day.join(format!("rollout-2026-12-21T09-52-34-{parent_codex_tid}.jsonl"));
+        let codex_lines = [
+            automater_json::json!({
+                "type": "session_meta",
+                "payload": { "id": parent_codex_tid, "cwd": "/repo/automater" }
+            }),
+            automater_json::json!({
+                "type": "event_msg",
+                "payload": { "type": "user_message", "message": "Deploy marketing release with video" }
+            }),
+            automater_json::json!({
+                "timestamp": "2026-12-31T05:15:56.012Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "request_user_input_async",
+                    "call_id": "call_mkt_1",
+                    "arguments": "{\"questions\":[{\"id\":\"mkt\",\"header\":\"Cadence\",\"question\":\"Approve a one-time marketing cadence override?\",\"options\":[{\"label\":\"Approve now (Recommended)\",\"description\":\"Deploy immediately\"},{\"label\":\"Hold\",\"description\":\"Wait for 5 commits\"}]}]}"
+                }
+            }),
+            automater_json::json!({
+                "timestamp": "2026-12-31T05:15:56.040Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_mkt_1",
+                    "output": "{\"accepted\":true}"
+                }
+            }),
+            automater_json::json!({
+                "timestamp": "2026-12-31T05:16:10.000Z",
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "last_agent_message": "Waiting for release approval." }
+            }),
+        ];
+        fs::write(
+            &parent_codex_fp,
+            codex_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+        let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        let _ = fs::File::open(&codex_old_day).and_then(|f| f.set_modified(ten_days_ago));
+
+        for idx in 0..26u32 {
+            let judge_tid = format!("01a2ca92-00b7-7a60-86cf-{idx:012x}");
+            let judge_fp = codex_today.join(format!("rollout-2026-12-31T01-33-45-{judge_tid}.jsonl"));
+            let judge_meta = automater_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": judge_tid,
+                    "session_id": parent_codex_tid,
+                    "parent_thread_id": parent_codex_tid,
+                    "cwd": "/repo/automater"
+                }
+            });
+            fs::write(&judge_fp, format!("{judge_meta}\n")).unwrap();
+        }
+
+        // Scan 90 minutes after `request_user_input_async`: must still be Waiting (not expired at 25m!).
+        let now_ms = parse_iso8601_utc_ms("2026-12-31T06:45:56.012Z")
+            .unwrap()
+            .max(file_mtime_ms(&tp).unwrap() + 5_000);
+        let dots = scan_local_ai_sessions_in(&dir, now_ms);
+
+        let agy_dot = dots
+            .iter()
+            .find(|d| d.provider == "antigravity")
+            .expect("parent Antigravity Q&A session must not be starved by subagents");
+        assert_eq!(agy_dot.state, AgentDotState::Waiting);
+        assert_eq!(agy_dot.prompt_kind, Some(AgentPromptKind::Question));
+        let agy_qs = agy_dot.questions.as_ref().expect("full questions resolved from transcript_full.jsonl");
+        assert_eq!(agy_qs.len(), 2);
+        assert_eq!(agy_qs[0].options[0].label, "Remove Internal testing card and show standard empty states");
+        assert!(agy_qs[0].options[0].recommended);
+        assert!(agy_qs[1].multi_select);
+
+        // The Codex lines carry fixed dates, so scan them 90 minutes later, not at today's clock.
+        let codex_now = parse_iso8601_utc_ms("2026-12-31T06:45:56.012Z").unwrap();
+        let written = std::time::UNIX_EPOCH + std::time::Duration::from_millis(codex_now as u64 - 5_000);
+        fs::File::options().write(true).open(&parent_codex_fp).unwrap().set_modified(written).unwrap();
+        let dots = scan_local_ai_sessions_in(&dir, codex_now);
+        let codex_dots: Vec<&AgentSessionDot> = dots.iter().filter(|d| d.provider == "codex").collect();
+        assert_eq!(codex_dots.len(), 1, "all 26 parent_thread_id judge threads must be excluded");
+        assert_eq!(codex_dots[0].state, AgentDotState::Waiting);
+        assert_eq!(codex_dots[0].prompt_kind, Some(AgentPromptKind::Question));
+        let codex_qs = codex_dots[0].questions.as_ref().expect("Codex async Q&A parsed");
+        assert_eq!(codex_qs.len(), 1);
+        assert_eq!(codex_qs[0].question, "Approve a one-time marketing cadence override?");
 
         let _ = fs::remove_dir_all(&dir);
     }

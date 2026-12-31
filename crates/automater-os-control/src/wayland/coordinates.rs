@@ -44,7 +44,7 @@ pub(super) struct MutterScale {
 
 impl MutterScale {
     pub(super) fn read(conn: &mut Connection, position: Option<(i32, i32)>, outputs: &[WaylandMonitor]) -> Result<Self> {
-        let origin = position.or_else(|| match outputs {
+        let origin = position.or(match outputs {
             [only] => Some((only.x, only.y)),
             _ => None,
         }).context(UNKNOWN)?;

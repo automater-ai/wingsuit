@@ -9,7 +9,7 @@
 //! ([`NativeRegistrar`], [`crate::keys`]), which only watches keys, so another
 //! app registering the same combination cannot shut Mini out, and it hears
 //! a chord of modifiers only (`Ctrl+Win`); macOS and Linux register a key
-//! chord through `tauri-plugin-global-shortcut` ([`PluginRegistrar`]).
+//! chord through `automater-hotkey` ([`PluginRegistrar`]).
 //! Either way a handler only records the key change and hands it to one
 //! worker thread, which starts and stops takes in the order the keys arrived.
 //! The plugin calls its handler on the event-loop thread and registering
@@ -24,13 +24,12 @@ use crate::{
 use std::{
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant},
 };
-use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use automater_hotkey::{GlobalShortcutManager, Modifiers, Shortcut, ShortcutState};
 
 /// The lock's `takeoverReason` while Mini's hotkey holds the seat.
 pub const ARM_REASON: &str = "hotkey";
@@ -168,22 +167,21 @@ impl Registrar for NoRegistrar {
     fn unregister(&self, _combination: Combination) {}
 }
 
-/// The plugin, with a handler that queues every key change for the worker.
+/// The global shortcut manager, with a handler that queues every key change for the worker.
 /// It cannot register a chord of modifiers only.
 pub struct PluginRegistrar {
-    pub app: AppHandle,
+    pub manager: GlobalShortcutManager,
     pub keys: mpsc::Sender<KeyEvent>,
 }
 
 impl Registrar for PluginRegistrar {
     fn register(&self, combination: Combination) -> Result<(), String> {
         let Combination::Key(shortcut) = combination else {
-            return Err("the plugin cannot register a chord of modifiers only".into());
+            return Err("the global shortcut manager cannot register a chord of modifiers only".into());
         };
         let keys = self.keys.clone();
-        self.app
-            .global_shortcut()
-            .on_shortcut(shortcut, move |_app, _shortcut, event| {
+        self.manager
+            .on_shortcut(shortcut, move |_shortcut, event| {
                 let target = (event.state == ShortcutState::Pressed).then(paste::foreground).flatten();
                 let _ = keys.send(KeyEvent { state: event.state, target });
             })
@@ -192,7 +190,7 @@ impl Registrar for PluginRegistrar {
 
     fn unregister(&self, combination: Combination) {
         let Combination::Key(shortcut) = combination else { return };
-        if let Err(error) = self.app.global_shortcut().unregister(shortcut) {
+        if let Err(error) = self.manager.unregister(shortcut) {
             eprintln!("[mini] hotkey: unregister failed: {error}");
         }
     }
@@ -293,6 +291,15 @@ pub struct Hotkey {
     current: Mutex<Option<Combination>>,
     /// Set while a hotkey is armed; a take ending keeps the seat while it is.
     pub armed: Arc<AtomicBool>,
+    /// Set once shutdown begins so background seat-poll never re-registers a shortcut.
+    shutting_down: AtomicBool,
+    /// Set by `disarm()` so an in-flight registration racing with `disarm()` rolls back
+    /// instead of committing a stale shortcut.
+    disarmed: AtomicBool,
+    /// Monotonic transition epoch bumped on every arm/rebind/disarm/shutdown so
+    /// `self.current` is never held across OS registrar calls (which dispatch
+    /// synchronously to the main thread on macOS).
+    generation: AtomicU64,
     /// The combination the system last refused and when to try it again.
     refused: Mutex<Option<(Combination, Instant)>>,
     /// Set while armed when another app has registered the same combination.
@@ -307,6 +314,9 @@ impl Hotkey {
             registrar,
             current: Mutex::new(None),
             armed: Arc::new(AtomicBool::new(false)),
+            shutting_down: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             refused: Mutex::new(None),
             shared: AtomicBool::new(false),
             asked: Mutex::new(None),
@@ -315,6 +325,14 @@ impl Hotkey {
 
     pub fn is_armed(&self) -> bool {
         self.armed.load(Ordering::SeqCst)
+    }
+
+    /// Permanently disarms the hotkey for application teardown so background
+    /// seat-poll threads never re-register shortcuts during exit.
+    #[cfg_attr(not(any(feature = "private-updater", test)), allow(dead_code))]
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.disarm();
     }
 
     /// What the window says about the hotkey; `wanted` is the saved
@@ -337,30 +355,83 @@ impl Hotkey {
 
     /// Registers `combination` in place of whatever was armed; the system's
     /// refusal answers `hotkey_unavailable` and leaves nothing armed.
+    ///
+    /// Never holds `self.current` across `self.registrar` calls so macOS main-thread
+    /// Carbon dispatch can never AB-BA deadlock with `RunEvent::Exit` calling `disarm()`.
     pub fn arm(&self, combination: Combination) -> Result<(), String> {
-        let mut current = lock(&self.current);
-        if *current == Some(combination) {
-            return Ok(());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("hotkey_unavailable".into());
         }
-        if let Some(old) = current.take() {
+        let (old, my_gen) = {
+            let mut current = lock(&self.current);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("hotkey_unavailable".into());
+            }
+            if *current == Some(combination) {
+                return Ok(());
+            }
+            self.disarmed.store(false, Ordering::SeqCst);
+            let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let old = current.take();
+            if old.is_some() {
+                self.armed.store(false, Ordering::SeqCst);
+                self.shared.store(false, Ordering::SeqCst);
+            }
+            (old, my_gen)
+        };
+
+        if let Some(old) = old {
             self.registrar.unregister(old);
         }
+
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.disarmed.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != my_gen
+        {
+            return Err("hotkey_unavailable".into());
+        }
+
         match self.registrar.register(combination) {
             Ok(()) => {
-                *current = Some(combination);
-                *lock(&self.refused) = None;
-                self.armed.store(true, Ordering::SeqCst);
-                self.ask_shared(combination);
+                let committed = {
+                    let mut current = lock(&self.current);
+                    if self.shutting_down.load(Ordering::SeqCst)
+                        || self.disarmed.load(Ordering::SeqCst)
+                        || self.generation.load(Ordering::SeqCst) != my_gen
+                    {
+                        false
+                    } else {
+                        *current = Some(combination);
+                        *lock(&self.refused) = None;
+                        self.armed.store(true, Ordering::SeqCst);
+                        true
+                    }
+                };
+                if !committed {
+                    let still_same_armed = *lock(&self.current) == Some(combination);
+                    if !still_same_armed {
+                        self.registrar.unregister(combination);
+                    }
+                    return Err("hotkey_unavailable".into());
+                }
+                self.ask_shared_if_gen(combination, my_gen);
                 Ok(())
             }
             Err(error) => {
-                self.armed.store(false, Ordering::SeqCst);
-                self.shared.store(false, Ordering::SeqCst);
-                let mut refused = lock(&self.refused);
-                if (*refused).is_none_or(|(last, _)| last != combination) {
-                    eprintln!("[mini] hotkey: {} was refused: {error}", combination.into_string());
+                let current = lock(&self.current);
+                if !self.shutting_down.load(Ordering::SeqCst)
+                    && !self.disarmed.load(Ordering::SeqCst)
+                    && self.generation.load(Ordering::SeqCst) == my_gen
+                {
+                    self.armed.store(false, Ordering::SeqCst);
+                    self.shared.store(false, Ordering::SeqCst);
+                    let mut refused = lock(&self.refused);
+                    if (*refused).is_none_or(|(last, _)| last != combination) {
+                        eprintln!("[mini] hotkey: {} was refused: {error}", combination.into_string());
+                    }
+                    *refused = Some((combination, Instant::now() + RETRY));
                 }
-                *refused = Some((combination, Instant::now() + RETRY));
+                drop(current);
                 Err("hotkey_unavailable".into())
             }
         }
@@ -368,50 +439,108 @@ impl Hotkey {
 
     /// Off while another app owns dictation: nothing is armed and nothing
     /// counts as refused, so a free seat tries the combination at once.
+    ///
+    /// Releases `self.current` before calling `self.registrar.unregister` so
+    /// main-thread teardown can never AB-BA deadlock with background registration.
     pub fn disarm(&self) {
-        if let Some(old) = lock(&self.current).take() {
+        self.disarmed.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let old = {
+            let mut current = lock(&self.current);
+            let old = current.take();
+            self.armed.store(false, Ordering::SeqCst);
+            self.shared.store(false, Ordering::SeqCst);
+            *lock(&self.asked) = None;
+            *lock(&self.refused) = None;
+            old
+        };
+        if let Some(old) = old {
             self.registrar.unregister(old);
         }
-        self.armed.store(false, Ordering::SeqCst);
-        self.shared.store(false, Ordering::SeqCst);
-        *lock(&self.asked) = None;
-        *lock(&self.refused) = None;
     }
 
     /// While armed, asks again whether another app holds the combination,
     /// at most every [`SHARED_CHECK`] (the 2 s poll calls this).
     pub fn recheck_shared(&self) {
-        let current = lock(&self.current);
-        let Some(combination) = *current else { return };
-        if lock(&self.asked).is_some_and(|at| at.elapsed() < SHARED_CHECK) {
+        if self.shutting_down.load(Ordering::SeqCst) || self.disarmed.load(Ordering::SeqCst) {
             return;
         }
-        self.ask_shared(combination);
+        let (combination, my_gen) = {
+            let current = lock(&self.current);
+            let Some(combination) = *current else { return };
+            if lock(&self.asked).is_some_and(|at| at.elapsed() < SHARED_CHECK) {
+                return;
+            }
+            (combination, self.generation.load(Ordering::SeqCst))
+        };
+        self.ask_shared_if_gen(combination, my_gen);
     }
 
-    /// Callers hold `current`, so the answer is about the armed combination.
-    fn ask_shared(&self, combination: Combination) {
-        self.shared.store(self.registrar.shared(combination), Ordering::SeqCst);
-        *lock(&self.asked) = Some(Instant::now());
+    /// Queries the registrar without holding `self.current`, committing only if
+    /// the armed state has not changed since `expected_gen`.
+    fn ask_shared_if_gen(&self, combination: Combination, expected_gen: u64) {
+        let is_shared = self.registrar.shared(combination);
+        let current = lock(&self.current);
+        if !self.shutting_down.load(Ordering::SeqCst)
+            && !self.disarmed.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == expected_gen
+            && *current == Some(combination)
+        {
+            self.shared.store(is_shared, Ordering::SeqCst);
+            *lock(&self.asked) = Some(Instant::now());
+        }
     }
 
     /// A Settings change: the new combination replaces an armed one, or the
     /// old one stays (`hotkey_unavailable`). Nothing armed: nothing to do, the
     /// next arm uses the saved setting.
     pub fn rebind(&self, combination: Combination) -> Result<(), String> {
-        let mut current = lock(&self.current);
-        let Some(old) = *current else { return Ok(()) };
-        if old == combination {
-            return Ok(());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("hotkey_unavailable".into());
         }
-        // The new one first: if the system refuses it, the old one never left.
+        let (old, my_gen) = {
+            let current = lock(&self.current);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("hotkey_unavailable".into());
+            }
+            let Some(old) = *current else { return Ok(()) };
+            if old == combination {
+                return Ok(());
+            }
+            let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            (old, my_gen)
+        };
+        // The new one first (without holding `self.current`): if the system refuses it,
+        // the old one never left.
         self.registrar.register(combination).map_err(|error| {
             eprintln!("[mini] hotkey: {} was refused: {error}", combination.into_string());
             "hotkey_unavailable".to_string()
         })?;
-        self.registrar.unregister(old);
-        *current = Some(combination);
-        self.ask_shared(combination);
+        let committed = {
+            let mut current = lock(&self.current);
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.disarmed.load(Ordering::SeqCst)
+                || self.generation.load(Ordering::SeqCst) != my_gen
+                || *current != Some(old)
+            {
+                false
+            } else {
+                *current = Some(combination);
+                true
+            }
+        };
+        if !committed {
+            let still_same_armed = *lock(&self.current) == Some(combination);
+            if !still_same_armed {
+                self.registrar.unregister(combination);
+            }
+            return Err("hotkey_unavailable".to_string());
+        }
+        let old_rearmed = *lock(&self.current) == Some(old);
+        if !old_rearmed {
+            self.registrar.unregister(old);
+        }
+        self.ask_shared_if_gen(combination, my_gen);
         Ok(())
     }
 }
@@ -590,5 +719,127 @@ pub(crate) mod tests {
         assert_eq!(hotkey.status(Some(d)), HotkeyState::Standby);
         hotkey.recheck_shared();
         assert_eq!(asked.lock().expect("asked").len(), 3);
+    }
+
+    struct BlockingRegistrar {
+        block_target: String,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        registered: Arc<Mutex<Vec<String>>>,
+        attempts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Registrar for BlockingRegistrar {
+        fn register(&self, combination: Combination) -> Result<(), String> {
+            let name = combination.into_string();
+            lock(&self.attempts).push(name.clone());
+            if name == self.block_target {
+                if let Some(tx) = lock(&self.entered_tx).take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = lock(&self.release_rx).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            lock(&self.registered).push(name);
+            Ok(())
+        }
+
+        fn unregister(&self, combination: Combination) {
+            let name = combination.into_string();
+            lock(&self.registered).retain(|entry| *entry != name);
+        }
+    }
+
+    #[test]
+    fn disarm_does_not_deadlock_while_register_blocks_and_rolls_back_stale_arm() {
+        let space = parse("Ctrl+Alt+Space").expect("shortcut");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let hotkey = Arc::new(Hotkey::new(Box::new(BlockingRegistrar {
+            block_target: space.into_string(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            registered: Arc::clone(&registered),
+            attempts: Arc::clone(&attempts),
+        })));
+
+        let bg = Arc::clone(&hotkey);
+        let worker = std::thread::spawn(move || bg.arm(space));
+
+        // Wait until the background seat-poll thread is blocked inside OS register().
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background arm must enter registrar.register");
+
+        // Simulating macOS RunEvent::Exit on the main thread: disarm() must complete
+        // immediately without blocking on `self.current`!
+        let disarm_start = Instant::now();
+        hotkey.disarm();
+        assert!(
+            disarm_start.elapsed() < Duration::from_millis(200),
+            "disarm() blocked while register() was in flight"
+        );
+
+        // Now allow the main-thread dispatch to finish; stale arm must roll back cleanly.
+        release_tx.send(()).expect("release register");
+        let arm_result = worker.join().expect("arm thread join");
+        assert_eq!(arm_result, Err("hotkey_unavailable".into()));
+        assert!(!hotkey.is_armed());
+        assert!(
+            registered.lock().expect("registered").is_empty(),
+            "stale registration must be rolled back after concurrent disarm"
+        );
+    }
+
+    #[test]
+    fn shutdown_blocks_new_registrations_and_rolls_back_in_flight_rebind() {
+        let space = parse("Ctrl+Alt+Space").expect("shortcut");
+        let d = parse("Ctrl+Shift+D").expect("shortcut");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let hotkey = Arc::new(Hotkey::new(Box::new(BlockingRegistrar {
+            block_target: d.into_string(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            registered: Arc::clone(&registered),
+            attempts: Arc::clone(&attempts),
+        })));
+
+        assert_eq!(hotkey.arm(space), Ok(()));
+        assert!(hotkey.is_armed());
+
+        let bg = Arc::clone(&hotkey);
+        let worker = std::thread::spawn(move || bg.rebind(d));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background rebind must enter registrar.register");
+
+        // Shutdown disarms immediately without waiting on in-flight register(d).
+        hotkey.shutdown();
+        assert!(!hotkey.is_armed());
+
+        release_tx.send(()).expect("release rebind register");
+        let rebind_result = worker.join().expect("rebind thread join");
+        assert_eq!(rebind_result, Err("hotkey_unavailable".into()));
+        assert!(!hotkey.is_armed());
+        assert!(
+            registered.lock().expect("registered").is_empty(),
+            "both old and in-flight rebound shortcuts must be unregistered on shutdown"
+        );
+
+        // Seat-poll attempting to re-arm during shutdown must be rejected without calling registrar.
+        let attempts_before = attempts.lock().expect("attempts").len();
+        assert_eq!(hotkey.arm(space), Err("hotkey_unavailable".into()));
+        assert_eq!(
+            attempts.lock().expect("attempts").len(),
+            attempts_before,
+            "shutdown must prevent background seat-poll from invoking registrar.register"
+        );
     }
 }

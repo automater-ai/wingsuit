@@ -1489,7 +1489,7 @@ mod tests {
     #[test]
     fn hotkey_presses_start_and_stop_takes_and_the_armed_hotkey_keeps_the_seat() {
         use crate::hotkey::{tests::FakeRegistrar, Hotkey, KeyEvent};
-        use tauri_plugin_global_shortcut::ShortcutState::{Pressed, Released};
+        use automater_hotkey::ShortcutState::{Pressed, Released};
         let mut rig = Rig::new("hotkey-take", &[], FakeSource::new(), true);
         rig.host.hotkey = Hotkey::new(Box::new(FakeRegistrar::default()));
         assert!(rig.host.poll_seat());
@@ -1530,7 +1530,7 @@ mod tests {
     #[test]
     fn a_hotkey_press_that_cannot_start_shows_why_on_the_card() {
         use crate::hotkey::KeyEvent;
-        use tauri_plugin_global_shortcut::ShortcutState::Pressed;
+        use automater_hotkey::ShortcutState::Pressed;
         let rig = Rig::new("hotkey-refused", &[], FakeSource::new(), false);
         rig.host.on_key(KeyEvent { state: Pressed, target: None }, notify_into(&rig.notified));
         let view = rig.host.dictation.view();
@@ -1779,7 +1779,7 @@ mod tests {
 
     fn press(rig: &Rig) {
         use crate::hotkey::KeyEvent;
-        use tauri_plugin_global_shortcut::ShortcutState::Pressed;
+        use automater_hotkey::ShortcutState::Pressed;
         rig.host.on_key(KeyEvent { state: Pressed, target: None }, notify_into(&rig.notified));
     }
 

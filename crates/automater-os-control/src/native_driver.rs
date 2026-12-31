@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native OS [`PlatformDriver`] implementations for Linux (X11 `x11rb` capture +
+//! Native OS [`PlatformDriver`] implementations for Linux (first-party X11 capture +
 //! XTEST/xdotool input + `_NET_ACTIVE_WINDOW` / `/proc/<pid>/stat` identity),
 //! Windows (Win32 GDI screen capture + `SendInput` mouse/keyboard/scroll +
 //! `EnumChildWindows` + UIPI elevation check), and macOS (`screencapture` +
@@ -135,9 +135,8 @@ pub(crate) fn pointer() -> Result<Option<(i32, i32)>> {
     }
     #[cfg(target_os = "linux")]
     {
-        use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
-        let (conn, screen) = x11rb::connect(None)?;
-        let pointer = conn.query_pointer(conn.setup().roots[screen].root)?.reply()?;
+        let conn = crate::x11::X11Connection::connect()?;
+        let pointer = conn.query_pointer_state(conn.root_window())?;
         if !pointer.same_screen {
             bail!("pointer is on another X11 screen");
         }
@@ -262,12 +261,11 @@ pub fn probe_live_readiness() -> ReadinessReport {
     #[cfg(target_os = "linux")]
     {
         let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            && x11rb::connect(None).is_ok();
+            && crate::x11::X11Connection::connect().is_ok();
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let has_grim = tool_exists("grim");
-        let has_import = tool_exists("import");
         let has_xdotool = tool_exists("xdotool");
-        let screen_capture = has_x11 || (has_wayland && has_grim) || (has_x11 && has_import);
+        let screen_capture = has_x11 || (has_wayland && has_grim);
         let accessibility = has_x11 || has_xdotool;
         let input_monitoring = has_x11 || has_xdotool;
         return ReadinessReport::evaluate(
@@ -924,7 +922,7 @@ fn launch_target_url_or_app(target: &str) -> Result<()> {
 }
 
 // ============================================================================
-// Linux (X11 x11rb + XTEST + xdotool + grim/import fallback)
+// Linux (first-party X11 + XTEST + xdotool + grim/import fallback)
 // ============================================================================
 /// This program is black in every picture, so `OtherApps` needs nothing more here.
 #[cfg(target_os = "linux")]
@@ -971,32 +969,32 @@ fn linux_capture_tool(program: &str, args: &[&str]) -> Result<Option<RawFrame>> 
 /// The screen as it is. Whoever takes it has to find out where it shows a password.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_capture_x11(sources: Option<&[crate::xwayland::Source]>) -> Result<RawFrame> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+    use crate::x11::{X11Connection, X11Error};
 
-    let (conn, screen_num) = x11rb::connect(None).context("x11 connect failed")?;
-    let screen = &conn.setup().roots[screen_num];
-    let root = screen.root;
-    let width = screen.width_in_pixels;
-    let height = screen.height_in_pixels;
+    let conn = X11Connection::connect().context("x11 connect failed")?;
+    let root = conn.root_window();
+    let (width, height) = conn.screen_size();
     if width == 0 || height == 0 {
         bail!("x11 root screen has zero dimensions");
     }
 
     let (w, h) = (u32::from(width), u32::from(height));
-    let image = conn.get_image(ImageFormat::Z_PIXMAP, root, 0, 0, width, height, !0u32)?.reply();
+    let image = conn.get_image_bgra(root, 0, 0, w, h);
     // Rootless XWayland has no desktop pixmap. Keep the ordinary X11 path when it works.
     let rgba = match (image, sources) {
-        (Err(x11rb::errors::ReplyError::X11Error(err)), Some(sources))
-            if err.error_kind == x11rb::protocol::ErrorKind::Match =>
-        {
+        (Err(X11Error::BadMatch), Some(sources)) => {
             crate::xwayland::capture(&conn, w, h, sources)?
         }
         (reply, sources) => {
-            let reply = reply.context("x11 get_image reply failed")?;
-            let pixels = x11_pixels(&reply, w, h)?;
+            let mut pixels = reply.context("x11 get_image reply failed")?;
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
             match sources {
-                Some(sources) if is_all_black_rgba(&pixels, w, h) => crate::xwayland::capture(&conn, w, h, sources)?,
+                Some(sources) if is_all_black_rgba(&pixels, w, h) => {
+                    crate::xwayland::capture(&conn, w, h, sources)?
+                }
                 _ => pixels,
             }
         }
@@ -1015,99 +1013,57 @@ pub(crate) fn linux_capture_x11(sources: Option<&[crate::xwayland::Source]>) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn x11_pixels(reply: &x11rb::protocol::xproto::GetImageReply, w: u32, h: u32) -> Result<Vec<u8>> {
-    let pixel_count = (w as usize) * (h as usize);
-    let mut rgba = vec![0u8; pixel_count * 4];
-
-    if reply.data.len() >= pixel_count * 4 {
-        // Standard 32-bit BGRX/BGRA X11 pixmap.
-        for (src, dst) in reply.data.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-    } else if reply.data.len() >= pixel_count * 3 {
-        // Packed 24-bit BGR pixmap.
-        for (src, dst) in reply.data.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-    } else {
-        bail!(
-            "unexpected x11 pixmap size: {} bytes for {}x{} (depth {})",
-            reply.data.len(),
-            w,
-            h,
-            reply.depth
-        );
-    }
-    Ok(rgba)
-}
-
-#[cfg(target_os = "linux")]
 fn linux_active_window_pid() -> Option<u32> {
-    use x11rb::connection::Connection;
-    let (conn, screen_num) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots[screen_num].root;
+    let conn = crate::x11::X11Connection::connect().ok()?;
+    let root = conn.root_window();
     linux_active_window_pid_on(&conn, root)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_active_window_pid_on<C: x11rb::connection::Connection>(conn: &C, root: u32) -> Option<u32> {
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+fn linux_active_window_pid_on(conn: &crate::x11::X11Connection, root: u32) -> Option<u32> {
+    use crate::x11::atom;
 
-    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-    let pid_atom = conn.intern_atom(false, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
-    let active_prop = conn
-        .get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1)
+    let active_atom = conn.intern_atom("_NET_ACTIVE_WINDOW", false).ok()?;
+    let pid_atom = conn.intern_atom("_NET_WM_PID", false).ok()?;
+    let win = conn
+        .get_property_u32(root, active_atom, atom::WINDOW)
         .ok()?
-        .reply()
-        .ok()?;
-    let win = active_prop.value32()?.next()?;
+        .into_iter()
+        .next()?;
     if win == 0 {
         return None;
     }
-    let pid_prop = conn
-        .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+    conn.get_property_u32(win, pid_atom, atom::CARDINAL)
         .ok()?
-        .reply()
-        .ok()?;
-    let pid = pid_prop.value32()?.next();
-    pid
+        .into_iter()
+        .next()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_window_title<C: x11rb::connection::Connection>(
-    conn: &C,
+pub(crate) fn linux_window_title(
+    conn: &crate::x11::X11Connection,
     win: u32,
     net_wm_name: u32,
     utf8_string: u32,
 ) -> Option<String> {
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    use crate::x11::atom;
 
-    if let Ok(cookie) = conn.get_property(false, win, net_wm_name, utf8_string, 0, 256) {
-        if let Ok(reply) = cookie.reply() {
-            if !reply.value.is_empty() {
-                if let Ok(s) = String::from_utf8(reply.value) {
-                    let trimmed = s.trim_matches('\0').trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(cookie) = conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256) {
-        if let Ok(reply) = cookie.reply() {
-            if !reply.value.is_empty() {
-                let s = String::from_utf8_lossy(&reply.value);
+    if let Ok(value) = conn.get_property_bytes(win, net_wm_name, utf8_string) {
+        if !value.is_empty() {
+            if let Ok(s) = String::from_utf8(value) {
                 let trimmed = s.trim_matches('\0').trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
                 }
+            }
+        }
+    }
+    if let Ok(value) = conn.get_property_bytes(win, atom::WM_NAME, atom::STRING) {
+        if !value.is_empty() {
+            let s = String::from_utf8_lossy(&value);
+            let trimmed = s.trim_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -1124,57 +1080,46 @@ fn read_platform_tree(_others: bool) -> Result<SemanticTree> {
 /// the one that the order is about.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_windows(front: Option<u32>, own: Option<&[u32]>) -> Result<SemanticTree> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    use crate::x11::{atom, X11Connection};
 
     let mut tree = SemanticTree::default();
-    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+    let Ok(conn) = X11Connection::connect() else {
         return Ok(tree);
     };
-    let root = conn.setup().roots[screen_num].root;
-    let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
-    let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
-    let utf8_string = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let root = conn.root_window();
+    let client_list_atom = conn.intern_atom("_NET_CLIENT_LIST", false)?;
+    let net_wm_name = conn.intern_atom("_NET_WM_NAME", false)?;
+    let utf8_string = conn.intern_atom("UTF8_STRING", false)?;
 
     tree.target_app = front.and_then(|window| linux_window_title(&conn, window, net_wm_name, utf8_string));
 
-    if let Ok(reply) = conn
-        .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 64)?
-        .reply()
-    {
-        if let Some(windows) = reply.value32() {
-            let mut next_ref = 1u32;
-            for win in windows.filter(|win| own.is_none_or(|own| own.contains(win))).take(32) {
-                let title = linux_window_title(&conn, win, net_wm_name, utf8_string)
-                    .unwrap_or_else(|| format!("window-{win}"));
-                let Ok(geom) = conn.get_geometry(win).and_then(|c| Ok(c.reply())) else {
-                    continue;
-                };
-                let Ok(geom) = geom else { continue };
-                let coords = conn
-                    .translate_coordinates(win, root, 0, 0)
-                    .ok()
-                    .and_then(|c| c.reply().ok());
-                let (x, y) = coords
-                    .map(|c| (c.dst_x as i32, c.dst_y as i32))
-                    .unwrap_or((geom.x as i32, geom.y as i32));
-                tree.elements.push(SemanticElement {
-                    ref_id: next_ref,
-                    role: "window".into(),
-                    label: title,
-                    bounds: Rect {
-                        x,
-                        y,
-                        width: geom.width as u32,
-                        height: geom.height as u32,
-                    },
-                    enabled: true,
-                    focused: false,
-                    sensitive: false,
-                    value_preview: None,
-                });
-                next_ref += 1;
-            }
+    if let Ok(windows) = conn.get_property_u32(root, client_list_atom, atom::WINDOW) {
+        let mut next_ref = 1u32;
+        for win in windows.into_iter().filter(|win| own.is_none_or(|own| own.contains(win))).take(32) {
+            let title = linux_window_title(&conn, win, net_wm_name, utf8_string)
+                .unwrap_or_else(|| format!("window-{win}"));
+            let Ok(geom) = conn.get_geometry(win) else {
+                continue;
+            };
+            let (x, y) = conn
+                .translate_coordinates(win, root, 0, 0)
+                .unwrap_or((geom.x as i32, geom.y as i32));
+            tree.elements.push(SemanticElement {
+                ref_id: next_ref,
+                role: "window".into(),
+                label: title,
+                bounds: Rect {
+                    x,
+                    y,
+                    width: geom.width as u32,
+                    height: geom.height as u32,
+                },
+                enabled: true,
+                focused: false,
+                sensitive: false,
+                value_preview: None,
+            });
+            next_ref += 1;
         }
     }
 
@@ -1209,7 +1154,7 @@ fn keys_of(chord: &str) -> Result<Vec<Key>> {
 fn linux_f_key_code(number: u32) -> Option<u8> {
     const BEFORE_F1: u32 = 0xffbd;
 
-    let (conn, _) = x11rb::connect(None).ok()?;
+    let conn = crate::x11::X11Connection::connect().ok()?;
     crate::linux_keys::keys_for(&conn, BEFORE_F1 + number).ok()?.first().copied()
 }
 
@@ -1255,7 +1200,7 @@ fn dispatch_input(cmd: &Command, stops: usize) -> Result<String> {
                 MouseButton::Middle => 2u8,
                 MouseButton::Right => 3u8,
             };
-            let clicks = (*count).max(1).min(3);
+            let clicks = (*count).clamp(1, 3);
             if linux_xtest_click(*x, *y, btn, clicks).is_err() {
                 run_xdotool(&[
                     "mousemove",
@@ -1340,65 +1285,53 @@ pub(crate) fn run_xdotool(args: &[&str]) -> Result<()> {
 /// The X server forgets what is still on its way when a program hangs up. Without this wait
 /// most clicks got lost, and a drag left the button down.
 #[cfg(target_os = "linux")]
-fn linux_arrived(conn: &impl x11rb::connection::Connection) -> Result<()> {
-    x11rb::wrapper::ConnectionExt::sync(conn)?;
+fn linux_arrived(conn: &crate::x11::X11Connection) -> Result<()> {
+    conn.sync()?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn linux_xtest_move(x: i32, y: i32) -> Result<()> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(6, 0, 0, root, x as i16, y as i16, 0)?;
+    let conn = crate::x11::X11Connection::connect()?;
+    conn.xtest_fake_motion_event(x, y)?;
     linux_arrived(&conn)
 }
 
 #[cfg(target_os = "linux")]
 fn linux_xtest_click(x: i32, y: i32, button: u8, count: u8) -> Result<()> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(6, 0, 0, root, x as i16, y as i16, 0)?;
+    let conn = crate::x11::X11Connection::connect()?;
+    conn.xtest_fake_motion_event(x, y)?;
     for _ in 0..count {
-        conn.xtest_fake_input(4, button, 0, root, 0, 0, 0)?;
-        conn.xtest_fake_input(5, button, 0, root, 0, 0, 0)?;
+        conn.xtest_fake_button_event(u32::from(button), true)?;
+        conn.xtest_fake_button_event(u32::from(button), false)?;
     }
     linux_arrived(&conn)
 }
 
 #[cfg(target_os = "linux")]
 fn linux_xtest_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(6, 0, 0, root, x1 as i16, y1 as i16, 0)?;
-    conn.xtest_fake_input(4, 1, 0, root, 0, 0, 0)?;
+    let conn = crate::x11::X11Connection::connect()?;
+    conn.xtest_fake_motion_event(x1, y1)?;
+    conn.xtest_fake_button_event(1, true)?;
     conn.flush()?;
     for step in 1..=8 {
         let t = step as f32 / 8.0;
-        let cx = (x1 as f32 + (x2 - x1) as f32 * t).round() as i16;
-        let cy = (y1 as f32 + (y2 - y1) as f32 * t).round() as i16;
-        conn.xtest_fake_input(6, 0, 0, root, cx, cy, 0)?;
+        let cx = (x1 as f32 + (x2 - x1) as f32 * t).round() as i32;
+        let cy = (y1 as f32 + (y2 - y1) as f32 * t).round() as i32;
+        conn.xtest_fake_motion_event(cx, cy)?;
         conn.flush()?;
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    conn.xtest_fake_input(5, 1, 0, root, 0, 0, 0)?;
+    conn.xtest_fake_button_event(1, false)?;
     linux_arrived(&conn)
 }
 
 #[cfg(target_os = "linux")]
 fn linux_xtest_scroll(button: u8, steps: u8) -> Result<()> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
+    let conn = crate::x11::X11Connection::connect()?;
     for _ in 0..steps {
-        conn.xtest_fake_input(4, button, 0, root, 0, 0, 0)?;
-        conn.xtest_fake_input(5, button, 0, root, 0, 0, 0)?;
+        conn.xtest_fake_button_event(u32::from(button), true)?;
+        conn.xtest_fake_button_event(u32::from(button), false)?;
     }
     linux_arrived(&conn)
 }

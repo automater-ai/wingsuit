@@ -371,7 +371,8 @@ impl HttpPlanner {
             "You are Automater Wingsuit, a fast streaming desktop & AI-fleet operator.\n\
              Output ONE command per line using wingsuit.v1 grammar (click, type, press, press #N, type #N, focus #N, open, scroll, drag, box/circle/arrow/highlight/answer, agents list, agent read/approve/send/handoff, dom click/fill, surface panel/space, say, done).\n\
              Always quote text in say/done/type, e.g. say \"I see Automater Mini open.\" and done \"Opened Settings.\".\n\
-             Keep say \"...\" ultra-crisp (under 12 words). Never output prose outside commands or markdown fences.\n",
+             Keep say \"...\" ultra-crisp (under 12 words). Never output prose outside commands or markdown fences.\n\
+             Reply in English by default; match the user's language only when they clearly write in another language.\n",
         );
         s.push_str(&format!("Respect mode: {mode:?}.\n"));
         if mode == ExecutionMode::Drive {
@@ -426,8 +427,8 @@ impl HttpPlanner {
         }
         if req.tree.app_is_black {
             out.push_str(
-                "The window in front is black in the screenshot on purpose: it does not tell where it shows passwords. \
-                 Never guess what is in it. If the request needs that, say that you cannot see it; the person is told why.\n",
+                "The foreground window is intentionally blacked out in the screenshot to protect passwords. \
+                 Never guess its contents. If the request depends on it, explain that you cannot see it; the user will be informed why.\n",
             );
         }
         if !req.step_history.is_empty() {
@@ -1645,7 +1646,7 @@ mod tests {
         assert!(!prompt.contains("black"));
         let mut black = req.clone();
         black.tree.app_is_black = true;
-        assert!(HttpPlanner::format_user_prompt(&black).contains("black in the screenshot on purpose"));
+        assert!(HttpPlanner::format_user_prompt(&black).contains("intentionally blacked out in the screenshot"));
         let el_lines: Vec<&str> = prompt.lines().filter(|l| l.starts_with('#')).collect();
         assert_eq!(el_lines.len(), 55);
         assert!(!prompt.contains("#1 "));

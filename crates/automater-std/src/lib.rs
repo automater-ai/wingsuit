@@ -8,12 +8,14 @@
 
 #[cfg(feature = "http")]
 pub mod async_rt;
-pub mod runtime;
+pub mod autostart;
 pub mod base64;
 pub mod chrono;
 #[cfg(feature = "crypto")]
 pub mod crypto;
 pub mod dbus;
+pub mod deep_link;
+pub mod dialog;
 pub mod err;
 pub mod fs;
 pub mod grapheme;
@@ -30,13 +32,19 @@ pub mod path;
 pub mod process;
 pub mod qr;
 pub mod rand;
+pub mod runtime;
 pub mod ryu;
 pub mod sha256;
 pub mod sha384;
+#[cfg(feature = "http")]
+pub mod sidecar;
+pub mod single_instance;
 pub mod time;
 #[cfg(feature = "http")]
 pub mod tls;
 pub mod tz;
+#[cfg(feature = "http")]
+pub mod updater;
 pub mod url;
 pub mod walk;
 pub mod watch;

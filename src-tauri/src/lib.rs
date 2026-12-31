@@ -50,12 +50,13 @@ mod wingsuit;
 mod wingsuit_live;
 mod wingsuit_overlay;
 mod wingsuit_voice;
-#[cfg(all(windows, feature = "private-updater"))]
+#[cfg(feature = "private-updater")]
+#[cfg_attr(not(all(windows, feature = "private-updater")), allow(dead_code))]
 mod private_update;
 
+use automater_hotkey::{Code, GlobalShortcutManager, Modifiers, Shortcut, ShortcutState};
 use std::{sync::mpsc, thread, time::Duration};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 /// `automater-mini hook`: one Claude Code hook document on stdin, spoken
 /// through the first Automater app that accepts it. No window, no Tauri.
@@ -119,25 +120,58 @@ impl EscapeEdgeDetector {
     }
 }
 
+static SINGLE_INSTANCE_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+static SINGLE_INSTANCE_GUARD: std::sync::Mutex<
+    Option<automater_std::single_instance::SingleInstanceGuard>,
+> = std::sync::Mutex::new(None);
+
+/// Releases the process-wide single-instance guard early (idempotent).
+/// Called on `RunEvent::Exit`, on `run()` exit via RAII, and before an in-place
+/// update restarts Mini so the relaunched instance never races the mutex.
+pub(crate) fn release_single_instance() {
+    let guard = SINGLE_INSTANCE_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    drop(guard);
+}
+
 pub fn run() {
-    let builder = tauri::Builder::default()
-        // First, so a second launch hands over before it builds anything.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_window(app)));
-    #[cfg(all(windows, feature = "private-updater"))]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
-    builder
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(autostart::plugin())
-        // Folder pickers, called from Rust only (no webview permission).
-        .plugin(tauri_plugin_dialog::init())
+    // First, so a second launch hands over before building Tauri or any webview.
+    struct SingleInstanceCleanup;
+    impl Drop for SingleInstanceCleanup {
+        fn drop(&mut self) {
+            release_single_instance();
+        }
+    }
+    let single_instance_guard = automater_std::single_instance::ensure_single_instance(
+        "ai.automater.mini",
+        |_args, _cwd| {
+            if let Some(app) = SINGLE_INSTANCE_APP.get() {
+                tray::show_window(app);
+            }
+        },
+    );
+    *SINGLE_INSTANCE_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = single_instance_guard;
+    let _single_instance_cleanup = SingleInstanceCleanup;
+
+    tauri::Builder::default()
         .setup(|app| {
+            let _ = SINGLE_INSTANCE_APP.set(app.handle().clone());
             let app_data_dir = app.path().app_data_dir()?;
             let resource_dir = app.path().resource_dir().ok();
             let version = app.package_info().version.to_string();
             let mut host = state::MiniHost::for_app_data_dir(app_data_dir.clone(), resource_dir, version);
             let (keys, key_events) = mpsc::channel();
-            let plugin = hotkey::PluginRegistrar { app: app.handle().clone(), keys: keys.clone() };
-            // Windows listens beside other apps' hotkeys; elsewhere the plugin registers it.
+            let shortcut_manager = GlobalShortcutManager::new();
+            app.manage(shortcut_manager.clone());
+            let plugin = hotkey::PluginRegistrar {
+                manager: shortcut_manager.clone(),
+                keys: keys.clone(),
+            };
+            // Windows listens beside other apps' hotkeys; elsewhere the shortcut manager registers it.
             #[cfg(windows)]
             let registrar = hotkey::NativeRegistrar::new(plugin, keys);
             #[cfg(not(windows))]
@@ -195,9 +229,8 @@ pub fn run() {
 
             let summon_handle = app.handle().clone();
             let summon_chord = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyW);
-            let wingsuit_ok = app
-                .global_shortcut()
-                .on_shortcut(summon_chord, move |_app, _shortcut, event| {
+            let wingsuit_ok = shortcut_manager
+                .on_shortcut(summon_chord, move |_shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if hotkey_capture_blocks(&summon_handle) {
                             return;
@@ -219,9 +252,8 @@ pub fn run() {
 
             let search_handle = app.handle().clone();
             let search_chord = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyK);
-            let search_ok = app
-                .global_shortcut()
-                .on_shortcut(search_chord, move |_app, _shortcut, event| {
+            let search_ok = shortcut_manager
+                .on_shortcut(search_chord, move |_shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if hotkey_capture_blocks(&search_handle) {
                             return;
@@ -243,9 +275,8 @@ pub fn run() {
 
             let pad_handle = app.handle().clone();
             let pad_chord = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
-            let pad_ok = app
-                .global_shortcut()
-                .on_shortcut(pad_chord, move |_app, _shortcut, event| {
+            let pad_ok = shortcut_manager
+                .on_shortcut(pad_chord, move |_shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if hotkey_capture_blocks(&pad_handle) {
                             return;
@@ -267,9 +298,8 @@ pub fn run() {
 
             let clip_handle = app.handle().clone();
             let clip_chord = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV);
-            let clipboard_ok = app
-                .global_shortcut()
-                .on_shortcut(clip_chord, move |_app, _shortcut, event| {
+            let clipboard_ok = shortcut_manager
+                .on_shortcut(clip_chord, move |_shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if hotkey_capture_blocks(&clip_handle) {
                             return;
@@ -359,7 +389,7 @@ pub fn run() {
             let handle = app.handle().clone();
             thread::Builder::new().name("mini-hotkey".into()).spawn(move || {
                 for key in key_events {
-                    if key.state == tauri_plugin_global_shortcut::ShortcutState::Pressed
+                    if key.state == ShortcutState::Pressed
                         && hotkey_capture_blocks(&handle)
                     {
                         continue;
@@ -614,12 +644,17 @@ pub fn run() {
                 let host = app.state::<state::MiniHost>();
                 // First, so nobody waits for an answer while the rest ends.
                 host.stop_answers();
+                host.hotkey.disarm();
+                if let Some(shortcuts) = app.try_state::<GlobalShortcutManager>() {
+                    let _ = shortcuts.unregister_all();
+                }
                 host.seat.shutdown();
                 host.wingsuit_live.stop();
                 host.wingsuit.shutdown();
                 tauri::async_runtime::block_on(automater_wingsuit_core::shutdown_codex_app_server());
                 host.stop_talk_back();
                 pill::shutdown();
+                release_single_instance();
             }
         });
 }
@@ -643,5 +678,47 @@ mod tests {
         assert!(det.poll(true, false));
         det.reset();
         assert!(det.poll(true, false));
+    }
+
+    #[test]
+    fn release_single_instance_drops_stored_guard_and_is_idempotent() {
+        use automater_std::single_instance::{acquire_or_forward_in_dir, SingleInstanceOutcome};
+
+        let scratch = paths::tests::Scratch::new("single-instance-release");
+        let dir = scratch.0.join("si");
+        let outcome = acquire_or_forward_in_dir(
+            &dir,
+            "ai.automater.mini.test",
+            vec!["mini".into()],
+            scratch.0.to_string_lossy().into_owned(),
+            |_args, _cwd| {},
+        )
+        .expect("primary single-instance acquisition");
+        let guard = match outcome {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::SecondaryForwarded => panic!("expected primary guard"),
+        };
+        *SINGLE_INSTANCE_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+
+        release_single_instance();
+        // Second call must be a clean no-op.
+        release_single_instance();
+
+        // Once released, a successor process (e.g. post-update NSIS relaunch) must
+        // immediately acquire primary ownership without racing.
+        let successor = acquire_or_forward_in_dir(
+            &dir,
+            "ai.automater.mini.test",
+            vec!["mini".into()],
+            scratch.0.to_string_lossy().into_owned(),
+            |_args, _cwd| {},
+        )
+        .expect("successor acquisition after release");
+        assert!(
+            matches!(successor, SingleInstanceOutcome::Primary(_)),
+            "successor must become Primary immediately after release_single_instance()"
+        );
     }
 }

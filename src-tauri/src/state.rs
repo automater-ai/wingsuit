@@ -3039,7 +3039,7 @@ pub(crate) mod tests {
         let host = hotkey_host(&scratch, fake);
         let shared = scratch.0.join("shared");
         assert!(host.poll_seat(), "start-up arms on a free seat");
-        assert_eq!(registered.lock().expect("registered").as_slice(), [shortcut("Ctrl+Alt+Shift+Space")]);
+        assert_eq!(registered.lock().expect("registered").as_slice(), [shortcut(crate::settings::DEFAULT_HOTKEY)]);
         assert!(host.hotkey.is_armed() && host.seat.heartbeat_active());
         let lock = lock_json(&shared);
         assert_eq!((lock["appId"].as_str(), lock["takeoverReason"].as_str()), (Some(MINI_APP.app_id), Some("hotkey")));
@@ -3094,7 +3094,7 @@ pub(crate) mod tests {
         assert_eq!(lock["pid"], std::process::id());
         assert_eq!(lock["takeoverReason"], "manual-takeover");
         assert!(host.seat.heartbeat_active() && host.hotkey.is_armed());
-        assert_eq!(registered.lock().expect("registered").as_slice(), [shortcut("Ctrl+Alt+Shift+Space")]);
+        assert_eq!(registered.lock().expect("registered").as_slice(), [shortcut(crate::settings::DEFAULT_HOTKEY)]);
         assert_eq!(owner_state(&host.seat, &host.shared).owner, Owner::This);
         assert!(!host.poll_seat());
     }
@@ -3105,7 +3105,7 @@ pub(crate) mod tests {
         let fake = FakeRegistrar::default();
         let (registered, attempts, refuse) =
             (Arc::clone(&fake.registered), Arc::clone(&fake.attempts), Arc::clone(&fake.refuse));
-        refuse.lock().expect("refuse").push(shortcut("Ctrl+Alt+Shift+Space"));
+        refuse.lock().expect("refuse").push(shortcut(crate::settings::DEFAULT_HOTKEY));
         let host = hotkey_host(&scratch, fake);
         let lock_path = scratch.0.join("shared").join(DICTATION_OWNER_LOCK_FILE);
         assert!(!host.poll_seat());
@@ -3119,7 +3119,7 @@ pub(crate) mod tests {
         assert_eq!(registered.lock().expect("registered").as_slice(), [shortcut("Ctrl+Shift+D")]);
 
         assert_eq!(
-            host.set_settings(patch(serde_json::json!({ "hotkey": "Ctrl+Alt+Shift+Space" }))),
+            host.set_settings(patch(serde_json::json!({ "hotkey": crate::settings::DEFAULT_HOTKEY }))),
             Err("hotkey_unavailable".into())
         );
         assert_eq!(host.current_settings().hotkey, "Ctrl+Shift+D", "the old one stays");
@@ -3139,7 +3139,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new("hotkey-state");
         let fake = FakeRegistrar::default();
         let (attempts, refuse) = (Arc::clone(&fake.attempts), Arc::clone(&fake.refuse));
-        refuse.lock().expect("refuse").push(shortcut("Ctrl+Alt+Shift+Space"));
+        refuse.lock().expect("refuse").push(shortcut(crate::settings::DEFAULT_HOTKEY));
         let host = hotkey_host(&scratch, fake);
         let shared = scratch.0.join("shared");
         let heard = |host: &MiniHost| serde_json::to_value(host.snapshot()).expect("state")["hotkeyState"].clone();
@@ -3171,7 +3171,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new("hotkey-shared");
         let fake = FakeRegistrar::default();
         let (others, asked) = (Arc::clone(&fake.others), Arc::clone(&fake.asked));
-        others.lock().expect("others").push(shortcut("Ctrl+Alt+Shift+Space"));
+        others.lock().expect("others").push(shortcut(crate::settings::DEFAULT_HOTKEY));
         let host = hotkey_host(&scratch, fake);
         assert!(host.poll_seat());
         assert_eq!(serde_json::to_value(host.snapshot()).expect("state")["hotkeyState"], "shared");
@@ -3928,7 +3928,7 @@ pub(crate) mod tests {
         assert_eq!(state["owner"]["owner"], "none");
         assert_eq!(state["models"]["ready"], false);
         assert_eq!(state["models"]["files"][0]["state"], "missing");
-        assert_eq!(state["settings"]["hotkey"], "Ctrl+Alt+Shift+Space");
+        assert_eq!(state["settings"]["hotkey"], crate::settings::DEFAULT_HOTKEY);
         assert_eq!(state["talkBack"]["enabled"], false);
         assert_eq!(state["talkBack"]["voice"], "af_heart");
         assert_eq!(state["talkBack"]["voices"].as_array().map(Vec::len), Some(28));
@@ -4388,7 +4388,7 @@ pub(crate) mod tests {
 
     #[test]
     fn handle_hotkey_routes_dictate_control_and_search_actions() {
-        use tauri_plugin_global_shortcut::ShortcutState;
+        use automater_hotkey::ShortcutState;
         let scratch = Scratch::new("host-default-hotkey-action");
         let host = MiniHost::new(
             scratch.0.join("app-data"),

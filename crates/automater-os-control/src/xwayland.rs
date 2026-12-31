@@ -2,13 +2,13 @@
 //! Rootless XWayland can read its clients, but has no image of the Wayland desktop.
 //! Leave everything outside the checked, exposed client areas black.
 
-use crate::{linux_tree::uncovered, picked_app::Layer};
+use crate::{
+    linux_tree::uncovered,
+    picked_app::Layer,
+    x11::{ImageOrder, RawImage, X11Connection},
+};
 use automater_std::err::{bail, Result};
 use automater_wingsuit_core::Rect;
-use x11rb::{
-    connection::Connection,
-    protocol::xproto::{ConnectionExt as _, GetImageReply, ImageFormat, ImageOrder},
-};
 
 #[derive(PartialEq)]
 pub(crate) struct Source {
@@ -42,16 +42,18 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     (right > x && bottom > y).then(|| Rect { x, y, width: (right - x) as u32, height: (bottom - y) as u32 })
 }
 
-pub(crate) fn capture(conn: &impl Connection, width: u32, height: u32, sources: &[Source]) -> Result<Vec<u8>> {
-    if conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
+pub(crate) fn capture(conn: &X11Connection, width: u32, height: u32, sources: &[Source]) -> Result<Vec<u8>> {
+    if conn.image_byte_order() != ImageOrder::LsbFirst {
         bail!("unsupported XWayland image order");
     }
     assemble(width, height, sources, |window, part| {
-        let image = conn.get_image(
-            ImageFormat::Z_PIXMAP, window, part.x.try_into()?, part.y.try_into()?,
-            part.width.try_into()?, part.height.try_into()?, !0,
-        )?;
-        Ok(image.reply()?)
+        Ok(conn.get_image_raw(
+            window,
+            part.x.try_into()?,
+            part.y.try_into()?,
+            part.width.try_into()?,
+            part.height.try_into()?,
+        )?)
     })
 }
 
@@ -59,7 +61,7 @@ fn assemble(
     width: u32,
     height: u32,
     sources: &[Source],
-    mut read: impl FnMut(u32, Rect) -> Result<GetImageReply>,
+    mut read: impl FnMut(u32, Rect) -> Result<RawImage>,
 ) -> Result<Vec<u8>> {
     let screen = Rect { x: 0, y: 0, width, height };
     // Bound both the allocation and the number of round trips for complex window shapes.
@@ -135,10 +137,10 @@ mod tests {
         let pixels = assemble(5, 3, &sources, |window, part| {
             if window == 7 {
                 assert_eq!(part, Rect { x: 1, y: 0, width: 2, height: 2 });
-                Ok(GetImageReply { depth: 24, data: [1, 2, 3, 0].repeat(4), ..Default::default() })
+                Ok(RawImage { depth: 24, data: [1, 2, 3, 0].repeat(4), ..Default::default() })
             } else {
                 assert_eq!(part, Rect { x: 0, y: 0, width: 2, height: 1 });
-                Ok(GetImageReply { depth: 32, data: vec![5, 6, 7, 0, 8, 9, 10, 255], ..Default::default() })
+                Ok(RawImage { depth: 32, data: vec![5, 6, 7, 0, 8, 9, 10, 255], ..Default::default() })
             }
         }).unwrap();
         let black = [0, 0, 0, 255];
@@ -156,7 +158,7 @@ mod tests {
         let sources = [Source { window: 7, pid: 10, place, exposed: vec![place] }];
         assert!(assemble(2, 2, &sources, |_, _| bail!("window closed")).is_err());
         assert!(assemble(2, 2, &sources, |_, _| {
-            Ok(GetImageReply { depth: 24, data: vec![0; 12], ..Default::default() })
+            Ok(RawImage { depth: 24, data: vec![0; 12], ..Default::default() })
         }).is_err());
     }
 }

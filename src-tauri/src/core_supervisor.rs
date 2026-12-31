@@ -333,8 +333,9 @@ fn supervise_core(
 
 fn spawn_core_detached(core_exe: &Path) -> Result<(), String> {
     let mut cmd = Command::new(core_exe);
-    cmd.arg("--start-hidden")
-        .stdin(Stdio::null())
+    // No arguments: Core opens no window of its own, and its command line
+    // (`automater-core-bin/src/cli.rs`) exits with 2 on any flag it does not know.
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]

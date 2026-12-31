@@ -3,7 +3,10 @@
 //! its own (Xvfb), never on the person's. Without Xvfb it is skipped.
 #![cfg(target_os = "linux")]
 
-use automater_os_control::{LocalDesktopTarget, NativePlatformDriver};
+use automater_os_control::{
+    x11::{event_mask, WindowAttrs, WindowClass, X11Connection, X11Event},
+    LocalDesktopTarget, NativePlatformDriver,
+};
 use automater_std::runtime::block_on;
 use automater_wingsuit_core::{
     Command, ExecutionMode, MouseButton, VerifiedCommand, WingsuitSeatArbiter, WingsuitTarget,
@@ -13,14 +16,6 @@ use std::{
     process::{Child, Stdio},
     sync::Arc,
     time::SystemTime,
-};
-use x11rb::{
-    connection::Connection,
-    protocol::{
-        xproto::{ConnectionExt as _, CreateWindowAux, EventMask, KeyButMask, WindowClass},
-        Event,
-    },
-    wrapper::ConnectionExt as _,
 };
 
 const ROUNDS: i32 = 20;
@@ -71,12 +66,13 @@ fn what_the_mouse_did_has_arrived_when_control_says_so() {
     };
 
     // A window over the whole screen that hears every button.
-    let (conn, screen) = x11rb::connect(None).unwrap();
-    let root = conn.setup().roots[screen].root;
-    let window = conn.generate_id().unwrap();
-    let buttons = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
-    let looks = CreateWindowAux::new().override_redirect(1).event_mask(buttons);
-    conn.create_window(0, window, root, 0, 0, 800, 600, 0, WindowClass::INPUT_ONLY, 0, &looks).unwrap();
+    let conn = X11Connection::connect().unwrap();
+    let root = conn.root_window();
+    let buttons = event_mask::BUTTON_PRESS | event_mask::BUTTON_RELEASE;
+    let looks = WindowAttrs::new().override_redirect(true).event_mask(buttons);
+    let window = conn
+        .create_window(root, 0, 0, 800, 600, WindowClass::InputOnly, &looks)
+        .unwrap();
     conn.map_window(window).unwrap();
     // Every button that went down (+) or up (-) since the last look.
     let heard = || {
@@ -84,16 +80,16 @@ fn what_the_mouse_did_has_arrived_when_control_says_so() {
         let mut heard = Vec::new();
         while let Some(event) = conn.poll_for_event().unwrap() {
             match event {
-                Event::ButtonPress(event) => heard.push(i32::from(event.detail)),
-                Event::ButtonRelease(event) => heard.push(-i32::from(event.detail)),
+                X11Event::ButtonPress(event) => heard.push(i32::from(event.detail)),
+                X11Event::ButtonRelease(event) => heard.push(-i32::from(event.detail)),
                 _ => {}
             }
         }
         heard
     };
     let pointer = || {
-        let now = conn.query_pointer(root).unwrap().reply().unwrap();
-        (i32::from(now.root_x), i32::from(now.root_y), now.mask.contains(KeyButMask::BUTTON1))
+        let now = conn.query_pointer_state(root).unwrap();
+        (i32::from(now.root_x), i32::from(now.root_y), now.button1_down())
     };
     heard();
 

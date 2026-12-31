@@ -110,6 +110,7 @@ import {
   bossAlertKey,
   buildAmbientFlashItems,
   buildBarSearchHits,
+  computeBarHeightCap,
   computeBarSize,
   drawerPages,
   isV13ShellLayout,
@@ -336,11 +337,11 @@ function render(): void {
   }
   // Mini's own accent, palette & corner geometry; a followed Core look still wins over accent.
   document.documentElement.dataset.miniAccent = view.state.settings.accent ?? 'mint';
-  document.documentElement.dataset.miniColorStyle = view.state.settings.colorStyle ?? 'satin-mist';
+  document.documentElement.dataset.miniColorStyle = view.state.settings.colorStyle ?? 'deep-navy';
   document.documentElement.dataset.miniCorners = view.state.settings.cornerStyle ?? 'subtle';
   document.documentElement.dataset.miniSubnavStyle = view.state.settings.subnavStyle ?? 'soft-wash';
   document.documentElement.dataset.miniIdlePillStyle = view.state.settings.idlePillStyle ?? 'small-icons';
-  document.documentElement.dataset.miniDensity = view.state.settings.density ?? 'airy';
+  document.documentElement.dataset.miniDensity = view.state.settings.density ?? 'balanced';
   document.documentElement.dataset.miniFontSize = view.state.settings.fontSize ?? 'medium';
   document.documentElement.dataset.miniBarLayout = view.state.settings.barLayout ?? 'ambient-dock';
   // Keep cumulative clockwise caret spin strictly synchronized with V18/V17 open/close transitions.
@@ -588,8 +589,9 @@ function sizeWindow(): void {
   }
   root.removeAttribute('data-paged');
   pages = [];
+  const maxWork = workHeight > 50 ? workHeight - 24 : undefined;
+  root.style.setProperty('--bar-max-cap', `${computeBarHeightCap(view, maxWork)}px`);
   const measured = Math.ceil(shell.getBoundingClientRect().height);
-  const maxWork = workHeight > 50 ? workHeight - 16 : undefined;
   const target = computeBarSize(view, measured, maxWork);
   root.style.setProperty('--bar-width', `${target.width}px`);
   const key = `bar-${target.width}x${target.height}`;
@@ -3868,6 +3870,27 @@ function onClick(event: MouseEvent): void {
       view.v13DevExpanded = !view.v13DevExpanded;
       render();
       break;
+    case 'v13-alert-prev':
+    case 'v13-alert-next': {
+      const attn = attentionBossDots(view.state.wingsuit);
+      if (attn.length > 1) {
+        const delta = action === 'v13-alert-prev' ? -1 : 1;
+        const curSid = view.v13ContextCard?.kind === 'alert' ? view.v13ContextCard.sessionId : undefined;
+        const curPos = curSid ? attn.findIndex((d) => d.sessionId === curSid) : -1;
+        const baseIdx = curPos >= 0 ? curPos : (((view.v13AlertIndex ?? 0) % attn.length + attn.length) % attn.length);
+        const nextIdx = ((baseIdx + delta) % attn.length + attn.length) % attn.length;
+        const nextDot = attn[nextIdx];
+        view.v13AlertIndex = nextIdx;
+        if (view.v13ContextCard?.kind === 'alert' && nextDot) {
+          view.v13ContextCard = { kind: 'alert', sessionId: nextDot.sessionId };
+          view.v13QaIndex = 0;
+          view.v13QaNotice = null;
+        }
+        resetTickerTimer();
+        render();
+      }
+      break;
+    }
     case 'v13-open-alert-card': {
       cancelV13ClosingAnimation();
       openAsk(view, session || bossAlertDot(view.state.wingsuit)?.sessionId);

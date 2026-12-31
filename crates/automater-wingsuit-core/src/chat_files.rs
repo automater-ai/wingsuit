@@ -28,9 +28,9 @@ const MAX_WALK_GAP_MS: u64 = 15 * 60 * 1000;
 /// How far the clock of a Linux system may be off, and how long a tool may take to put the chat
 /// into a folder that it just made.
 const DATE_SLACK_MS: u64 = 2 * 60 * 1000;
-/// The newest chats per folder, also those older than a day, are looked at between walks: twice
-/// what any provider shows.
-const MAX_CHATS: usize = 48;
+/// The newest chats per folder, also those older than a day, are looked at between walks: large
+/// enough that bursts of subagent / approval-judge logs never evict active parent chats.
+const MAX_CHATS: usize = 160;
 
 /// Date (Unix ms), size and path of a chat file.
 pub(crate) type ChatFile = (u64, u64, PathBuf);

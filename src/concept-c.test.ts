@@ -69,18 +69,18 @@ function hdView(overrides: Partial<View> = {}, stateOverrides: Partial<MiniState
 
 describe('Horizon Drift — Concentric 2-Button Pill, Detached Cards & State Machine', () => {
   it('locks collapsed dimensions to 408×48 Standard and 352×32 Minimal with default Ambient Dock and Hybrid layout controls', () => {
-    expect(BAR_STANDARD_SIZE).toEqual({ width: 444, height: 54 });
+    expect(BAR_STANDARD_SIZE).toEqual({ width: 444, height: 52 });
     expect(BAR_MINIMAL_SIZE).toEqual({ width: 352, height: 32 });
 
-    // Default layout when barLayout is unset is V18 Telescoping Pill 'ambient-dock' at 408×48
+    // Default layout when barLayout is unset is V18 Telescoping Pill 'ambient-dock' at 444×52 (Balanced)
     const defaultV13 = hdView({}, { settings: { ...BOARDS.StripHome.state.settings, barLayout: undefined } });
-    expect(computeBarSize(defaultV13)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(defaultV13)).toEqual({ width: 444, height: 52 });
     const v13Html = renderApp(defaultV13);
     expect(v13Html).toContain('data-bar-layout="ambient-dock"');
     expect(v13Html).toContain('class="v13-tp-wrap is-telescoping is-idle is-small-icons"');
 
     const idle = hdView();
-    expect(computeBarSize(idle)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(idle)).toEqual({ width: 444, height: 52 });
     const idleHtml = renderApp(idle);
     expect(idleHtml).toContain('class="strip hd-strip is-idle"');
     expect(idleHtml).toContain('data-bar-layout="hybrid"');
@@ -155,7 +155,7 @@ describe('Horizon Drift — Concentric 2-Button Pill, Detached Cards & State Mac
       { wingsuit: { ...workingWs, pendingConfirm: null } },
     );
     expect(isWorkingCardOpen(collapsedWorking)).toBe(false);
-    expect(computeBarSize(collapsedWorking)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(collapsedWorking)).toEqual({ width: 444, height: 52 });
     const collapsedHtml = renderApp(collapsedWorking);
     expect(collapsedHtml).toContain('Opening the email…');
     expect(collapsedHtml).toContain('data-action="wingsuit-stop"');
@@ -319,7 +319,7 @@ describe('Horizon Drift — Concentric 2-Button Pill, Detached Cards & State Mac
 
   it('renders Conversation Search (All|Chats|Voice|AIs), <mark> highlights, Quick Peek, detached Shift+Enter Wingsuit pill, and bottom-anchor flip', () => {
     const emptySearch = hdView({ barMode: 'search', searchQuery: '', searchResults: [] });
-    expect(computeBarSize(emptySearch)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(emptySearch)).toEqual({ width: 444, height: 52 });
     expect(renderApp(emptySearch)).toContain('id="bar-search-input"');
 
     const hits = buildBarSearchHits(
@@ -442,7 +442,7 @@ describe('Horizon Drift — Concentric 2-Button Pill, Detached Cards & State Mac
 
     // Custom saved bar width propagates to both collapsed and expanded surfaces and clamps cleanly.
     const wideIdle = hdView({}, { settings: { ...BOARDS.StripHome.state.settings, barWidth: 512 } });
-    expect(computeBarSize(wideIdle)).toEqual({ width: 512, height: 54 });
+    expect(computeBarSize(wideIdle)).toEqual({ width: 512, height: 52 });
     const wideExpanded = hdView({ hdExpanded: true }, { settings: { ...BOARDS.StripHome.state.settings, barWidth: 512 } });
     expect(computeBarSize(wideExpanded).width).toBe(512);
     const overWide = hdView({}, { settings: { ...BOARDS.StripHome.state.settings, barWidth: 9999 } });

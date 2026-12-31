@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A one-frame PipeWire consumer. The helper gets only the grant's remote
 //! descriptor and returns packed RGBA over a socket. No screenshot files.
+#![cfg(target_os = "linux")]
 use super::portal::Session;
 use automater_wingsuit_core::Rect;
 use automater_std::err::{bail, Context, Result};

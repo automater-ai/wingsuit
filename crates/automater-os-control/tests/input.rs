@@ -34,41 +34,40 @@ impl Turn {
 #[cfg(target_os = "linux")]
 mod watch {
     use super::Turn;
-    use std::cell::Cell;
-    use x11rb::{
-        connection::Connection,
-        protocol::{xproto::*, Event},
-        rust_connection::RustConnection,
-        wrapper::ConnectionExt as _,
+    use automater_os_control::x11::{
+        atom, event_mask, AutoRepeatMode, InputFocus, WindowAttrs, WindowClass, X11Connection,
+        X11Event, CURRENT_TIME,
     };
+    use std::cell::Cell;
 
     /// Also where a button turned last.
-    pub struct Watch(RustConnection, Cell<(i32, i32)>);
+    pub struct Watch(X11Connection, Cell<(i32, i32)>);
 
     impl Watch {
         /// A window over the whole screen, with the keyboard. It is also the only one in the
         /// list that a window manager would keep.
         pub fn new() -> Self {
-            let (screen, at) = x11rb::connect(None).expect("a test screen");
-            let whole = &screen.setup().roots[at];
-            let (root, width, height) = (whole.root, whole.width_in_pixels, whole.height_in_pixels);
-            let window = screen.generate_id().unwrap();
-            let input =
-                EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
-            let look = CreateWindowAux::new().override_redirect(1).event_mask(input);
-            let kind = WindowClass::INPUT_ONLY;
-            screen.create_window(0, window, root, 0, 0, width, height, 0, kind, 0, &look).unwrap().check().unwrap();
+            let screen = X11Connection::connect().expect("a test screen");
+            let root = screen.root_window();
+            let (width, height) = screen.screen_size();
+            let input = event_mask::KEY_PRESS
+                | event_mask::KEY_RELEASE
+                | event_mask::BUTTON_PRESS
+                | event_mask::BUTTON_RELEASE;
+            let look = WindowAttrs::new().override_redirect(true).event_mask(input);
+            let window = screen
+                .create_window(root, 0, 0, width, height, WindowClass::InputOnly, &look)
+                .unwrap();
             // The input-only window belongs to this test. Without its PID a look
             // mistakes it for another app that cannot report its buttons.
-            let pid = screen.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+            let pid = screen.intern_atom("_NET_WM_PID", false).unwrap();
             screen
-                .change_property32(PropMode::REPLACE, window, pid, AtomEnum::CARDINAL, &[std::process::id()])
-                .unwrap().check().unwrap();
-            screen.map_window(window).unwrap().check().unwrap();
-            screen.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+                .change_property_u32(window, pid, atom::CARDINAL, &[std::process::id()])
+                .unwrap();
+            screen.map_window(window).unwrap();
+            screen.set_input_focus(InputFocus::Parent, window, CURRENT_TIME).unwrap();
             // A key that stays down would type again and again.
-            let once = ChangeKeyboardControlAux::new().auto_repeat_mode(AutoRepeatMode::OFF);
-            screen.change_keyboard_control(&once).unwrap().check().unwrap();
+            screen.change_keyboard_auto_repeat(AutoRepeatMode::Off).unwrap();
             let watch = Self(screen, Cell::default());
             watch.list(&[window]);
             watch
@@ -76,16 +75,19 @@ mod watch {
 
         /// The windows that a window manager would list.
         fn list(&self, windows: &[u32]) {
-            let root = self.0.setup().roots[0].root;
-            let list = self.0.intern_atom(false, b"_NET_CLIENT_LIST").unwrap().reply().unwrap().atom;
-            self.0.change_property32(PropMode::REPLACE, root, list, AtomEnum::WINDOW, windows).unwrap().check().unwrap();
+            let root = self.0.root_window();
+            let list = self.0.intern_atom("_NET_CLIENT_LIST", false).unwrap();
+            self.0.change_property_u32(root, list, atom::WINDOW, windows).unwrap();
         }
 
         /// From now on a small window at this place is the only one in that list.
         pub fn list_only(&self, x: i16, y: i16) {
-            let (window, root) = (self.0.generate_id().unwrap(), self.0.setup().roots[0].root);
-            let (kind, look) = (WindowClass::INPUT_ONLY, CreateWindowAux::new().override_redirect(1));
-            self.0.create_window(0, window, root, x, y, 10, 10, 0, kind, 0, &look).unwrap().check().unwrap();
+            let root = self.0.root_window();
+            let look = WindowAttrs::new().override_redirect(true);
+            let window = self
+                .0
+                .create_window(root, x, y, 10, 10, WindowClass::InputOnly, &look)
+                .unwrap();
             self.list(&[window]);
         }
 
@@ -94,17 +96,21 @@ mod watch {
         }
 
         pub fn now(&self) -> Vec<Turn> {
-            self.0.get_input_focus().unwrap().reply().unwrap();
+            self.0.get_input_focus().unwrap();
             let events = std::iter::from_fn(|| self.0.poll_for_event().unwrap());
             let turn = |event| match event {
-                Event::ButtonPress(button) | Event::ButtonRelease(button) if button.detail < 4 => {
+                X11Event::ButtonPress(button) if button.detail < 4 => {
                     self.1.set((button.root_x.into(), button.root_y.into()));
-                    Some(Turn::Button(button.detail.into(), button.response_type & 0x7f == BUTTON_PRESS_EVENT))
+                    Some(Turn::Button(button.detail.into(), true))
                 }
-                Event::KeyPress(key) => Some(Turn::Key(key.detail.into(), true)),
-                Event::KeyRelease(key) => Some(Turn::Key(key.detail.into(), false)),
-                Event::ButtonPress(button) => Some(Turn::Button(button.detail.into(), true)),
-                Event::ButtonRelease(button) => Some(Turn::Button(button.detail.into(), false)),
+                X11Event::ButtonRelease(button) if button.detail < 4 => {
+                    self.1.set((button.root_x.into(), button.root_y.into()));
+                    Some(Turn::Button(button.detail.into(), false))
+                }
+                X11Event::KeyPress(key) => Some(Turn::Key(key.detail.into(), true)),
+                X11Event::KeyRelease(key) => Some(Turn::Key(key.detail.into(), false)),
+                X11Event::ButtonPress(button) => Some(Turn::Button(button.detail.into(), true)),
+                X11Event::ButtonRelease(button) => Some(Turn::Button(button.detail.into(), false)),
                 _ => None,
             };
             events.filter_map(turn).collect()

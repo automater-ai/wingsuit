@@ -13,6 +13,7 @@
 
 use crate::engine::Engine;
 use crate::speak::NoticeKind;
+use automater_dictation::audio::open_output_stream_with_config;
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -90,10 +91,40 @@ pub struct Line {
     pub model_dir: PathBuf,
 }
 
+/// Outcome of an [`AudioSink`] playback request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayOutcome {
+    /// Audio played through to normal completion.
+    Completed,
+    /// Playback was cancelled before opening the output device or mid-playback.
+    Cancelled,
+}
+
 /// Plays mono samples and returns when they are done. The real one is
 /// [`CpalSink`]; tests bring a fake, so no test opens an audio device.
 pub trait AudioSink: Send + Sync {
     fn play(&self, samples: &[f32], sample_rate: u32, volume: f32, started: &dyn Fn()) -> Result<(), String>;
+    /// Plays mono samples while checking `is_cancelled` before opening the audio
+    /// output device and throughout playback, distinguishing cancellation from
+    /// normal completion.
+    fn play_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        volume: f32,
+        started: &dyn Fn(),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PlayOutcome, String> {
+        if is_cancelled() {
+            return Ok(PlayOutcome::Cancelled);
+        }
+        self.play(samples, sample_rate, volume, started)?;
+        if is_cancelled() {
+            Ok(PlayOutcome::Cancelled)
+        } else {
+            Ok(PlayOutcome::Completed)
+        }
+    }
     /// Requests immediate cancellation of an actively playing stream (when supported).
     fn cancel(&self) {}
 }
@@ -134,8 +165,10 @@ struct Inner {
     on_caption: Mutex<Option<OnCaption>>,
     /// Active lines across Stage 1 (synth), bounded ready channel, and Stage 2 (playback).
     in_pipeline: AtomicUsize,
-    /// Bumped on every `clear()` so queued and buffered unplayed lines are dropped cleanly.
+    /// Bumped on every `clear()` and `Drop` so queued and buffered unplayed lines are dropped cleanly.
     clear_gen: AtomicU64,
+    /// Set once `Speech` is dropped so playback checks can observe shutdown lock-free.
+    stopped: AtomicBool,
 }
 
 /// RAII token tracking one line through Stage 1 -> `sync_channel(2)` -> Stage 2
@@ -189,6 +222,7 @@ impl Speech {
             on_caption: Mutex::default(),
             in_pipeline: AtomicUsize::new(0),
             clear_gen: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         });
         let (ready_tx, ready_rx) = mpsc::sync_channel::<ReadyAudio>(READY_BUFFER_CAP);
 
@@ -327,7 +361,14 @@ impl Speech {
 
 impl Drop for Speech {
     fn drop(&mut self) {
-        lock(&self.inner.queue).stop = true;
+        {
+            let mut queue = lock(&self.inner.queue);
+            queue.lines.clear();
+            queue.stop = true;
+            self.inner.stopped.store(true, Ordering::SeqCst);
+            self.inner.clear_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        self.sink.cancel();
         self.inner.wake.notify_all();
     }
 }
@@ -572,34 +613,63 @@ fn run_playback(
             }
             thread::sleep(TAKE_POLL);
         }
-        if cancelled
-            || lock(&inner.queue).stop
-            || ready.clear_gen != inner.clear_gen.load(Ordering::SeqCst)
-        {
+        let expected_gen = ready.clear_gen;
+        let is_cancelled = || {
+            inner.stopped.load(Ordering::SeqCst)
+                || inner.clear_gen.load(Ordering::SeqCst) != expected_gen
+        };
+        if cancelled || is_cancelled() {
             continue;
         }
 
         let duration_ms = ready.samples.len() as u64 * 1_000 / u64::from(ready.rate);
         let observer = ready.agent.zip(lock(&inner.on_caption).clone());
-        let played = sink.play(&ready.samples, ready.rate, ready.line.volume, &|| {
-            if let Some(((generation, kind), callback)) = &observer {
-                callback(
-                    Caption::Playing { text: &ready.line.text, duration_ms, kind: *kind },
-                    *generation,
-                );
-            }
-        });
-        if let Some(((generation, _), callback)) = observer {
-            callback(Caption::Finished { played: played.is_ok() }, generation);
-        }
+        let caption_started = AtomicBool::new(false);
+        let played = sink.play_cancellable(
+            &ready.samples,
+            ready.rate,
+            ready.line.volume,
+            &|| {
+                if is_cancelled() {
+                    return;
+                }
+                caption_started.store(true, Ordering::SeqCst);
+                if let Some(((generation, kind), callback)) = &observer {
+                    callback(
+                        Caption::Playing { text: &ready.line.text, duration_ms, kind: *kind },
+                        *generation,
+                    );
+                }
+            },
+            &is_cancelled,
+        );
+        let was_cancelled = matches!(played, Ok(PlayOutcome::Cancelled)) || is_cancelled();
         match played {
-            Ok(()) => {
+            Ok(PlayOutcome::Completed) if !was_cancelled => {
+                if let Some(((generation, _), callback)) = observer {
+                    callback(Caption::Finished { played: true }, generation);
+                }
                 let callback = lock(&inner.on_played).clone();
                 if let (Some((generation, _)), Some(callback)) = (ready.agent, callback) {
                     callback(ready.line, duration_ms, generation);
                 }
             }
-            Err(_) => eprintln!("[mini] talk back: a line was not spoken"),
+            Ok(PlayOutcome::Cancelled) | Ok(PlayOutcome::Completed) => {
+                // Cancelled before opening or mid-playback: never fire completion
+                // (`on_played`). Only emit `Caption::Finished { played: false }` if
+                // `Caption::Playing` was already shown so the bar dismisses cleanly.
+                if caption_started.load(Ordering::SeqCst) {
+                    if let Some(((generation, _), callback)) = observer {
+                        callback(Caption::Finished { played: false }, generation);
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some(((generation, _), callback)) = observer {
+                    callback(Caption::Finished { played: false }, generation);
+                }
+                eprintln!("[mini] talk back: a line was not spoken");
+            }
         }
     }
 }
@@ -696,62 +766,119 @@ pub(crate) fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// Generation counter bumped by [`CpalSink::cancel`] to silence active output immediately.
-static CPAL_STOP_GEN: AtomicU64 = AtomicU64::new(0);
+static AUDIO_STOP_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// The default output device through cpal (WASAPI, CoreAudio, ALSA),
-/// forked from Lite's cue player. The stream is built, played and dropped on
-/// the calling thread (`cpal::Stream` is not `Send` on Windows).
+/// The default output device through Automater's first-party native audio engine
+/// (WASAPI on Windows, CoreAudio on macOS, ALSA on Linux).
 pub struct CpalSink;
 
 impl AudioSink for CpalSink {
     fn cancel(&self) {
-        CPAL_STOP_GEN.fetch_add(1, Ordering::SeqCst);
+        AUDIO_STOP_GEN.fetch_add(1, Ordering::SeqCst);
     }
 
     fn play(&self, samples: &[f32], sample_rate: u32, volume: f32, started: &dyn Fn()) -> Result<(), String> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let stop_gen = CPAL_STOP_GEN.load(Ordering::SeqCst);
-        let device = cpal::default_host().default_output_device().ok_or("no output device")?;
-        let config = device.default_output_config().map_err(|error| format!("output config: {error}"))?;
-        let rate = config.sample_rate().0;
-        let channels = usize::from(config.channels().max(1));
-        let volume = volume.clamp(0.0, 1.0);
-        let samples: Arc<Vec<f32>> =
-            Arc::new(resample(samples, sample_rate, rate).into_iter().map(|sample| (sample * volume).clamp(-1.0, 1.0)).collect());
+        self.play_cancellable(samples, sample_rate, volume, started, &|| false)
+            .map(|_| ())
+    }
 
+    fn play_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        volume: f32,
+        started: &dyn Fn(),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PlayOutcome, String> {
+        let stop_gen = AUDIO_STOP_GEN.load(Ordering::SeqCst);
+        if is_cancelled() {
+            return Ok(PlayOutcome::Cancelled);
+        }
+        if sample_rate == 0 {
+            return Err("invalid output sample rate".into());
+        }
         if samples.is_empty() {
             return Err("no output samples".into());
         }
+        let volume = volume.clamp(0.0, 1.0);
+        let source = samples.to_vec();
         let playback = Arc::new(Playback {
-            started: Instant::now(), ends_us: AtomicU64::new(0), failed: AtomicBool::new(false),
+            started: Instant::now(),
+            ends_us: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
         });
-        let stream_config = config.config();
-        let (feed, state) = (Arc::clone(&samples), Arc::clone(&playback));
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => output::<f32>(&device, &stream_config, channels, feed, state, |value| value),
-            cpal::SampleFormat::I16 => {
-                output::<i16>(&device, &stream_config, channels, feed, state, |value| (value * 32_767.0) as i16)
-            }
-            cpal::SampleFormat::U16 => {
-                output::<u16>(&device, &stream_config, channels, feed, state, |value| (value * 32_767.0 + 32_768.0) as u16)
-            }
-            other => Err(format!("unsupported output format {other:?}")),
-        }?;
-        stream.play().map_err(|error| format!("output start: {error}"))?;
+        let cb_state = Arc::clone(&playback);
+        let err_state = Arc::clone(&playback);
+        // Re-check generation-based cancellation immediately before opening the OS device.
+        if is_cancelled() || AUDIO_STOP_GEN.load(Ordering::SeqCst) != stop_gen {
+            return Ok(PlayOutcome::Cancelled);
+        }
+        let (mut stream, _cfg) = open_output_stream_with_config(
+            None,
+            true,
+            Some(sample_rate),
+            Some(1),
+            move |cfg| {
+                let rate = cfg.sample_rate.max(1);
+                let channels = usize::from(cfg.channels.max(1));
+                let prepared: Vec<f32> = resample(&source, sample_rate, rate)
+                    .into_iter()
+                    .map(|sample| {
+                        let scaled = sample * volume;
+                        if scaled.is_finite() {
+                            scaled.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                if prepared.is_empty() {
+                    cb_state.ends_us.store(1, Ordering::Release);
+                }
+                let mut cursor = 0usize;
+                move |data: &mut [f32]| {
+                    let before = cursor;
+                    for frame in data.chunks_mut(channels) {
+                        let value = prepared.get(cursor).copied().unwrap_or(0.0);
+                        frame.fill(value);
+                        cursor += usize::from(cursor < prepared.len());
+                    }
+                    if before < prepared.len() && cursor == prepared.len() {
+                        // Cover typical shared-mode OS buffer tail (WASAPI / CoreAudio / ALSA).
+                        let lead = Duration::from_millis(120);
+                        let audio = Duration::from_secs_f64((cursor - before) as f64 / f64::from(rate));
+                        let end = cb_state.started.elapsed() + lead + audio;
+                        let end_us = end.as_micros().min(u128::from(u64::MAX)) as u64;
+                        cb_state.ends_us.store(end_us.max(1), Ordering::Release);
+                    }
+                }
+            },
+            move |_| err_state.failed.store(true, Ordering::Release),
+        )
+        .map_err(|error| format!("output stream: {error}"))?;
+
+        if is_cancelled() || AUDIO_STOP_GEN.load(Ordering::SeqCst) != stop_gen {
+            stream.stop();
+            return Ok(PlayOutcome::Cancelled);
+        }
         started();
-        let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.max(1)));
-        let deadline = Instant::now() + length + Duration::from_secs(2);
-        while !playback.failed.load(Ordering::Relaxed) && Instant::now() < deadline {
-            if CPAL_STOP_GEN.load(Ordering::SeqCst) != stop_gen {
-                return Ok(());
+        let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(sample_rate.max(1)));
+        let deadline = Instant::now() + length + Duration::from_secs(3);
+        let result = loop {
+            if is_cancelled() || AUDIO_STOP_GEN.load(Ordering::SeqCst) != stop_gen {
+                break Ok(PlayOutcome::Cancelled);
+            }
+            if playback.failed.load(Ordering::Acquire) || Instant::now() >= deadline {
+                break Err("output did not finish".into());
             }
             let ends_us = playback.ends_us.load(Ordering::Acquire);
             if ends_us > 0 && playback.started.elapsed() >= Duration::from_micros(ends_us) {
-                return Ok(());
+                break Ok(PlayOutcome::Completed);
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Err("output did not finish".into())
+            thread::sleep(Duration::from_millis(8));
+        };
+        stream.stop();
+        result
     }
 }
 
@@ -761,46 +888,6 @@ struct Playback {
     /// Zero until the callback that sends the final sample.
     ends_us: AtomicU64,
     failed: AtomicBool,
-}
-
-fn output<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    channels: usize,
-    samples: Arc<Vec<f32>>,
-    playback: Arc<Playback>,
-    convert: fn(f32) -> T,
-) -> Result<cpal::Stream, String>
-where
-    T: cpal::SizedSample + Send + 'static,
-{
-    use cpal::traits::DeviceTrait;
-    let rate = config.sample_rate.0;
-    let error_state = Arc::clone(&playback);
-    let mut cursor = 0;
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                let before = cursor;
-                for frame in data.chunks_mut(channels) {
-                    let value = convert(samples.get(cursor).copied().unwrap_or(0.0));
-                    frame.fill(value);
-                    cursor += usize::from(cursor < samples.len());
-                }
-                if before < samples.len() && cursor == samples.len() {
-                    let timestamp = info.timestamp();
-                    let lead = timestamp.playback.duration_since(&timestamp.callback)
-                        .unwrap_or(Duration::from_millis(80));
-                    let audio = Duration::from_secs_f64((cursor - before) as f64 / f64::from(rate));
-                    let end = playback.started.elapsed() + lead + audio;
-                    playback.ends_us.store(end.as_micros() as u64, Ordering::Release);
-                }
-            },
-            move |_| error_state.failed.store(true, Ordering::Relaxed),
-            None,
-        )
-        .map_err(|error| format!("output stream: {error}"))
 }
 
 #[cfg(test)]
@@ -1214,5 +1301,286 @@ pub(crate) mod tests {
             no_sink_speech.play_alert_cue(cue);
         }
         thread::sleep(Duration::from_millis(60));
+    }
+
+    struct CancelingSink {
+        started: AtomicBool,
+        cancelled: AtomicBool,
+        finished: AtomicBool,
+        play_calls: AtomicUsize,
+    }
+
+    impl CancelingSink {
+        fn new() -> Self {
+            Self {
+                started: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                play_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl AudioSink for CancelingSink {
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+
+        fn play(
+            &self,
+            _samples: &[f32],
+            _sample_rate: u32,
+            _volume: f32,
+            started: &dyn Fn(),
+        ) -> Result<(), String> {
+            self.play_calls.fetch_add(1, Ordering::SeqCst);
+            started();
+            self.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dropping_speech_cancels_in_flight_playback_and_stops_queued_lines() {
+        let scratch = Scratch::new("speech-drop-cancel");
+        let log = scratch.0.join("engine.jsonl");
+        let engine = Arc::new(fake_engine(
+            &[("FAKE_VOICE_LOG", log.to_str().expect("utf-8"))],
+            IDLE_STOP,
+            REPLY_TIMEOUT,
+        ));
+        let sink = Arc::new(CancelingSink::new());
+        let busy = Arc::new(AtomicBool::new(false));
+        let speech = Speech::start(engine, Arc::clone(&sink) as Arc<dyn AudioSink>, busy);
+
+        speech.say(line("first", 1.0));
+        speech.say(line("second", 1.0));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "first line never started playing");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let dropped_at = Instant::now();
+        drop(speech);
+        assert!(
+            sink.cancelled.load(Ordering::SeqCst),
+            "Speech::drop must cancel active audio playback immediately"
+        );
+
+        let finish_deadline = Instant::now() + Duration::from_secs(2);
+        while !sink.finished.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < finish_deadline,
+                "in-flight playback did not unblock after Speech::drop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            dropped_at.elapsed() < Duration::from_secs(1),
+            "cancelled playback should finish promptly, took {:?}",
+            dropped_at.elapsed()
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            sink.play_calls.load(Ordering::SeqCst),
+            1,
+            "queued lines must never play after Speech::drop"
+        );
+    }
+
+    struct PreOpenRaceSink {
+        entered: AtomicBool,
+        proceed: AtomicBool,
+        exited: AtomicBool,
+        device_opened: AtomicUsize,
+    }
+
+    impl PreOpenRaceSink {
+        fn new() -> Self {
+            Self {
+                entered: AtomicBool::new(false),
+                proceed: AtomicBool::new(false),
+                exited: AtomicBool::new(false),
+                device_opened: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl AudioSink for PreOpenRaceSink {
+        fn play(
+            &self,
+            _samples: &[f32],
+            _sample_rate: u32,
+            _volume: f32,
+            started: &dyn Fn(),
+        ) -> Result<(), String> {
+            self.device_opened.fetch_add(1, Ordering::SeqCst);
+            started();
+            Ok(())
+        }
+
+        fn play_cancellable(
+            &self,
+            _samples: &[f32],
+            _sample_rate: u32,
+            _volume: f32,
+            started: &dyn Fn(),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<PlayOutcome, String> {
+            // Simulate the narrow race window after worker dequeue and BEFORE opening
+            // the audio output device.
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.proceed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if is_cancelled() {
+                self.exited.store(true, Ordering::SeqCst);
+                return Ok(PlayOutcome::Cancelled);
+            }
+            self.device_opened.fetch_add(1, Ordering::SeqCst);
+            started();
+            self.exited.store(true, Ordering::SeqCst);
+            Ok(PlayOutcome::Completed)
+        }
+    }
+
+    #[test]
+    fn pre_open_cancellation_skips_device_open_and_completion_callbacks() {
+        // Direct CpalSink pre-open cancellation must return Cancelled without touching audio hardware.
+        let started_flag = AtomicBool::new(false);
+        let outcome = CpalSink.play_cancellable(
+            &[0.25; 240],
+            24_000,
+            1.0,
+            &|| started_flag.store(true, Ordering::SeqCst),
+            &|| true,
+        );
+        assert_eq!(outcome, Ok(PlayOutcome::Cancelled));
+        assert!(!started_flag.load(Ordering::SeqCst));
+
+        // Full pipeline test: clear() arrives after worker dequeue, right before device open.
+        let scratch = Scratch::new("speech-pre-open-cancel");
+        let log = scratch.0.join("engine.jsonl");
+        let engine = Arc::new(fake_engine(
+            &[("FAKE_VOICE_LOG", log.to_str().expect("utf-8"))],
+            IDLE_STOP,
+            REPLY_TIMEOUT,
+        ));
+        let sink = Arc::new(PreOpenRaceSink::new());
+        let busy = Arc::new(AtomicBool::new(false));
+        let speech = Speech::start(engine, Arc::clone(&sink) as Arc<dyn AudioSink>, busy);
+
+        let captions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captions_cb = Arc::clone(&captions);
+        speech.on_caption(Arc::new(move |event, _| {
+            let label = match event {
+                Caption::Playing { .. } => "playing",
+                Caption::Finished { played: true } => "finished:played",
+                Caption::Finished { played: false } => "finished:cancelled",
+            };
+            lock(&captions_cb).push(label.to_string());
+        }));
+        let completed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let completed_cb = Arc::clone(&completed);
+        speech.on_played(Arc::new(move |line, _, _| {
+            lock(&completed_cb).push(line.text);
+        }));
+
+        speech.say_agent(line("do not play", 1.0), 7, NoticeKind::Message);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "playback thread never reached pre-open window");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Cancel right in the pre-open race window, then let the worker proceed.
+        speech.clear();
+        sink.proceed.store(true, Ordering::SeqCst);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.exited.load(Ordering::SeqCst) || speech.is_speaking() {
+            assert!(Instant::now() < deadline, "playback thread did not exit after pre-open cancel");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            sink.device_opened.load(Ordering::SeqCst),
+            0,
+            "pre-open cancellation must never open the audio output device"
+        );
+        assert!(
+            lock(&captions).is_empty(),
+            "pre-open cancellation must not emit caption events, got {:?}",
+            *lock(&captions)
+        );
+        assert!(
+            lock(&completed).is_empty(),
+            "pre-open cancellation must never invoke on_played completion callback"
+        );
+    }
+
+    #[test]
+    fn mid_playback_cancellation_suppresses_on_played_and_marks_caption_not_played() {
+        let scratch = Scratch::new("speech-mid-cancel");
+        let log = scratch.0.join("engine.jsonl");
+        let engine = Arc::new(fake_engine(
+            &[("FAKE_VOICE_LOG", log.to_str().expect("utf-8"))],
+            IDLE_STOP,
+            REPLY_TIMEOUT,
+        ));
+        let sink = Arc::new(CancelingSink::new());
+        let busy = Arc::new(AtomicBool::new(false));
+        let speech = Speech::start(engine, Arc::clone(&sink) as Arc<dyn AudioSink>, busy);
+
+        let captions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captions_cb = Arc::clone(&captions);
+        speech.on_caption(Arc::new(move |event, _| {
+            let label = match event {
+                Caption::Playing { .. } => "playing",
+                Caption::Finished { played: true } => "finished:played",
+                Caption::Finished { played: false } => "finished:cancelled",
+            };
+            lock(&captions_cb).push(label.to_string());
+        }));
+        let completed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let completed_cb = Arc::clone(&completed);
+        speech.on_played(Arc::new(move |line, _, _| {
+            lock(&completed_cb).push(line.text);
+        }));
+
+        speech.say_agent(line("interrupt me", 1.0), 9, NoticeKind::Message);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "line never started playing");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        speech.clear();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.finished.load(Ordering::SeqCst) || speech.is_speaking() {
+            assert!(Instant::now() < deadline, "cancelled playback did not unwind");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            lock(&captions).as_slice(),
+            ["playing", "finished:cancelled"],
+            "mid-playback cancel must dismiss caption with played: false"
+        );
+        assert!(
+            lock(&completed).is_empty(),
+            "cancelled playback must never invoke on_played completion callback"
+        );
     }
 }

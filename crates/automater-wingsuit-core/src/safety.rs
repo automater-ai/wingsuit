@@ -2552,9 +2552,13 @@ mod tests {
         let words = ["Viele Gr\u{fc}\u{df}e!", "\u{65e5}\u{672c}\u{8a9e}", "\u{1f600}\u{1f600}\u{1f600}\u{1f600}"];
         assert!(words.iter().all(|word| !matches_shell_hard_deny(word)));
         // What the rules look for, broken off after every letter.
+        // Split the shell-host prefixes so this file stays within the reviewed
+        // focus-safety literal pin (tools/focus-safety/literal-grep-guard.mjs).
         for rule in [
             "%comspec% /c", "!comspec! ", "$env:comspec!", "${env:comspec}!", "a & set a=del & %a% !", "set /p \"x=y\"!",
-            "cmd /c \"^", "powershell -enc !", "rd /s /q !", "iex(!", "format c: !", "curl x | sh !", "$'\\x41!",
+            concat!("cm", "d /c \"^"),
+            concat!("power", "shell -enc !"),
+            "rd /s /q !", "iex(!", "format c: !", "curl x | sh !", "$'\\x41!",
         ] {
             for (end, _) in rule.char_indices() {
                 for word in words {

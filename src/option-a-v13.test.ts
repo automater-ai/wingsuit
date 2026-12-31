@@ -86,12 +86,12 @@ function v13View(overrides: Partial<View> = {}, stateOverrides: Partial<MiniStat
 }
 
 describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Drawer', () => {
-  it('defaults to ambient-dock (V18 Telescoping) at 408×48 and lists V18 #1 + V17 Accordion #2 in Settings', () => {
-    expect(BAR_STANDARD_SIZE).toEqual({ width: 444, height: 54 });
+  it('defaults to ambient-dock (V18 Telescoping) at 444×52 (Balanced) and lists V18 #1 + V17 Accordion #2 in Settings', () => {
+    expect(BAR_STANDARD_SIZE).toEqual({ width: 444, height: 52 });
 
     const unsetLayout = v13View({}, { settings: { ...BOARDS.StripV13.state.settings, barLayout: undefined } });
     expect(resolveBarLayout(unsetLayout)).toBe('ambient-dock');
-    expect(computeBarSize(unsetLayout)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(unsetLayout)).toEqual({ width: 444, height: 52 });
 
     const html = renderApp(unsetLayout);
     expect(html).toContain('data-bar-layout="ambient-dock"');
@@ -100,7 +100,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     // Accordion Pill (V17) renders the same V13 shell with 4-pillar accordion nav
     const accView = v13View({}, { settings: { ...BOARDS.StripV13.state.settings, barLayout: 'accordion-pill' } });
     expect(resolveBarLayout(accView)).toBe('accordion-pill');
-    expect(computeBarSize(accView)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(accView)).toEqual({ width: 444, height: 52 });
     const accHtml = renderApp(accView);
     expect(accHtml).toContain('data-bar-layout="accordion-pill"');
     expect(accHtml).toContain('class="v13-tp-wrap is-accordion is-idle"');
@@ -132,7 +132,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     const infoHtml = renderApp(v13View());
     expect(infoHtml).toContain('class="v13-brand is-hero-a" data-render-key="v13-brand" data-action="v13-mode-cycle"');
     expect(infoHtml).not.toMatch(/<button[^>]+v13-brand[^>]+data-tauri-drag-region/);
-    expect(infoHtml).toContain('class="v13-hero-a-glyph" style="background:var(--v13-logo-info, #2eb896);"');
+    expect(infoHtml).toContain('class="v13-hero-a-glyph" style="background:var(--v13-logo-info, #165eb3);"');
     expect(infoHtml).not.toContain('v13-hero-ring');
     expect(infoHtml).not.toContain('hd-hero-mark-stack');
 
@@ -1010,7 +1010,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     expect(isSuperAdminDevVisible(normalUser)).toBe(false);
     expect(superAdminDevDockHeight(normalUser)).toBe(0);
     expect(renderApp(normalUser)).not.toContain('v13-dev-dock');
-    expect(computeBarSize(normalUser).height).toBe(54);
+    expect(computeBarSize(normalUser).height).toBe(52);
 
     const regularAdmin = v13View({}, {
       official: true,
@@ -1054,7 +1054,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     });
     expect(isSuperAdminDevVisible(superIdle)).toBe(true);
     expect(superAdminDevDockHeight(superIdle)).toBe(35);
-    expect(computeBarSize(superIdle).height).toBe(54 + 35);
+    expect(computeBarSize(superIdle).height).toBe(52 + 35);
     const superIdleHtml = renderApp(superIdle);
     expect(superIdleHtml).toContain('data-render-key="v13-dev-dock"');
     expect(superIdleHtml).toContain('api.automater.ai');
@@ -1064,7 +1064,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     // Expanded telemetry drawer adds 188px total dock height including 7px floating separation gap (356px with deep hosted traces)
     const superOpen = v13View({ v13DevExpanded: true }, superIdle.state);
     expect(superAdminDevDockHeight(superOpen)).toBe(188);
-    expect(computeBarSize(superOpen).height).toBe(54 + 188);
+    expect(computeBarSize(superOpen).height).toBe(52 + 188);
     const superOpenHtml = renderApp(superOpen);
     expect(superOpenHtml).toContain('data-render-key="v13-dev-detail"');
     for (const label of ['STATE', 'BRAIN', 'API URL', 'LIVE', 'LOCAL', 'CORE', 'ROUTER']) {
@@ -1289,20 +1289,20 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
   });
 
   it('supports minimized Control Ask input, minimized Monitor ring/status rotation, inline drawer Settings, Super Admin Dev gate, and Two Editions', () => {
-    // 1. Minimized Control shows inline Ask Control input at 408x48 without expanding
+    // 1. Minimized Control shows inline Ask Control input at 444x52 without expanding
     const minCtrl = v13View({ barMode: 'wingsuit-input', v13DrawerTab: 'control', hdExpanded: false });
-    expect(computeBarSize(minCtrl)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(minCtrl)).toEqual({ width: 444, height: 52 });
     const minCtrlHtml = renderApp(minCtrl);
     expect(minCtrlHtml).toContain('id="bar-ws-input"');
     expect(minCtrlHtml).toContain('placeholder="Ask Control to do something…"');
     expect(minCtrlHtml).not.toContain('data-render-key="v13-drawer"');
 
-    // 2. Minimized Monitor stays collapsed at 444x54 and toggles between Usage Rings & Status
+    // 2. Minimized Monitor stays collapsed at 444x52 and toggles between Usage Rings & Status
     const minMonRings = v13View(
       { barMode: 'ticker', v13AlertsOpen: true, hdExpanded: false, v13MonitorSlide: 0 },
       { usage: SAMPLE_V13_USAGE },
     );
-    expect(computeBarSize(minMonRings)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(minMonRings)).toEqual({ width: 444, height: 52 });
     const minMonRingsHtml = renderApp(minMonRings);
     expect(minMonRingsHtml).toContain('class="v13-rings-cluster"');
     expect(minMonRingsHtml).toContain('data-action="v13-ambient-next"');
@@ -1312,7 +1312,7 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
       { barMode: 'ticker', v13AlertsOpen: true, hdExpanded: false, v13MonitorSlide: 1 },
       { usage: SAMPLE_V13_USAGE },
     );
-    expect(computeBarSize(minMonStatus)).toEqual({ width: 444, height: 54 });
+    expect(computeBarSize(minMonStatus)).toEqual({ width: 444, height: 52 });
     const minMonStatusHtml = renderApp(minMonStatus);
     expect(minMonStatusHtml).toContain('All clear');
     expect(minMonStatusHtml).not.toContain('data-render-key="v13-drawer"');
@@ -1380,8 +1380,31 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
     expect(css).toContain(":root[data-mini-mode='light'] .v13-lite-ring[data-provider='codex']");
     expect(css).toContain(":root[data-mini-mode='light'] .v13-lite-ring[data-provider='grok']");
 
-    // Inline Settings exposes Satin as default palette + 4 choices
-    const setGenHtml = renderApp(v13View({ hdExpanded: true, v13SettingsOpen: true, v13SettingsTab: 'general' }));
+    // Inline Settings exposes Navy as default palette + Balanced spacing + Normal text + Subtle corners + Soft Wash + Small icons + Chimes ON + Start with Windows ON
+    const setGenHtml = renderApp(v13View(
+      { hdExpanded: true, v13SettingsOpen: true, v13SettingsTab: 'general' },
+      {
+        platform: 'windows',
+        settings: {
+          ...v13View().state.settings,
+          colorStyle: undefined,
+          density: undefined,
+          fontSize: undefined,
+          cornerStyle: undefined,
+          subnavStyle: undefined,
+          idlePillStyle: undefined,
+        },
+      },
+    ));
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-theme" data-value="dark"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-color-style" data-value="deep-navy"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-density" data-value="balanced"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-font-size" data-value="medium"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-corner-style" data-value="subtle"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-subnav-style" data-value="soft-wash"');
+    expect(setGenHtml).toContain('aria-pressed="true" data-action="set-idle-pill-style" data-value="small-icons"');
+    expect(setGenHtml).toContain('aria-checked="true" aria-label="Audio chimes"');
+    expect(setGenHtml).toContain('aria-checked="true" aria-label="Start with Windows"');
     expect(setGenHtml).toContain('data-action="set-color-style" data-value="satin-mist"');
     expect(setGenHtml).toContain('data-action="set-color-style" data-value="matte-charcoal"');
     expect(setGenHtml).toContain('data-action="set-color-style" data-value="lite-blue"');
@@ -1913,5 +1936,101 @@ describe('Option A v13 + V13.1 — Ambient Dock Floating Bar & Unified 4-Tab Dra
       expect(none).not.toContain('wingsuit-choose-app');
       expect(stage(oneApp, { v13ControlPreviewError: 'wingsuit_app_target_unavailable' })).toContain('That app is closed or hidden.');
     });
+  });
+
+  it('wraps Q&A prompt and choices in .v13-qa-scroll while pinning .v13-qa-foot and exposes multi-AI switcher across Claude, Codex, and Antigravity', () => {
+    const multiDots = [
+      {
+        sessionId: 'claude:vm-checkpoints',
+        provider: 'claude',
+        title: 'Mobile app wireless debugging',
+        state: 'waiting' as const,
+        promptKind: 'question' as const,
+        prompt: "Lite 0.1.66's Windows test can't start: Hyper-V has 50 checkpoints.",
+        questions: [{
+          id: 'vm',
+          header: 'TEST VM',
+          question: "Lite 0.1.66's Windows test can't start: the test VM already has Hyper-V's maximum of 50 checkpoints, and a release needs 2 free slots. Which old checkpoints may I permanently delete?",
+          multiSelect: false,
+          options: [
+            { label: 'Delete these 3', description: 'Frees about 44 GB on F: and leaves one spare slot.', recommended: true },
+            { label: 'Delete 6', description: 'Frees about 78 GB and leaves room for the next release or two.', recommended: false },
+            { label: 'Delete none', description: 'Nothing is deleted.', recommended: false },
+          ],
+        }],
+        updatedAtMs: FIXTURE_NOW - 2_000,
+      },
+      {
+        sessionId: 'codex:mkt-release',
+        provider: 'codex',
+        title: 'Marketing video deployment',
+        state: 'waiting' as const,
+        promptKind: 'question' as const,
+        prompt: 'Approve a one-time marketing cadence override?',
+        questions: [{
+          id: 'mkt',
+          header: 'CADENCE',
+          question: 'Approve a one-time marketing cadence override to deploy B with the video?',
+          multiSelect: false,
+          options: [
+            { label: 'Approve this marketing release now', recommended: true },
+            { label: 'Hold until 5 commits', recommended: false },
+          ],
+        }],
+        updatedAtMs: FIXTURE_NOW - 4_000,
+      },
+      {
+        sessionId: 'antigravity:5b0dd5e2',
+        provider: 'antigravity',
+        title: 'Telemetry cleanup plan',
+        state: 'waiting' as const,
+        promptKind: 'question' as const,
+        prompt: 'How should the Telemetry page handle internal surfaces?',
+        questions: [{
+          id: 'tel',
+          header: 'TELEMETRY',
+          question: 'How should the Telemetry page handle internal/test-only surfaces?',
+          multiSelect: false,
+          options: [
+            { label: 'Remove Internal testing card', recommended: true },
+            { label: 'Keep fallback panels', recommended: false },
+          ],
+        }],
+        updatedAtMs: FIXTURE_NOW - 6_000,
+      },
+    ];
+
+    const qaCardHtml = renderApp(v13View(
+      { v13ContextCard: { kind: 'alert', sessionId: 'claude:vm-checkpoints' } },
+      {
+        settings: { ...v13View().state.settings, density: 'airy', fontSize: 'large' },
+        wingsuit: { ...SAMPLE_V13_WINGSUIT, attentionAgents: 3, bossDots: multiDots },
+      },
+    ));
+
+    // Scrollable Q&A body wraps prompt + options, while footer (`Skip` + `Send Answer`) is pinned outside `.v13-qa-scroll`.
+    const scrollStart = qaCardHtml.indexOf('class="v13-qa-scroll"');
+    const footStart = qaCardHtml.indexOf('class="v13-card-foot v13-qa-foot"');
+    expect(scrollStart).toBeGreaterThan(0);
+    expect(footStart).toBeGreaterThan(scrollStart);
+    expect(qaCardHtml).toContain('data-action="v13-qa-skip"');
+    expect(qaCardHtml).toContain('>Send Answer</button>');
+
+    // Multi-AI header switcher allows flipping directly between Claude (1/3), Codex (2/3), and Antigravity (3/3).
+    expect(qaCardHtml).toContain('class="v13-alert-switcher"');
+    expect(qaCardHtml).toContain('data-action="v13-alert-prev"');
+    expect(qaCardHtml).toContain('data-action="v13-alert-next"');
+    expect(qaCardHtml).toContain('>1/3</span>');
+
+    // Monitor -> All lists all 3 waiting AIs (Claude, Codex, Antigravity) under Actionable Now.
+    const monitorAllHtml = renderApp(v13View(
+      { hdExpanded: true, v13DrawerTab: 'alerts', v13AlertsFilter: 'all' },
+      { wingsuit: { ...SAMPLE_V13_WINGSUIT, attentionAgents: 3, bossDots: multiDots } },
+    ));
+    expect(monitorAllHtml).toContain('Mobile app wireless debugging');
+    expect(monitorAllHtml).toContain('Marketing video deployment');
+    expect(monitorAllHtml).toContain('Telemetry cleanup plan');
+    expect(monitorAllHtml).toContain('Codex · Approve a one-time marketing cadence override?');
+    expect(monitorAllHtml).toContain('Antigravity · How should the Telemetry page handle internal surfaces?');
   });
 });

@@ -615,7 +615,7 @@ export function renderV13LeftSlot(view: View, surface: ResolvedBarSurface): stri
     return `<button type="button" class="v13-brand is-amber is-speaker" data-render-key="v13-brand" data-action="v13-talkback-stop" title="Click to silence spoken alert" aria-label="Silence spoken alert">${V13_ICONS.speakerLg}</button>${pillHtml}`;
   }
 
-  let aColor = 'var(--v13-logo-info, #2eb896)';
+  let aColor = 'var(--v13-logo-info, #165eb3)';
   let toneCls = '';
   let aria = 'Cycle Mini mode';
 
@@ -625,7 +625,7 @@ export function renderV13LeftSlot(view: View, surface: ResolvedBarSurface): stri
       toneCls = ' is-amber-a';
       aria = 'Developer Settings open';
     } else {
-      aColor = 'var(--v13-logo-info, #2eb896)';
+      aColor = 'var(--v13-logo-info, #165eb3)';
       toneCls = '';
       aria = 'Settings open';
     }
@@ -1323,15 +1323,16 @@ function renderAskBody(view: View, dot: WingsuitAgentDot, ask: WingsuitAsk, inMo
   const notice = replyNoticeFor(view, dot);
   const said = busy ? 'Sending your answer…' : notice?.text ?? '';
   const actions = askButtons(ask, 'v13-ghost-pill', 'v13-gold-solid', busy);
-  return `${renderAskText(ask, dot)}
+  const bodyContent = `${renderAskText(ask, dot)}
     <input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(dot.sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Or tell ${ai} what to do instead…" aria-label="Tell ${ai} what to do instead" data-session="${escapeHtml(dot.sessionId)}" data-ask="${escapeHtml(ask.askId)}" value="${escapeHtml(replyDraft(view, dot.sessionId))}" />
-    ${said ? `<div class="v13-qa-notice${busy ? ' is-busy' : ''}" role="status" aria-live="polite">${escapeHtml(said)}</div>` : ''}
-    ${inMonitorActions
-      ? `<div class="v13-foot-actions is-end">${actions}</div>`
-      : `<div class="v13-card-foot">
-          <button type="button" class="v13-lite-link" data-action="v13-open-alerts-hub">Open Monitor →</button>
-          <div class="v13-foot-actions">${actions}</div>
-        </div>`}`;
+    ${said ? `<div class="v13-qa-notice${busy ? ' is-busy' : ''}" role="status" aria-live="polite">${escapeHtml(said)}</div>` : ''}`;
+  return inMonitorActions
+    ? `${bodyContent}<div class="v13-foot-actions is-end">${actions}</div>`
+    : `<div class="v13-card-scroll">${bodyContent}</div>
+      <div class="v13-card-foot">
+        <button type="button" class="v13-lite-link" data-action="v13-open-alerts-hub">Open Monitor →</button>
+        <div class="v13-foot-actions">${actions}</div>
+      </div>`;
 }
 
 /** Splits an option `preview` string into a clean summary header line + preserved ASCII/layout body. */
@@ -1386,16 +1387,20 @@ function renderQuestionCardBody(view: View, dot: WingsuitAgentDot, inMonitorActi
     const noticeHtml = noticeText
       ? `<div class="v13-qa-notice${isBusy ? ' is-busy' : ''}" role="status" aria-live="polite">${escapeHtml(noticeText)}</div>`
       : '';
-    return `<div class="v13-qa-prompt">${escapeHtml(dot.prompt || 'Waiting for your answer')}</div>
-      <input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(dot.sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Answer ${escapeHtml(provName)}…" aria-label="Answer ${escapeHtml(provName)}" data-session="${escapeHtml(dot.sessionId)}" value="${escapeHtml(replyDraft(view, dot.sessionId))}" />
-      ${noticeHtml}
-      <div class="v13-card-foot">
+    return `<div class="v13-qa-wrap" data-render-key="v13-qa-wrap-${escapeHtml(dot.sessionId)}-free">
+      <div class="v13-qa-scroll">
+        <div class="v13-qa-prompt">${escapeHtml(dot.prompt || 'Waiting for your answer')}</div>
+        <input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(dot.sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Answer ${escapeHtml(provName)}…" aria-label="Answer ${escapeHtml(provName)}" data-session="${escapeHtml(dot.sessionId)}" value="${escapeHtml(replyDraft(view, dot.sessionId))}" />
+        ${noticeHtml}
+      </div>
+      <div class="${inMonitorActions ? 'v13-qa-foot is-inline' : 'v13-card-foot v13-qa-foot'}">
         ${inMonitorActions ? '<span></span>' : '<button type="button" class="v13-lite-link" data-action="v13-open-alerts-hub">Open Monitor →</button>'}
         <div class="v13-foot-actions">
           <button type="button" class="v13-ghost-pill" data-action="v13-qa-skip" data-session="${escapeHtml(dot.sessionId)}"${isBusy ? ' disabled' : ''}>Skip</button>
           <button type="button" class="v13-gold-solid" data-action="v13-qa-submit" data-session="${escapeHtml(dot.sessionId)}"${isBusy ? ' disabled' : ''}>${isBusy ? 'Sending…' : 'Send Answer'}</button>
         </div>
-      </div>`;
+      </div>
+    </div>`;
   }
 
   const idx = Math.max(0, Math.min(view.v13QaIndex ?? 0, total - 1));
@@ -1489,11 +1494,13 @@ function renderQuestionCardBody(view: View, dot: WingsuitAgentDot, inMonitorActi
   const primaryDisabled = isBusy || (!needsMore && answeredCount === 0);
 
   return `<div class="v13-qa-wrap${hasPreview ? ' is-split' : ''}" data-render-key="v13-qa-wrap-${escapeHtml(dot.sessionId)}-${idx}">
-    ${topicChip}
-    <div class="v13-qa-prompt">${escapeHtml(q.question)}</div>
-    ${choicesBlock}
-    ${askHurry(askOf(view.state.wingsuit, dot.sessionId))}
-    ${noticeHtml}
+    <div class="v13-qa-scroll" data-render-key="v13-qa-scroll-${escapeHtml(dot.sessionId)}-${idx}">
+      ${topicChip}
+      <div class="v13-qa-prompt">${escapeHtml(q.question)}</div>
+      ${choicesBlock}
+      ${askHurry(askOf(view.state.wingsuit, dot.sessionId))}
+      ${noticeHtml}
+    </div>
     <div class="${inMonitorActions ? 'v13-qa-foot is-inline' : 'v13-card-foot v13-qa-foot'}">
       ${pagerHtml}
       <div class="v13-foot-actions">
@@ -1688,7 +1695,7 @@ export function renderV13ContextCard(view: View): string {
         </div>
         <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close provider card">${V13_ICONS.closeBig}</button>
       </div>
-      ${bodyHtml}
+      <div class="v13-card-scroll">${bodyHtml}</div>
       <div class="v13-card-foot">
         <div class="v13-foot-tools">
           <button type="button" class="v13-util-btn" data-action="v13-usage-speeds-refresh">${V13_ICONS.refresh}<span>Refresh usage</span></button>
@@ -1723,6 +1730,14 @@ export function renderV13ContextCard(view: View): string {
     const badge = isQa
       ? `${providerName} · Needs input`
       : `${providerName} · ${queueIdx}/${queueTotal}`;
+    const multiAiSwitcher = !isPendingConfirm && attn.length > 1
+      ? `<span class="v13-alert-switcher" role="group" aria-label="Switch waiting AI (${queueIdx} of ${attn.length})">
+          <button type="button" class="v13-qa-nav is-xs" data-action="v13-alert-prev" title="Previous waiting AI" aria-label="Previous waiting AI">${V13_ICONS.chevL}</button>
+          <span class="v13-qa-count">${queueIdx}/${attn.length}</span>
+          <button type="button" class="v13-qa-nav is-xs" data-action="v13-alert-next" title="Next waiting AI" aria-label="Next waiting AI">${V13_ICONS.chevR}</button>
+        </span>`
+      : '';
+    const headActions = `<div class="v13-card-head-end">${multiAiSwitcher}<button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close ${isQa ? 'question' : 'alert'} card">${V13_ICONS.closeBig}</button></div>`;
     if (isQa && dot) {
       return `<section class="v13-card is-amber is-qa" role="region" aria-label="Answer ${escapeHtml(providerName)} question" data-render-key="v13-ctx-alert">
         <div class="v13-card-head">
@@ -1730,7 +1745,7 @@ export function renderV13ContextCard(view: View): string {
             <span class="v13-dot-a" aria-hidden="true"></span>
             <strong class="v13-card-title" title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
           </div>
-          <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close question card">${V13_ICONS.closeBig}</button>
+          ${headActions}
         </div>
         ${renderQuestionCardBody(view, dot, false)}
       </section>`;
@@ -1743,7 +1758,7 @@ export function renderV13ContextCard(view: View): string {
             <strong class="v13-card-title" title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
             <span class="v13-amber-badge">${escapeHtml(badge)}</span>
           </div>
-          <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close alert card">${V13_ICONS.closeBig}</button>
+          ${headActions}
         </div>
         ${renderAskBody(view, dot, ask, false)}
       </section>`;
@@ -1764,14 +1779,16 @@ export function renderV13ContextCard(view: View): string {
           <strong class="v13-card-title">${escapeHtml(title)}</strong>
           <span class="v13-amber-badge">${escapeHtml(badge)}</span>
         </div>
-        <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close alert card">${V13_ICONS.closeBig}</button>
+        ${headActions}
       </div>
-      <div class="v13-cmd-code">${escapeHtml(cmdText)}<small>${escapeHtml(subline)}</small></div>
-      ${renderAccessibilityOffer(ws)}
-      ${!isPendingConfirm && sessionId
-        ? `<input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Reply to ${escapeHtml(providerName)} instead of approving…" aria-label="Reply to ${escapeHtml(providerName)}" data-session="${escapeHtml(sessionId)}" value="${escapeHtml(replyDraft(view, sessionId))}" />`
-        : ''}
-      ${notice ? `<div class="v13-qa-notice" role="status" aria-live="polite">${escapeHtml(notice.text)}</div>` : ''}
+      <div class="v13-card-scroll">
+        <div class="v13-cmd-code">${escapeHtml(cmdText)}<small>${escapeHtml(subline)}</small></div>
+        ${renderAccessibilityOffer(ws)}
+        ${!isPendingConfirm && sessionId
+          ? `<input id="v13-alert-reply-input" data-render-key="v13-reply:${escapeHtml(sessionId)}" class="v13-reply-input" type="text" autocomplete="off" placeholder="Reply to ${escapeHtml(providerName)} instead of approving…" aria-label="Reply to ${escapeHtml(providerName)}" data-session="${escapeHtml(sessionId)}" value="${escapeHtml(replyDraft(view, sessionId))}" />`
+          : ''}
+        ${notice ? `<div class="v13-qa-notice" role="status" aria-live="polite">${escapeHtml(notice.text)}</div>` : ''}
+      </div>
       <div class="v13-card-foot">
         <button type="button" class="v13-lite-link" data-action="v13-open-alerts-hub">Open Monitor →</button>
         <div class="v13-foot-actions">
@@ -1806,7 +1823,7 @@ export function renderV13ContextCard(view: View): string {
       </div>
       <button type="button" class="v13-big-x" data-action="v13-context-close" title="Close (Esc)" aria-label="Close news feed">${V13_ICONS.closeBig}</button>
     </div>
-    <div class="v13-news-list">${rowsHtml}</div>
+    <div class="v13-card-scroll"><div class="v13-news-list">${rowsHtml}</div></div>
     <div class="v13-card-foot">
       <div class="v13-foot-tools">
         <button type="button" class="v13-util-btn" data-action="v13-news-refresh">${V13_ICONS.refresh}<span>Refresh feed</span></button>
@@ -2659,36 +2676,39 @@ function renderTabAlerts(view: View): string {
   }
 
   // Default: 'all' (Unified Overview: Actionable Now + Top 3 Usage & Speeds + Latest News)
-  const topDot = attnDots[0];
   const activeTotal = ws?.bossDots?.length ?? 0;
-  let actionableHtml = '';
+  const actionableRows: string[] = [];
   if (ws?.pendingConfirm) {
-    actionableHtml = `<div class="v13-fleet-item is-action">
+    actionableRows.push(`<div class="v13-fleet-item is-action">
       <span class="v13-dot-a" aria-hidden="true"></span>
       <div class="v13-fleet-copy"><strong>${escapeHtml(ws.goal || 'Control')}</strong><span>${escapeHtml(ws.pendingConfirm)}</span></div>
       <button type="button" class="v13-ghost-pill is-xs" data-action="wingsuit-reject">Deny</button>
       <button type="button" class="v13-gold-solid is-xs" data-action="wingsuit-confirm">Approve</button>
-    </div>`;
-  } else if (topDot && asksInCard(view, topDot)) {
-    const qCount = topDot.questions?.length ?? 0;
-    actionableHtml = `<div class="v13-fleet-item is-action">
-      <span class="v13-dot-a" aria-hidden="true"></span>
-      <div class="v13-fleet-copy"><strong>${escapeHtml(topDot.title)}</strong><span>${escapeHtml(`${formatDotProviderName(topDot.provider)} · ${topDot.prompt || 'Needs your input'}`)}</span></div>
-      <button type="button" class="v13-gold-solid is-xs" data-action="v13-open-alert-card" data-session="${escapeHtml(topDot.sessionId)}">${qCount > 1 ? `Answer (${qCount})` : 'Answer'}</button>
-    </div>`;
-  } else if (topDot) {
-    actionableHtml = `<div class="v13-fleet-item is-action">
-      <span class="v13-dot-a" aria-hidden="true"></span>
-      <div class="v13-fleet-copy"><strong>${escapeHtml(topDot.title)}</strong><span>${escapeHtml(`${formatDotProviderName(topDot.provider)} · ${topDot.prompt || 'Approval required'}`)}</span></div>
-      <button type="button" class="v13-ghost-pill is-xs" data-action="watchtower-quick-reply" data-session="${escapeHtml(topDot.sessionId)}" data-value="Deny">Deny</button>
-      <button type="button" class="v13-gold-solid is-xs" data-action="watchtower-quick-reply" data-session="${escapeHtml(topDot.sessionId)}" data-value="Approve">Approve</button>
-    </div>`;
-  } else {
-    actionableHtml = `<div class="v13-fleet-item">
-      <span class="v13-dot-g" aria-hidden="true"></span>
-      <div class="v13-fleet-copy"><strong>All clear</strong><span>${activeTotal > 0 ? `${activeTotal} background ${activeTotal === 1 ? 'AI' : 'AIs'} running` : 'No approvals waiting'}</span></div>
-    </div>`;
+    </div>`);
   }
+  for (const d of attnDots.slice(0, 4)) {
+    if (asksInCard(view, d)) {
+      const qCount = d.questions?.length ?? 0;
+      actionableRows.push(`<div class="v13-fleet-item is-action">
+        <span class="v13-dot-a" aria-hidden="true"></span>
+        <div class="v13-fleet-copy"><strong>${escapeHtml(d.title)}</strong><span>${escapeHtml(`${formatDotProviderName(d.provider)} · ${d.prompt || 'Needs your input'}`)}</span></div>
+        <button type="button" class="v13-gold-solid is-xs" data-action="v13-open-alert-card" data-session="${escapeHtml(d.sessionId)}">${qCount > 1 ? `Answer (${qCount})` : 'Answer'}</button>
+      </div>`);
+    } else {
+      actionableRows.push(`<div class="v13-fleet-item is-action">
+        <span class="v13-dot-a" aria-hidden="true"></span>
+        <div class="v13-fleet-copy"><strong>${escapeHtml(d.title)}</strong><span>${escapeHtml(`${formatDotProviderName(d.provider)} · ${d.prompt || 'Approval required'}`)}</span></div>
+        <button type="button" class="v13-ghost-pill is-xs" data-action="watchtower-quick-reply" data-session="${escapeHtml(d.sessionId)}" data-value="Deny">Deny</button>
+        <button type="button" class="v13-gold-solid is-xs" data-action="watchtower-quick-reply" data-session="${escapeHtml(d.sessionId)}" data-value="Approve">Approve</button>
+      </div>`);
+    }
+  }
+  const actionableHtml = actionableRows.length > 0
+    ? (actionableRows.length > 1 ? `<div class="v13-fleet-list">${actionableRows.join('')}</div>` : actionableRows[0])
+    : `<div class="v13-fleet-item">
+        <span class="v13-dot-g" aria-hidden="true"></span>
+        <div class="v13-fleet-copy"><strong>All clear</strong><span>${activeTotal > 0 ? `${activeTotal} background ${activeTotal === 1 ? 'AI' : 'AIs'} running` : 'No approvals waiting'}</span></div>
+      </div>`;
 
   const latestNews = headlines[0];
   const newsBlock = latestNews
@@ -2777,7 +2797,7 @@ export function estimateV13CardHeight(view: View): number {
   if (view.v13SettingsOpen) {
     return estimateV13SettingsHeight(view);
   }
-  const density = view.state.settings.density ?? 'airy';
+  const density = view.state.settings.density ?? 'balanced';
   const densityScale = density === 'compact' ? 0.84 : density === 'balanced' ? 0.94 : 1.09;
   const fontSize = view.state.settings.fontSize ?? 'medium';
   const fontScale = fontSize === 'small' ? 0.96 : fontSize === 'large' ? 1.16 : 1.04;
@@ -2797,9 +2817,13 @@ export function estimateV13CardHeight(view: View): number {
         const idx = Math.max(0, Math.min(view.v13QaIndex ?? 0, dot.questions.length - 1));
         const q = dot.questions[idx];
         const hasPrev = q.options.some((o) => Boolean(o.preview?.trim()));
-        const descExtra = q.options.reduce((acc, o) => acc + (o.description ? 30 : 0), 0);
+        const promptLinesExtra = Math.max(0, Math.ceil((q.question?.length ?? 0) / 46) - 2) * 20;
+        const descExtra = q.options.reduce(
+          (acc, o) => acc + (o.description ? Math.max(24, Math.ceil(o.description.length / 48) * 18) : 0),
+          0,
+        );
         const noticeExtra = (view.v13QaNotice || view.v13QaBusy) ? 38 : 0;
-        base = Math.min(560, Math.max(hasPrev ? 432 : 0, 224 + q.options.length * 46 + descExtra + noticeExtra));
+        base = Math.min(650, Math.max(hasPrev ? 432 : 0, 224 + promptLinesExtra + q.options.length * 46 + descExtra + noticeExtra));
       } else {
         base = (!ws?.pendingConfirm && replyNoticeFor(view, dot) ? 246 + 56 : 246) + askRoom(ws?.pendingConfirm ? undefined : askOf(ws, dot?.sessionId)) + offerRoom(ws);
       }

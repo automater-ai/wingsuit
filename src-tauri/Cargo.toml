@@ -38,21 +38,10 @@ automater-recall-bin = { path = "../crates/automater-recall-bin" }
 automater-std = { path = "../crates/automater-std", features = ["http"] }
 automater-voice-models = { path = "../crates/automater-voice-models" }
 automater-wingsuit-core = { path = "../crates/automater-wingsuit-core" }
-# Microphone capture (WASAPI, CoreAudio, ALSA), at Lite's version.
-cpal = "0.15"
 # Honest usage checks to each picked provider's own host.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
-# Start at login (Settings), at Lite's pin.
-tauri-plugin-autostart = "2.5.1"
-# The folder pickers (Agents: a project; Settings: the models folder), called
-# from Rust only.
-tauri-plugin-dialog = "2"
-# The dictation hotkey, at Lite's pin.
-tauri-plugin-global-shortcut = "2"
-# A second launch shows the running window (no deep links).
-tauri-plugin-single-instance = "2.4.3"
 
 [target.'cfg(windows)'.dependencies]
 # The window in front at a hotkey press (where the take pastes), the quoted

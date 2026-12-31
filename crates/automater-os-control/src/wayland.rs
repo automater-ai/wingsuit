@@ -31,6 +31,7 @@ pub(crate) const HERE: (i32, i32) = (-1, -1);
 /// clients' global geometry. Only a locally reviewed frame can leave the driver.
 pub trait WaylandScreen: Send + Sync {
     fn monitors(&self) -> Option<Vec<WaylandMonitor>>;
+    fn retry_share(&self, _stopped: &dyn Fn() -> bool) -> bool { false }
     fn choose(&self, monitors: &[WaylandMonitor], stopped: &dyn Fn() -> bool) -> Option<usize>;
     fn clear(&self) -> bool;
     fn review(&self, width: u32, height: u32, rgba: Vec<u8>, stopped: &dyn Fn() -> bool) -> Option<Vec<u8>>;
@@ -165,11 +166,19 @@ impl Wayland {
         if new {
             let monitors = self.monitors()?;
             let open = || -> Result<Session> {
-                let mut session = Session::start(&self.interrupt, generation, control)?;
+                let stopped = || self.interrupt.generation() != generation || check().is_err();
+                let mut session = Session::start(&self.interrupt, generation, control, || {
+                    let Some(screen) = self.screen.as_ref() else { return Ok(false) };
+                    if stopped() || !screen.retry_share(&stopped) || stopped() { return Ok(false) }
+                    if self.monitors()? != monitors { bail!(layout::CHANGED) }
+                    // Focus can still belong to the closing GTK dialog.
+                    // picture checks the visible windows and protected fields
+                    // after the picker closes, before opening PipeWire.
+                    Ok(true)
+                })?;
                 check()?;
                 if self.monitors()? != monitors { bail!(layout::CHANGED) }
                 session.select(&monitors, control, || {
-                    let stopped = || self.interrupt.generation() != generation || check().is_err();
                     self.screen.as_ref()?.choose(&monitors, &stopped)
                 })?;
                 Ok(session)
@@ -219,7 +228,7 @@ impl Wayland {
             let generation = input.generation;
             let stopped = || self.interrupt.generation() != generation || check().is_err();
             let (width, height) = (input.session.area.width, input.session.area.height);
-            let Ok(pixels) = capture::take(&mut input.session, &stopped) else {
+            let Ok(pixels) = capture::take(&mut input.session, stopped) else {
                 input.session.ensure_open()?;
                 input.controls_only = true;
                 return Ok(None);

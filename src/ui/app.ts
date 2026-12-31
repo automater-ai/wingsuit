@@ -332,7 +332,7 @@ export type ResolvedBarSurface =
   | { kind: 'alert' }
   | { kind: 'ticker' };
 
-export const BAR_STANDARD_SIZE = { width: 444, height: 54 } as const;
+export const BAR_STANDARD_SIZE = { width: 444, height: 52 } as const;
 /** Windows 11 standard app titlebar height (32px DIP) single-line Minimal Mode. */
 export const BAR_MINIMAL_SIZE = { width: 352, height: 32 } as const;
 export const BAR_MIN_WIDTH = 280;
@@ -345,9 +345,9 @@ export const BAR_POPOVER_MAX_HEIGHT = 740;
 export const HD_CARD_GAP = 12;
 
 export function resolveStandardStripHeight(view: View): number {
-  const density = view.state.settings.density ?? 'airy';
+  const density = view.state.settings.density ?? 'balanced';
   if (density === 'compact') return 48;
-  if (density === 'balanced') return 52;
+  if (density === 'airy') return 54;
   return BAR_STANDARD_SIZE.height;
 }
 
@@ -651,6 +651,16 @@ export function resolveBarSurface(view: View): ResolvedBarSurface {
  *  - Expanded (idle split deck, working Now card, conversation search, or popovers):
  *    width 384, height = stripH + 12 + cardsHeight (clamped cleanly to desktop work height).
  */
+export function computeBarHeightCap(view: View, maxWorkHeight?: number): number {
+  const minimal = isMinimalMode(view);
+  const stripH = minimal ? BAR_MINIMAL_SIZE.height : resolveStandardStripHeight(view);
+  const devExtraH = superAdminDevDockHeight(view);
+  const desiredCap = BAR_POPOVER_MAX_HEIGHT + devExtraH;
+  return maxWorkHeight && maxWorkHeight > stripH
+    ? Math.min(desiredCap, Math.floor(maxWorkHeight))
+    : desiredCap;
+}
+
 export function computeBarSize(
   view: View,
   measuredHeight?: number,
@@ -671,9 +681,7 @@ export function computeBarSize(
       : BAR_STANDARD_SIZE.width;
   const collapsed = { width: collapsedW, height: stripH + devExtraH };
   const cardGap = isV13 ? 0 : HD_CARD_GAP;
-  const workCap = maxWorkHeight && maxWorkHeight > stripH
-    ? Math.min(BAR_POPOVER_MAX_HEIGHT + devExtraH, Math.floor(maxWorkHeight))
-    : BAR_POPOVER_MAX_HEIGHT + devExtraH;
+  const workCap = computeBarHeightCap(view, maxWorkHeight);
 
   const expandedResult = (estimatedCardsH: number, maxCap = workCap): { width: number; height: number } => {
     const estimatedTotal = stripH + cardGap + estimatedCardsH + devExtraH;

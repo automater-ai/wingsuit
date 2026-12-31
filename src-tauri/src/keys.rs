@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use crate::hotkey::Combination;
-use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+use automater_hotkey::{Code, Modifiers, ShortcutState};
 
 /// `KBDLLHOOKSTRUCT.flags`: a synthetic event (`SendInput`), and the
 /// extended-key bit that tells the right Ctrl and Alt from the left.
@@ -449,7 +449,7 @@ pub mod native {
         sync::{mpsc, Mutex, PoisonError},
         thread::{self, JoinHandle},
     };
-    use tauri_plugin_global_shortcut::ShortcutState;
+    use automater_hotkey::ShortcutState;
     use windows::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         System::Threading::GetCurrentThreadId,

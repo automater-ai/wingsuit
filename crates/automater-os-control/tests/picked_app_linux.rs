@@ -5,8 +5,13 @@
 #![cfg(target_os = "linux")]
 
 use automater_os_control::{
-    blackout_rgba_rects, is_all_black_rgba, process_identity, LocalDesktopTarget, NativePlatformDriver, PlatformDriver,
-    RawFrame, APP_OUT_OF_REACH, MINI_IN_THE_WAY,
+    blackout_rgba_rects, is_all_black_rgba, process_identity,
+    x11::{
+        atom, event_mask, ClipOrdering, ConfigureWindow, InputFocus, ShapeKind, ShapeOp, StackMode,
+        WindowAttrs, WindowClass, X11Connection, X11Event, X11Rect, CURRENT_TIME,
+    },
+    LocalDesktopTarget, NativePlatformDriver, PlatformDriver, RawFrame, APP_OUT_OF_REACH,
+    MINI_IN_THE_WAY,
 };
 use automater_std::runtime::block_on;
 use automater_wingsuit_core::{
@@ -22,20 +27,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, SystemTime},
-};
-use x11rb::{
-    connection::Connection,
-    protocol::{
-        composite::ConnectionExt as _,
-        shape::{ConnectionExt as _, SK, SO},
-        xproto::{
-            AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt as _,
-            CreateWindowAux, EventMask, InputFocus, PropMode, Rectangle, StackMode, WindowClass,
-        },
-        Event,
-    },
-    rust_connection::RustConnection,
-    wrapper::ConnectionExt as _,
 };
 
 const GREY: u32 = 0xd0d0d0;
@@ -59,7 +50,7 @@ fn start(program: &str, args: &[&str]) -> Option<Running> {
 
 /// A program with windows, as the screen knows it.
 struct App {
-    conn: RustConnection,
+    conn: X11Connection,
     root: u32,
     pid: u32,
 }
@@ -68,43 +59,44 @@ type Place = (i16, i16, u16, u16);
 
 impl App {
     fn new(pid: u32) -> Self {
-        let (conn, screen) = x11rb::connect(None).unwrap();
-        let root = conn.setup().roots[screen].root;
+        let conn = X11Connection::connect().unwrap();
+        let root = conn.root_window();
         Self { conn, root, pid }
     }
 
     fn atom(&self, name: &str) -> u32 {
-        self.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom
+        self.conn.intern_atom(name, false).unwrap()
     }
 
-    fn tell(&self, window: u32, name: &str, kind: AtomEnum, numbers: &[u32]) {
-        self.conn.change_property32(PropMode::REPLACE, window, self.atom(name), kind, numbers).unwrap();
+    fn tell(&self, window: u32, name: &str, kind: u32, numbers: &[u32]) {
+        self.conn.change_property_u32(window, self.atom(name), kind, numbers).unwrap();
         self.conn.sync().unwrap();
     }
 
-    fn open(&self, inside: u32, (x, y, width, height): Place, kind: WindowClass, looks: &CreateWindowAux) -> u32 {
-        let window = self.conn.generate_id().unwrap();
-        self.conn.create_window(0, window, inside, x, y, width, height, 0, kind, 0, looks).unwrap().check().unwrap();
-        self.tell(window, "_NET_WM_PID", AtomEnum::CARDINAL, &[self.pid]);
+    fn open(&self, inside: u32, (x, y, width, height): Place, kind: WindowClass, looks: &WindowAttrs) -> u32 {
+        let window = self.conn.create_window(inside, x, y, width, height, kind, looks).unwrap();
+        self.tell(window, "_NET_WM_PID", atom::CARDINAL, &[self.pid]);
         self.conn.map_window(window).unwrap();
         self.conn.sync().unwrap();
         window
     }
 
     fn window(&self, inside: u32, colour: u32, place: Place) -> u32 {
-        let hears = EventMask::BUTTON_PRESS | EventMask::KEY_PRESS;
-        let looks = CreateWindowAux::new().background_pixel(colour).event_mask(hears);
-        self.open(inside, place, WindowClass::INPUT_OUTPUT, &looks)
+        let hears = event_mask::BUTTON_PRESS | event_mask::KEY_PRESS;
+        let looks = WindowAttrs::new().background_pixel(colour).event_mask(hears);
+        self.open(inside, place, WindowClass::InputOutput, &looks)
     }
 
-    fn shape(&self, window: u32, kind: SK, parts: &[Rectangle]) {
-        self.conn.shape_rectangles(SO::SET, kind, ClipOrdering::UNSORTED, window, 0, 0, parts).unwrap();
+    fn shape(&self, window: u32, kind: ShapeKind, parts: &[X11Rect]) {
+        self.conn
+            .shape_combine_rectangles(ShapeOp::Set, kind, ClipOrdering::Unsorted, window, 0, 0, parts)
+            .unwrap();
         self.conn.sync().unwrap();
     }
 
     fn bring_forward(&self, window: u32) {
-        self.conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)).unwrap();
-        self.conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap();
+        self.conn.configure_window(window, &ConfigureWindow::new().stack_mode(StackMode::Above)).unwrap();
+        self.conn.set_input_focus(InputFocus::Parent, window, CURRENT_TIME).unwrap();
         self.conn.sync().unwrap();
     }
 
@@ -115,10 +107,10 @@ impl App {
         let mut heard = Vec::new();
         while let Some(event) = self.conn.poll_for_event().unwrap() {
             match event {
-                Event::ButtonPress(event) => {
+                X11Event::ButtonPress(event) => {
                     heard.push(format!("button {} at {},{}", event.detail, event.root_x, event.root_y));
                 }
-                Event::KeyPress(_) => heard.push("key".into()),
+                X11Event::KeyPress(_) => heard.push("key".into()),
                 _ => {}
             }
         }
@@ -130,18 +122,18 @@ impl App {
 fn manage_windows() {
     let manager = App::new(1);
     let forward = manager.atom("_NET_ACTIVE_WINDOW");
-    manager.tell(manager.root, "_NET_SUPPORTED", AtomEnum::ATOM, &[forward]);
-    let hears = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    manager.tell(manager.root, "_NET_SUPPORTED", atom::ATOM, &[forward]);
+    let hears = WindowAttrs::new().event_mask(event_mask::SUBSTRUCTURE_NOTIFY);
     manager.conn.change_window_attributes(manager.root, &hears).unwrap();
     manager.conn.sync().unwrap();
     std::thread::spawn(move || {
         while let Ok(event) = manager.conn.wait_for_event() {
-            let Event::ClientMessage(asked) = event else { continue };
-            if asked.type_ == forward {
-                let frame = manager.conn.query_tree(asked.window).unwrap().reply().unwrap().parent;
+            let X11Event::ClientMessage(asked) = event else { continue };
+            if asked.msg_type == forward {
+                let frame = manager.conn.query_tree_full(asked.window).unwrap().parent;
                 manager.bring_forward(if frame == manager.root { asked.window } else { frame });
-                manager.conn.set_input_focus(InputFocus::PARENT, asked.window, x11rb::CURRENT_TIME).unwrap();
-                manager.tell(manager.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[asked.window]);
+                manager.conn.set_input_focus(InputFocus::Parent, asked.window, CURRENT_TIME).unwrap();
+                manager.tell(manager.root, "_NET_ACTIVE_WINDOW", atom::WINDOW, &[asked.window]);
             }
         }
     });
@@ -197,12 +189,11 @@ impl Stage {
         let window = app.window(frame, GREY, (10, 20, 300, 200));
         let front = other.window(other.root, PINK, (300, 200, 300, 200));
         for (app, window, name) in [(&app, window, "Notes"), (&other, front, "Bank")] {
-            let (title, text) = (AtomEnum::WM_NAME, AtomEnum::STRING);
-            app.conn.change_property8(PropMode::REPLACE, window, title, text, name.as_bytes()).unwrap();
+            app.conn.change_property_bytes(window, atom::WM_NAME, atom::STRING, 8, name.as_bytes()).unwrap();
             app.conn.sync().unwrap();
         }
-        manager.tell(manager.root, "_NET_CLIENT_LIST", AtomEnum::WINDOW, &[front, window]);
-        manager.tell(manager.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[front]);
+        manager.tell(manager.root, "_NET_CLIENT_LIST", atom::WINDOW, &[front, window]);
+        manager.tell(manager.root, "_NET_ACTIVE_WINDOW", atom::WINDOW, &[front]);
         other.bring_forward(front);
 
         let dir = std::env::temp_dir().join(format!("picked-app-{number}"));
@@ -280,21 +271,21 @@ fn the_picture_shows_what_can_be_seen_of_the_picked_app_and_nothing_else() {
 
     // A menu of it with a shadow around, 20 wide and 10 high.
     let menu = stage.app.window(stage.app.root, GREEN, (500, 20, 140, 100));
-    stage.app.tell(menu, "_GTK_FRAME_EXTENTS", AtomEnum::CARDINAL, &[20, 20, 10, 10]);
+    stage.app.tell(menu, "_GTK_FRAME_EXTENTS", atom::CARDINAL, &[20, 20, 10, 10]);
     let with_menu = [&PICTURE[..], &[((520, 30, 100, 80), GREEN)]].concat();
     shows(&stage.picture().unwrap(), &with_menu);
 
     // What Mini shows over the whole screen lets clicks through and hides nothing, and an
     // invisible helper of the window manager does not either.
     let mini = App::new(std::process::id());
-    let overlay = mini.open(mini.root, (0, 0, 800, 600), WindowClass::INPUT_OUTPUT, &CreateWindowAux::new());
-    mini.shape(overlay, SK::INPUT, &[]);
-    stage.manager.open(stage.manager.root, (0, 0, 800, 600), WindowClass::INPUT_ONLY, &CreateWindowAux::new());
+    let overlay = mini.open(mini.root, (0, 0, 800, 600), WindowClass::InputOutput, &WindowAttrs::new());
+    mini.shape(overlay, ShapeKind::Input, &[]);
+    stage.manager.open(stage.manager.root, (0, 0, 800, 600), WindowClass::InputOnly, &WindowAttrs::new());
     shows(&stage.picture().unwrap(), &with_menu);
 
     // A notice of the other one lets clicks through as well, but it is not to be seen.
     let notice = stage.other.window(stage.other.root, PINK, (120, 120, 60, 40));
-    stage.other.shape(notice, SK::INPUT, &[]);
+    stage.other.shape(notice, ShapeKind::Input, &[]);
     shows(&stage.picture().unwrap(), &[&with_menu[..], &[((120, 120, 60, 40), 0)]].concat());
 
     // Nothing of it can be seen.
@@ -308,13 +299,13 @@ fn a_notice_of_the_desktop_over_the_picked_app_is_not_in_the_picture() {
     let Some(stage) = Stage::set() else { return };
     let desktop = App::new(1);
     let painter = desktop.window(desktop.root, 0, (-10, -10, 1, 1));
-    desktop.conn.set_selection_owner(painter, desktop.atom("_NET_WM_CM_S0"), x11rb::CURRENT_TIME).unwrap();
-    desktop.conn.composite_query_version(0, 3).unwrap().reply().unwrap();
-    let above = desktop.conn.composite_get_overlay_window(desktop.root).unwrap().reply().unwrap().overlay_win;
-    let notice = [Rectangle { x: 150, y: 120, width: 60, height: 30 }];
-    desktop.shape(above, SK::BOUNDING, &notice);
-    desktop.shape(above, SK::INPUT, &notice);
-    let looks = ChangeWindowAttributesAux::new().background_pixel(PINK);
+    desktop.conn.set_selection_owner(painter, desktop.atom("_NET_WM_CM_S0"), CURRENT_TIME).unwrap();
+    desktop.conn.composite_query_version(0, 3).unwrap();
+    let above = desktop.conn.composite_get_overlay_window(desktop.root).unwrap();
+    let notice = [X11Rect { x: 150, y: 120, width: 60, height: 30 }];
+    desktop.shape(above, ShapeKind::Bounding, &notice);
+    desktop.shape(above, ShapeKind::Input, &notice);
+    let looks = WindowAttrs::new().background_pixel(PINK);
     desktop.conn.change_window_attributes(above, &looks).unwrap();
     desktop.conn.clear_area(false, above, 0, 0, 0, 0).unwrap();
     desktop.conn.sync().unwrap();
@@ -369,7 +360,7 @@ fn a_look_fails_without_a_screen() {
 #[test]
 fn the_picked_app_is_reached_before_the_check_of_a_step() {
     let Some(stage) = Stage::set() else { return };
-    let has_the_keyboard = || stage.app.conn.get_input_focus().unwrap().reply().unwrap().focus;
+    let has_the_keyboard = || stage.app.conn.get_input_focus().unwrap();
     let reach = |places: &[(i32, i32)]| {
         let there = block_on(stage.target.reach(places)).map_err(|why| why.to_string())?;
         Ok::<_, String>(seen(there.expect("an app is picked")))
@@ -396,16 +387,16 @@ fn without_a_picked_app_keys_go_to_the_one_behind_this_program() {
     let Some(stage) = Stage::set() else { return };
     let mini = App::new(std::process::id());
     let own = mini.window(mini.root, GREEN, (600, 20, 100, 60));
-    let shows = |windows: &[u32]| stage.manager.tell(mini.root, "_NET_CLIENT_LIST_STACKING", AtomEnum::WINDOW, windows);
+    let shows = |windows: &[u32]| stage.manager.tell(mini.root, "_NET_CLIENT_LIST_STACKING", atom::WINDOW, windows);
     let is = |window: u32, name: &str, kind: &str| {
         let kinds: Vec<_> = (!kind.is_empty()).then(|| mini.atom(kind)).into_iter().collect();
-        stage.other.tell(window, name, AtomEnum::ATOM, &kinds);
+        stage.other.tell(window, name, atom::ATOM, &kinds);
     };
     let take_the_keyboard = |app: &App, window: u32| {
         app.bring_forward(window);
-        stage.manager.tell(mini.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[window]);
+        stage.manager.tell(mini.root, "_NET_ACTIVE_WINDOW", atom::WINDOW, &[window]);
     };
-    let has_the_keyboard = || mini.conn.get_input_focus().unwrap().reply().unwrap().focus;
+    let has_the_keyboard = || mini.conn.get_input_focus().unwrap();
     let target = LocalDesktopTarget::new("local", NativePlatformDriver::for_seat(stage.seat.clone()));
     let reach = |places: &[(i32, i32)]| block_on(target.reach(places)).unwrap().map(seen);
     let press = || {
@@ -435,8 +426,8 @@ fn without_a_picked_app_keys_go_to_the_one_behind_this_program() {
         assert_eq!(press(), [usize::from(app == "Notes"), usize::from(app == "Bank"), 0], "{kind}");
     }
     // What is on another desktop was in use there. The last number stands for all of them.
-    let on = |app: &App, window: u32, desktop: u32| app.tell(window, "_NET_WM_DESKTOP", AtomEnum::CARDINAL, &[desktop]);
-    stage.manager.tell(mini.root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, &[1]);
+    let on = |app: &App, window: u32, desktop: u32| app.tell(window, "_NET_WM_DESKTOP", atom::CARDINAL, &[desktop]);
+    stage.manager.tell(mini.root, "_NET_CURRENT_DESKTOP", atom::CARDINAL, &[1]);
     for (front, window, app) in [(1, 0, "Bank"), (0, 1, "Notes"), (u32::MAX, 1, "Bank")] {
         shows(&[stage.window, stage.front, own]);
         on(&stage.other, stage.front, front);
@@ -461,8 +452,8 @@ fn what_drive_does_reaches_the_picked_app_whatever_is_in_front() {
     // A second window of it, and what Mini shows over the whole screen.
     stage.app.window(stage.app.root, GREEN, (500, 20, 140, 100));
     let mini = App::new(std::process::id());
-    let overlay = mini.open(mini.root, (0, 0, 800, 600), WindowClass::INPUT_OUTPUT, &CreateWindowAux::new());
-    mini.shape(overlay, SK::INPUT, &[]);
+    let overlay = mini.open(mini.root, (0, 0, 800, 600), WindowClass::InputOutput, &WindowAttrs::new());
+    mini.shape(overlay, ShapeKind::Input, &[]);
     for (step, expected) in [
         (click(120, 130), "button 1 at 120,130"),
         // Here lies the other one.
@@ -540,14 +531,14 @@ fn on_the_whole_screen_no_step_ends_up_in_mini_itself() {
     // "Scroll down" comes with the place of the pointer. That is on Mini when somebody typed the
     // order there, and means the app that they use.
     let put_pointer = |x, y| {
-        stage.manager.conn.warp_pointer(x11rb::NONE, stage.manager.root, 0, 0, 0, 0, x, y).unwrap();
+        stage.manager.conn.warp_pointer(stage.manager.root, x, y).unwrap();
         stage.manager.conn.sync().unwrap();
         target.pointer_position().unwrap().expect("a place")
     };
     let scroll = |(x, y): (i32, i32), dy| run(&Command::Scroll { x, y, dx: 0, dy });
     let first = put_pointer(120, 130);
     assert_eq!(scroll(first, 120), (Ok(true), [vec![], vec!["button 5 at 450,300".into()], vec![]]));
-    stage.manager.tell(stage.manager.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[stage.window]);
+    stage.manager.tell(stage.manager.root, "_NET_ACTIVE_WINDOW", atom::WINDOW, &[stage.window]);
     let second = put_pointer(130, 140);
     assert_eq!(scroll(second, 120), (Ok(true), [vec!["button 5 at 250,200".into()], vec![], vec![]]));
     // An undo names the old place, and means the app that was scrolled then.
@@ -556,8 +547,8 @@ fn on_the_whole_screen_no_step_ends_up_in_mini_itself() {
     assert_eq!(target.pointer_position().unwrap(), Some((450, 300)), "the pointer is at that app");
     assert_eq!(scroll(first, -120), (Ok(true), [vec![], vec!["button 4 at 450,300".into()], vec![]]));
     // Once Mini is gone from there it is a place like any other.
-    let on_top = *mini.conn.query_tree(mini.root).unwrap().reply().unwrap().children.last().unwrap();
-    mini.conn.unmap_window(on_top).unwrap().check().unwrap();
+    let on_top = *mini.conn.query_tree(mini.root).unwrap().last().unwrap();
+    mini.conn.unmap_window(on_top).unwrap();
     assert_eq!(put_pointer(120, 130), first);
     assert_eq!(scroll(first, 120), (Ok(true), [vec!["button 5 at 120,130".into()], vec![], vec![]]));
 }
@@ -569,7 +560,7 @@ fn a_program_tells_its_own_name_and_can_have_a_window_that_counts_as_an_app() {
     let Some(stage) = Stage::set() else { return };
     let (lite, _) = with_mini_over_the_app(&stage);
     let target = LocalDesktopTarget::new("local", NativePlatformDriver::for_other_apps(stage.seat.clone()).called("Lite"));
-    let window = *lite.conn.query_tree(lite.root).unwrap().reply().unwrap().children.last().unwrap();
+    let window = *lite.conn.query_tree(lite.root).unwrap().last().unwrap();
     let press = || {
         let step =
             VerifiedCommand { command: click(120, 130), mode: ExecutionMode::Drive, observation_id: None, ax_only: false };

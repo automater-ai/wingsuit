@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Which keys are down on an X11 screen, whatever app is in front.
 
+use crate::x11::{X11Connection, X11Event};
 use automater_std::err::Result;
 use std::cell::RefCell;
-use x11rb::{
-    connection::Connection,
-    protocol::{xproto::ConnectionExt as _, Event},
-    rust_connection::RustConnection,
-};
 
 const ESCAPE: u32 = 0xff1b;
 
@@ -17,23 +13,23 @@ thread_local! {
 }
 
 struct Watch {
-    conn: RustConnection,
+    conn: X11Connection,
     escape: Vec<u8>,
 }
 
 impl Watch {
     fn open() -> Result<Self> {
-        let (conn, _) = x11rb::connect(None)?;
+        let conn = X11Connection::connect()?;
         let escape = keys_for(&conn, ESCAPE)?;
         Ok(Self { conn, escape })
     }
 
     fn escape_is_down(&mut self) -> Result<bool> {
-        let down = self.conn.query_keymap()?.reply()?.keys;
+        let down = self.conn.query_keymap()?;
         // Every program is told when the keys get another meaning, asked for or not.
         let mut changed = false;
         while let Some(event) = self.conn.poll_for_event()? {
-            changed |= matches!(event, Event::MappingNotify(_));
+            changed |= matches!(event, X11Event::MappingNotify { .. });
         }
         if changed {
             self.escape = keys_for(&self.conn, ESCAPE)?;
@@ -60,9 +56,6 @@ pub fn escape_is_down() -> bool {
 }
 
 /// Every key that writes this sign without Shift.
-pub(crate) fn keys_for(conn: &impl Connection, sign: u32) -> Result<Vec<u8>> {
-    let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
-    let keyboard = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
-    let signs = keyboard.keysyms.chunks(keyboard.keysyms_per_keycode.into());
-    Ok((first..=last).zip(signs).filter(|(_, signs)| signs.first() == Some(&sign)).map(|(key, _)| key).collect())
+pub(crate) fn keys_for(conn: &X11Connection, sign: u32) -> Result<Vec<u8>> {
+    Ok(conn.keycodes_for_keysym(sign)?)
 }

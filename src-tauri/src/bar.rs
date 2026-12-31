@@ -46,13 +46,13 @@ const MINIMAL_HEIGHT: f64 = 32.0;
 /// Compact width bounds (CSS px).
 const MIN_COMPACT_WIDTH: f64 = 220.0;
 const MAX_COMPACT_WIDTH: f64 = 760.0;
-/// Compact height bounds (CSS px): 32px Minimal Mode ⇄ 54px Standard (Airy) ⇄ expanded floating sheets (<=680).
+/// Compact height bounds (CSS px): 32px Minimal Mode ⇄ 54px Standard (Airy) ⇄ expanded floating sheets + optional Dev Dock (<=860).
 const MIN_COMPACT_HEIGHT: f64 = 30.0;
-const MAX_COMPACT_HEIGHT: f64 = 720.0;
+const MAX_COMPACT_HEIGHT: f64 = 860.0;
 /// The bar's gap below the top of the work area (CSS px).
 const TOP_GAP: f64 = 12.0;
-/// Horizon Drift default compact strip height (CSS px).
-const STRIP_HEIGHT: f64 = 54.0;
+/// Horizon Drift default compact strip height (CSS px, Balanced spacing default).
+const STRIP_HEIGHT: f64 = 52.0;
 
 /// What the bar shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -1763,7 +1763,7 @@ mod tests {
 
     const NOTEPAD: Option<Target> = Some(Target { window: 0x1234, process_id: 4_242 });
     /// Placed over the app in front, then shown without the focus.
-    const UP: &str = "compact 54 over Some(4660) | show";
+    const UP: &str = "compact 52 over Some(4660) | show";
     /// Hidden with its size and place put back.
     const BACK: &str = "hide compact true at Some((300, 200))";
 
@@ -1957,7 +1957,7 @@ mod tests {
         window.visible.store(false, Ordering::SeqCst);
         driver.caption(playing(), 0, NOTEPAD, now);
         driver.tick(now + SHOW_WAIT);
-        assert_eq!(window.log(), "compact 54 over Some(4660) | show");
+        assert_eq!(window.log(), "compact 52 over Some(4660) | show");
         let bar = shown(&cell).expect("bar");
         assert_eq!(bar.content, Content::Agent);
         let notice = bar.agent.expect("agent line");
@@ -1985,11 +1985,11 @@ mod tests {
         let (mut driver, cell) = driver(&window);
         let start = Instant::now();
         take(&mut driver, &[Listening, Transcribing], start);
-        assert_eq!(window.log(), "compact 54 over Some(4660)", "placed over the app in front, hidden");
+        assert_eq!(window.log(), "compact 52 over Some(4660)", "placed over the app in front, hidden");
         assert_eq!(shown(&cell), Some(BarState { content: Content::Take, stage: BarStage::Press, countdown: None, fading: false, agent: None }));
         // It shows once the webview has measured it, without the focus.
         driver.resize(236.0);
-        assert_eq!(window.log(), "compact 54 over Some(4660) | height 236 | show");
+        assert_eq!(window.log(), "compact 52 over Some(4660) | height 236 | show");
         driver.resize(250.0);
         assert!(!driver.running(), "nothing counts down while the take runs");
         // The next bar starts at the last height; a size while hidden is ignored.
@@ -2107,7 +2107,7 @@ mod tests {
         // The tray's Show does the same while the bar is up, and nothing otherwise.
         take(&mut driver, &[Listening], start);
         assert!(driver.open(start));
-        assert!(window.log().ends_with("compact 54 over Some(4660) | expand"));
+        assert!(window.log().ends_with("compact 52 over Some(4660) | expand"));
         assert!(!driver.open(start));
     }
 
@@ -2265,18 +2265,18 @@ mod tests {
         driver.resize_size(120.0, 20.0);
         driver.resize_size(352.0, 32.0);
         driver.resize_size(384.0, 54.0);
-        driver.resize_size(900.0, 800.0);
+        driver.resize_size(900.0, 920.0);
         driver.open(now);
         driver.resize_size(264.0, 46.0);
         assert_eq!(
             window.log(),
-            "home | size 220x30 | size 352x32 | size 384x54 | size 760x720 | expand"
+            "home | size 220x30 | size 352x32 | size 384x54 | size 760x860 | expand"
         );
     }
 
     #[test]
     fn horizon_drift_defaults_and_non_focus_stealing_auto_expand_up_to_560() {
-        assert_eq!(default_compact_size(false), (444.0, 54.0));
+        assert_eq!(default_compact_size(false), (444.0, 52.0));
         assert_eq!(default_compact_size(true), (352.0, 32.0));
         let window = FakeWindow::default();
         let (mut driver, _) = driver(&window);
@@ -2367,10 +2367,10 @@ mod tests {
         // 720p display at 200% scaling with 40px taskbar -> 680 physical px -> 340 logical px.
         // Minus TOP_GAP * 2 (24px) => 316 logical px max height (Controls 435px stays on-screen).
         assert_eq!(clamp_compact_height_to_work_area(435.0, 680, 2.0), 316.0);
-        // Full 1080p@100% allows expanded floating sheets up to MAX_COMPACT_HEIGHT (660).
+        // Full 1080p@100% allows expanded floating sheets up to MAX_COMPACT_HEIGHT (860).
         assert_eq!(clamp_compact_height_to_work_area(435.0, 1040, 1.0), 435.0);
         assert_eq!(clamp_compact_height_to_work_area(560.0, 1040, 1.0), 560.0);
-        assert_eq!(clamp_compact_height_to_work_area(760.0, 1040, 1.0), MAX_COMPACT_HEIGHT);
+        assert_eq!(clamp_compact_height_to_work_area(920.0, 1040, 1.0), MAX_COMPACT_HEIGHT);
         // Degenerate/tiny display never panics and floors at MIN_COMPACT_HEIGHT.
         assert_eq!(clamp_compact_height_to_work_area(200.0, 40, 2.0), MIN_COMPACT_HEIGHT);
         // Width clamping protects narrow logical monitors as well.

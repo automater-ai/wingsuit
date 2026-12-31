@@ -4,16 +4,10 @@
 //! Without Xvfb it is skipped.
 #![cfg(target_os = "linux")]
 
-use automater_os_control::escape_is_down;
+use automater_os_control::{escape_is_down, x11::X11Connection};
 use std::{
     io::{BufRead, BufReader},
     process::{Child, Stdio},
-};
-use x11rb::{
-    connection::Connection,
-    protocol::{xproto::ConnectionExt as _, xtest::ConnectionExt as _},
-    rust_connection::RustConnection,
-    wrapper::ConnectionExt as _,
 };
 
 const ESCAPE: u32 = 0xff1b;
@@ -47,15 +41,12 @@ impl Drop for HiddenScreen {
 }
 
 /// Every key that writes this sign without Shift.
-fn keys(conn: &RustConnection, sign: u32) -> Vec<u8> {
-    let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
-    let keyboard = conn.get_keyboard_mapping(first, last - first + 1).unwrap().reply().unwrap();
-    let signs = keyboard.keysyms.chunks(keyboard.keysyms_per_keycode.into());
-    (first..=last).zip(signs).filter(|(_, signs)| signs[0] == sign).map(|(key, _)| key).collect()
+fn keys(conn: &X11Connection, sign: u32) -> Vec<u8> {
+    conn.keycodes_for_keysym(sign).unwrap()
 }
 
-fn hold(conn: &RustConnection, key: u8, down: bool) {
-    conn.xtest_fake_input(if down { 2 } else { 3 }, key, 0, x11rb::NONE, 0, 0, 0).unwrap();
+fn hold(conn: &X11Connection, key: u8, down: bool) {
+    conn.xtest_fake_key_event(u32::from(key), down).unwrap();
     conn.sync().unwrap();
 }
 
@@ -65,7 +56,7 @@ fn escape_is_seen_whatever_is_in_front() {
         eprintln!("skipped: Xvfb is not installed");
         return;
     };
-    let (conn, _) = x11rb::connect(None).unwrap();
+    let conn = X11Connection::connect().unwrap();
     let (escape, letter) = (keys(&conn, ESCAPE)[0], keys(&conn, 'a'.into())[0]);
     assert!(!escape_is_down(), "nothing is pressed yet");
 
@@ -93,7 +84,7 @@ fn escape_is_seen_whatever_is_in_front() {
     drop((conn, screen));
     assert!(!escape_is_down(), "no screen, no key");
     let _screen = HiddenScreen::start().unwrap();
-    let (conn, _) = x11rb::connect(None).unwrap();
+    let conn = X11Connection::connect().unwrap();
     hold(&conn, escape, true);
     assert!(escape_is_down(), "Escape on the new screen");
 }

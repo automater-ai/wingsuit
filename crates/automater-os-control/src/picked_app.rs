@@ -722,18 +722,10 @@ mod native {
         driver::RawFrame,
         linux_tree,
         native_driver::{linux_capture_x11, linux_window_title, read_linux_process_identity, run_xdotool},
+        x11::{atom, MapState, ShapeKind, WindowClass, X11Connection, X11Rect},
     };
     use automater_std::err::Result;
     use automater_wingsuit_core::{Rect, SemanticTree};
-    use x11rb::{
-        connection::Connection,
-        protocol::{
-            composite::ConnectionExt as _,
-            shape::{ConnectionExt as _, SK},
-            xproto::{AtomEnum, ConnectionExt as _, MapState, WindowClass},
-        },
-        rust_connection::RustConnection,
-    };
 
     pub(super) type Own = ();
 
@@ -781,7 +773,7 @@ mod native {
 
         pub(super) fn in_front(&self) -> bool {
             let owner = |screen: &Screen| {
-                let keys_go_to = screen.conn.get_input_focus().ok()?.reply().ok()?.focus;
+                let keys_go_to = screen.conn.get_input_focus().ok()?;
                 Some(screen.owns(self, screen.outermost(keys_go_to)?))
             };
             Screen::open().and_then(|screen| owner(&screen)).unwrap_or(false)
@@ -789,12 +781,11 @@ mod native {
 
         pub(super) fn pointer(&self) -> Option<(i32, i32)> {
             let screen = Screen::open()?;
-            let now = screen.conn.query_pointer(screen.root).ok()?.reply().ok()?;
-            Some((now.root_x.into(), now.root_y.into()))
+            screen.conn.query_pointer(screen.root).ok()
         }
 
         pub(super) fn bounds(&self) -> Option<Rect> {
-            Screen::open()?.parts(self.window as u32, SK::BOUNDING).into_iter().next()
+            Screen::open()?.parts(self.window as u32, ShapeKind::Bounding).into_iter().next()
         }
 
         pub(super) fn come_forward(&self) {
@@ -864,24 +855,25 @@ mod native {
     }
 
     pub(crate) struct Screen {
-        conn: RustConnection,
+        conn: X11Connection,
         number: usize,
         pub(crate) root: u32,
     }
 
     impl Screen {
         pub(crate) fn open() -> Option<Self> {
-            let (conn, number) = x11rb::connect(None).ok()?;
-            let root = conn.setup().roots[number].root;
+            let conn = X11Connection::connect().ok()?;
+            let number = conn.screen_number();
+            let root = conn.root_window();
             Some(Self { conn, number, root })
         }
 
         fn atom(&self, name: &str) -> Option<u32> {
-            Some(self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom)
+            self.conn.intern_atom(name, false).ok()
         }
 
         pub(crate) fn is_xwayland(&self) -> bool {
-            self.conn.query_extension(b"XWAYLAND").ok().and_then(|reply| reply.reply().ok()).is_some_and(|ext| ext.present)
+            self.conn.query_extension("XWAYLAND").is_ok_and(|ext| ext.present)
         }
 
         /// A minimized client can still be mapped and readable on Mutter. KWin can
@@ -907,23 +899,19 @@ mod native {
 
         /// What a window tells about itself, in numbers.
         pub(crate) fn told(&self, window: u32, name: &str) -> Vec<u32> {
-            let ask = || {
-                let told = self.conn.get_property(false, window, self.atom(name)?, AtomEnum::ANY, 0, 1024);
-                told.ok()?.reply().ok()?.value32().map(Iterator::collect)
-            };
+            let ask = || self.conn.get_property_u32(window, self.atom(name)?, atom::ANY).ok();
             ask().unwrap_or_default()
         }
 
         /// The windows that lie on the screen itself, the lowest first.
         fn outer(&self) -> Vec<u32> {
-            let tree = self.conn.query_tree(self.root).ok().and_then(|tree| tree.reply().ok());
-            tree.map(|tree| tree.children).unwrap_or_default()
+            self.conn.query_tree(self.root).unwrap_or_default()
         }
 
         /// The window on the screen itself that this one is in, mostly the frame around it.
         fn outermost(&self, mut window: u32) -> Option<u32> {
             loop {
-                let parent = self.conn.query_tree(window).ok()?.reply().ok()?.parent;
+                let parent = self.conn.query_tree_full(window).ok()?.parent;
                 if parent == self.root {
                     return Some(window);
                 }
@@ -957,14 +945,15 @@ mod native {
         }
 
         fn is_shown(&self, window: u32) -> bool {
-            let is = self.conn.get_window_attributes(window).ok().and_then(|is| is.reply().ok());
-            is.is_some_and(|is| is.map_state == MapState::VIEWABLE && is.class == WindowClass::INPUT_OUTPUT)
+            self.conn
+                .get_window_state(window)
+                .is_ok_and(|(map_state, class, _, _)| map_state == MapState::Viewable && class == WindowClass::InputOutput)
         }
 
         pub(crate) fn place(&self, window: u32) -> Option<Rect> {
-            let size = self.conn.get_geometry(window).ok()?.reply().ok()?;
-            let at = self.conn.translate_coordinates(window, self.root, 0, 0).ok()?.reply().ok()?;
-            Some(Rect { x: at.dst_x.into(), y: at.dst_y.into(), width: size.width.into(), height: size.height.into() })
+            let size = self.conn.get_geometry(window).ok()?;
+            let (x, y) = self.conn.translate_coordinates(window, self.root, 0, 0).ok()?;
+            Some(Rect { x, y, width: size.width.into(), height: size.height.into() })
         }
 
         /// The window alone, with the frame that the window manager put around it, and without the
@@ -1022,8 +1011,7 @@ mod native {
 
         /// The outermost window that a click there reaches, or 0.
         fn outer_at(&self, x: i32, y: i32) -> Option<u32> {
-            let there = self.conn.translate_coordinates(self.root, self.root, x as i16, y as i16);
-            Some(there.ok()?.reply().ok()?.child)
+            Some(self.conn.translate_coordinates_full(self.root, self.root, x as i16, y as i16).ok()?.child)
         }
 
         /// The window that a click there reaches.
@@ -1083,11 +1071,7 @@ mod native {
         pub(crate) fn layers(&self, clients: &[(u32, u32)]) -> Vec<Layer> {
             let mut layers = Vec::new();
             for outer in self.outer() {
-                let paints = || {
-                    let is = self.conn.get_window_attributes(outer).ok()?.reply().ok()?;
-                    Some(is.map_state == MapState::VIEWABLE && is.class == WindowClass::INPUT_OUTPUT)
-                };
-                if paints() != Some(true) {
+                if !self.is_shown(outer) {
                     continue;
                 }
                 let inner: Vec<_> = clients.iter().filter(|(frame, _)| *frame == outer).map(|(_, inner)| *inner).collect();
@@ -1096,9 +1080,9 @@ mod native {
                     self.told(window, "_NET_WM_WINDOW_OPACITY").first().is_none_or(|solid| *solid == u32::MAX)
                 };
                 // Clicks go through a drawing or a notice that lets see what is under it.
-                let takes_clicks = !self.parts(outer, SK::INPUT).is_empty();
+                let takes_clicks = !self.parts(outer, ShapeKind::Input).is_empty();
                 // What Mini shows over the whole screen lets clicks through and hides nothing.
-                let kind = |pid| if pid == Some(std::process::id()) { SK::INPUT } else { SK::BOUNDING };
+                let kind = |pid| if pid == Some(std::process::id()) { ShapeKind::Input } else { ShapeKind::Bounding };
                 if inner.is_empty() {
                     let pid = pid(outer);
                     let is_solid = takes_clicks && is_solid(outer);
@@ -1109,7 +1093,7 @@ mod native {
                     // Left, right, top and bottom of a shadow, if the app itself draws one around its window.
                     let parts = match self.told(window, "_GTK_FRAME_EXTENTS")[..] {
                         [left, right, top, bottom] => {
-                            let place = self.parts(window, SK::BOUNDING).into_iter().next();
+                            let place = self.parts(window, ShapeKind::Bounding).into_iter().next();
                             Vec::from_iter(place.map(|place| Rect {
                                 x: place.x + left as i32,
                                 y: place.y + top as i32,
@@ -1132,24 +1116,24 @@ mod native {
         fn desktop(&self) -> Vec<Rect> {
             let ask = || {
                 let painter = self.atom(&format!("_NET_WM_CM_S{}", self.number))?;
-                if self.conn.get_selection_owner(painter).ok()?.reply().ok()?.owner == 0 {
+                if self.conn.get_selection_owner(painter).ok()? == 0 {
                     return None;
                 }
-                self.conn.composite_query_version(0, 3).ok()?.reply().ok()?;
-                let window = self.conn.composite_get_overlay_window(self.root).ok()?.reply().ok()?.overlay_win;
-                Some(self.parts(window, SK::INPUT))
+                self.conn.composite_query_version(0, 3).ok()?;
+                let window = self.conn.composite_get_overlay_window(self.root).ok()?;
+                Some(self.parts(window, ShapeKind::Input))
             };
             ask().unwrap_or_default()
         }
 
         /// The parts of the screen where a window can be seen, or where it takes clicks.
-        fn parts(&self, window: u32, kind: SK) -> Vec<Rect> {
+        fn parts(&self, window: u32, kind: ShapeKind) -> Vec<Rect> {
             let ask = || {
-                let at = self.conn.translate_coordinates(window, self.root, 0, 0).ok()?.reply().ok()?;
-                let parts = self.conn.shape_get_rectangles(window, kind).ok()?.reply().ok()?.rectangles;
-                let place = |part: x11rb::protocol::xproto::Rectangle| Rect {
-                    x: i32::from(at.dst_x) + i32::from(part.x),
-                    y: i32::from(at.dst_y) + i32::from(part.y),
+                let (dst_x, dst_y) = self.conn.translate_coordinates(window, self.root, 0, 0).ok()?;
+                let parts = self.conn.shape_get_rectangles(window, kind).ok()?;
+                let place = |part: X11Rect| Rect {
+                    x: dst_x + i32::from(part.x),
+                    y: dst_y + i32::from(part.y),
                     width: part.width.into(),
                     height: part.height.into(),
                 };

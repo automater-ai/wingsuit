@@ -19,6 +19,7 @@ use crate::{
     capture::{pcm16_le, AudioSource},
     speech::resample,
 };
+use automater_dictation::audio::{open_output_stream_with_config, OutputStream};
 use automater_os_control::{LocalDesktopTarget, NativePlatformDriver};
 use automater_wingsuit_core::{
     CaptureScope, LiveClientMessage, LivePhase, LiveProvider, LiveServerEvent, LiveStreamHandle,
@@ -87,7 +88,7 @@ struct LiveOutputRing {
 
 struct ActiveLiveOutputStream {
     // Held for its Drop, which stops and closes the continuous output stream.
-    _stream: cpal::Stream,
+    _stream: OutputStream,
     rate: u32,
     started: Instant,
     last_push: Instant,
@@ -96,51 +97,58 @@ struct ActiveLiveOutputStream {
 
 impl ActiveLiveOutputStream {
     fn open() -> Result<Self, String> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or_else(|| "no output device".to_string())?;
-        let config = device
-            .default_output_config()
-            .map_err(|e| format!("output config: {e}"))?;
-        let rate = config.sample_rate().0.max(1);
-        let channels = usize::from(config.channels().max(1));
         let started = Instant::now();
         let ring = Arc::new(Mutex::new(LiveOutputRing {
-            samples: VecDeque::with_capacity(rate as usize),
+            samples: VecDeque::with_capacity(48_000),
             drain_end_us: 0,
             ever_played: false,
             failed: false,
         }));
-        let stream_config = config.config();
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build_live_output_stream::<f32>(
-                &device,
-                &stream_config,
-                channels,
-                started,
-                Arc::clone(&ring),
-                |v| v,
-            ),
-            cpal::SampleFormat::I16 => build_live_output_stream::<i16>(
-                &device,
-                &stream_config,
-                channels,
-                started,
-                Arc::clone(&ring),
-                |v| (v * 32_767.0) as i16,
-            ),
-            cpal::SampleFormat::U16 => build_live_output_stream::<u16>(
-                &device,
-                &stream_config,
-                channels,
-                started,
-                Arc::clone(&ring),
-                |v| (v * 32_767.0 + 32_768.0) as u16,
-            ),
-            other => Err(format!("unsupported output format {other:?}")),
-        }?;
-        stream.play().map_err(|e| format!("output start: {e}"))?;
+        let cb_ring = Arc::clone(&ring);
+        let err_ring = Arc::clone(&ring);
+        let (stream, config) = open_output_stream_with_config(
+            None,
+            true,
+            Some(24_000),
+            Some(1),
+            move |cfg| {
+                let rate = cfg.sample_rate.max(1);
+                let channels = usize::from(cfg.channels.max(1));
+                move |data: &mut [f32]| {
+                    let mut guard = lock_unpoison(&cb_ring);
+                    let had_samples = !guard.samples.is_empty();
+                    let mut played_frames = 0usize;
+                    for frame in data.chunks_mut(channels) {
+                        let s = match guard.samples.pop_front() {
+                            Some(v) => {
+                                played_frames += 1;
+                                if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+                            }
+                            None => 0.0,
+                        };
+                        frame.fill(s);
+                    }
+                    if had_samples {
+                        guard.ever_played = true;
+                        if guard.samples.is_empty() {
+                            let lead = Duration::from_millis(120);
+                            let audio =
+                                Duration::from_secs_f64(played_frames as f64 / f64::from(rate));
+                            let end = started.elapsed() + lead + audio;
+                            let end_us = end.as_micros().min(u128::from(u64::MAX)) as u64;
+                            guard.drain_end_us = end_us.max(1);
+                        } else {
+                            guard.drain_end_us = 0;
+                        }
+                    }
+                }
+            },
+            move |_| {
+                lock_unpoison(&err_ring).failed = true;
+            },
+        )
+        .map_err(|e| format!("output stream: {e}"))?;
+        let rate = config.sample_rate.max(1);
         Ok(Self {
             _stream: stream,
             rate,
@@ -180,62 +188,6 @@ impl ActiveLiveOutputStream {
     fn is_failed(&self) -> bool {
         lock_unpoison(&self.ring).failed
     }
-}
-
-fn build_live_output_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    channels: usize,
-    started: Instant,
-    ring: Arc<Mutex<LiveOutputRing>>,
-    convert: fn(f32) -> T,
-) -> Result<cpal::Stream, String>
-where
-    T: cpal::SizedSample + Send + 'static,
-{
-    use cpal::traits::DeviceTrait;
-    let rate = config.sample_rate.0.max(1);
-    let err_ring = Arc::clone(&ring);
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                let mut guard = lock_unpoison(&ring);
-                let had_samples = !guard.samples.is_empty();
-                let mut played_frames = 0usize;
-                for frame in data.chunks_mut(channels) {
-                    let s = match guard.samples.pop_front() {
-                        Some(v) => {
-                            played_frames += 1;
-                            v.clamp(-1.0, 1.0)
-                        }
-                        None => 0.0,
-                    };
-                    frame.fill(convert(s));
-                }
-                if had_samples {
-                    guard.ever_played = true;
-                    if guard.samples.is_empty() {
-                        let ts = info.timestamp();
-                        let lead = ts
-                            .playback
-                            .duration_since(&ts.callback)
-                            .unwrap_or(Duration::from_millis(90));
-                        let audio =
-                            Duration::from_secs_f64(played_frames as f64 / f64::from(rate));
-                        let end = started.elapsed() + lead + audio;
-                        guard.drain_end_us = end.as_micros() as u64;
-                    } else {
-                        guard.drain_end_us = 0;
-                    }
-                }
-            },
-            move |_| {
-                lock_unpoison(&err_ring).failed = true;
-            },
-            None,
-        )
-        .map_err(|e| format!("output stream: {e}"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -4,7 +4,7 @@
 - The shared compression, image, dictation, hotkey, OS control, overlay, voice-model and Wingsuit crates are available under [Apache-2.0](LICENSE-APACHE).
 - The shared JSON, JSON derive, standard utilities, SQLite, local chat-index and Recall crates are available under [MIT](LICENSE-MIT). Secret masking rules in `crates/automater-local-index/src/mask.rs` are adapted from `kenn-io/agentsview` (MIT License, Copyright (c) 2026 Kenn Software LLC).
 - The voice activity detection in `src-tauri/src/wingsuit_voice.rs` is adapted from `walidboulanouar/freefall` (MIT License, Copyright (c) 2026 Freefall contributors).
-- The bundled [Archivo](src/assets/ARCHIVO-LICENSE.txt) and [Figtree](src/assets/FIGTREE-LICENSE.txt) fonts are distributed under the SIL Open Font License 1.1.
+- The bundled [Archivo](src/assets/ARCHIVO-LICENSE.txt), [Figtree](src/assets/FIGTREE-LICENSE.txt), [Inter](src/assets/INTER-LICENSE.txt) and [JetBrains Mono](src/assets/JETBRAINS-MONO-LICENSE.txt) fonts are distributed under the SIL Open Font License 1.1.
 
 [Cargo.lock](Cargo.lock) and [pnpm-lock.yaml](pnpm-lock.yaml) record dependency versions
 and integrity hashes. Rust crates carry their licence declarations and texts in

@@ -136,6 +136,43 @@ impl Interrupt {
     }
 }
 
+#[derive(Debug)]
+struct KdeCastFailed;
+
+impl std::fmt::Display for KdeCastFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KDE could not start screen sharing. Try selecting a single monitor.")
+    }
+}
+
+impl std::error::Error for KdeCastFailed {}
+
+fn response(interface: &str, method: &str, body: &[V], desktop: impl FnOnce() -> Option<Desktop>) -> Result<V> {
+    match body {
+        [V::Uint32(0), response] => Ok(response.clone()),
+        // KDE can time out starting a workspace stream after the user
+        // selected it. Code 1 is cancellation and must never reopen a picker.
+        [V::Uint32(2), V::Dict(k, v, entries)]
+            if interface == CAST && method == "Start" && k == "s" && v == "v"
+                && entries.is_empty() && desktop() == Some(Desktop::KWin) => Err(KdeCastFailed.into()),
+        [V::Uint32(1), _] if interface == CAST => bail!("Screen sharing was canceled."),
+        _ => bail!(DENIED),
+    }
+}
+
+fn start_share<T>(cancel: &Interrupt, generation: usize, mut start: impl FnMut() -> Result<T>,
+    retry: impl FnOnce() -> Result<bool>) -> Result<T> {
+    let first = start();
+    if !first.as_ref().is_err_and(|e| e.is::<KdeCastFailed>()) { return first }
+    // The failed session owns a second copy of the D-Bus socket. Release
+    // it before asking, and never reuse the failed grant or its stream ID.
+    cancel.disconnect();
+    if cancel.generation() != generation || !retry()? || cancel.generation() != generation {
+        bail!("Screen sharing stopped.");
+    }
+    start()
+}
+
 struct Bus {
     conn: Connection,
     owner: String,
@@ -174,8 +211,7 @@ impl Bus {
             {
                 cancel.0.lock().unwrap_or_else(|e| e.into_inner()).close_request = None;
                 self.conn.set_read_timeout(Some(TIMEOUT))?;
-                let [V::Uint32(0), response] = msg.body.as_slice() else { bail!(DENIED) };
-                return Ok(response.clone());
+                return response(interface, method, &msg.body, || Desktop::detect(&mut self.conn).ok());
             }
         }
     }
@@ -193,7 +229,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn start(cancel: &Interrupt, generation: usize, control: bool) -> Result<Self> {
+    pub(super) fn start(cancel: &Interrupt, generation: usize, control: bool,
+        retry: impl FnOnce() -> Result<bool>) -> Result<Self> {
+        let open = || Self::start_once(cancel, generation, control);
+        if control { return open() }
+        start_share(cancel, generation, open, retry)
+    }
+
+    fn start_once(cancel: &Interrupt, generation: usize, control: bool) -> Result<Self> {
         let mut bus = Bus::open(cancel, generation).context("Start the Wayland desktop portal to use Control and Background.")?;
         let interface = if control { REMOTE } else { CAST };
         let created = bus.request(cancel, interface, "CreateSession", &[options(vec![
@@ -293,6 +336,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_kde_screencast_start_error_can_offer_another_share() {
+        let failed = |desktop, interface, method, code| {
+            response(interface, method, &[V::Uint32(code), options(vec![])], || desktop)
+                .unwrap_err().is::<KdeCastFailed>()
+        };
+        let kde = Some(Desktop::KWin);
+        assert!(failed(kde, CAST, "Start", 2));
+        for desktop in [Some(Desktop::Mutter), Some(Desktop::Other), None] {
+            assert!(!failed(desktop, CAST, "Start", 2));
+        }
+        assert!(!failed(kde, REMOTE, "Start", 2));
+        assert!(!failed(kde, CAST, "SelectSources", 2));
+        assert!(!failed(kde, CAST, "Start", 1));
+        assert!(!failed(kde, CAST, "Start", 3));
+        let malformed = response(CAST, "Start", &[V::Uint32(2)], || kde).unwrap_err();
+        assert!(!malformed.is::<KdeCastFailed>());
+        assert!(response(CAST, "Start", &[V::Uint32(0), options(vec![])], || unreachable!()).is_ok());
+    }
+
+    #[test]
+    fn a_fresh_grant_needs_consent_and_only_one_retry_is_possible() {
+        let cancel = Interrupt::default();
+        let mut starts = 0;
+        let granted = start_share(&cancel, 0, || {
+            starts += 1;
+            if starts == 1 { return Err(KdeCastFailed.into()) }
+            Ok(25)
+        }, || Ok(true)).unwrap();
+        assert_eq!(granted, 25);
+        for (accept, expected) in [(true, 2), (false, 1)] {
+            let mut calls = 0;
+            let result: Result<()> = start_share(&cancel, 0, || {
+                calls += 1;
+                Err(KdeCastFailed.into())
+            }, || Ok(accept));
+            assert!(result.is_err());
+            assert_eq!(calls, expected);
+        }
+        let mut calls = 0;
+        let stopped: Result<()> = start_share(&cancel, 0, || {
+            calls += 1;
+            Err(KdeCastFailed.into())
+        }, || { cancel.cancel(); Ok(true) });
+        assert!(stopped.is_err());
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn stop_interrupts_a_pending_grant_and_prevents_late_registration() {

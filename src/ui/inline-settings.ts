@@ -117,11 +117,11 @@ function settingsFootLeft(view: View): string {
 function renderGeneralPanel(view: View): { body: string; foot: string } {
   const { state } = view;
   const activeTheme: MiniThemePref = view.themePref ?? 'dark';
-  const activeColor: MiniColorStyle = state.settings.colorStyle ?? 'satin-mist';
+  const activeColor: MiniColorStyle = state.settings.colorStyle ?? 'deep-navy';
   const activeCorner: MiniCornerStyle = state.settings.cornerStyle ?? 'subtle';
   const activeSubnav: MiniSubnavStyle = state.settings.subnavStyle ?? 'soft-wash';
   const activeIdlePill: MiniIdlePillStyle = state.settings.idlePillStyle ?? 'small-icons';
-  const activeDensity: MiniDensityStyle = state.settings.density ?? 'airy';
+  const activeDensity: MiniDensityStyle = state.settings.density ?? 'balanced';
   const activeFontSize: MiniFontSizeStyle = state.settings.fontSize ?? 'medium';
 
   const hotkeyCtrl = view.capturingHotkey
@@ -747,7 +747,7 @@ export function renderV13InlineSettings(view: View, closeIconHtml: string): stri
 }
 
 export function estimateV13SettingsHeight(view: View): number {
-  const density = view.state.settings.density ?? 'airy';
+  const density = view.state.settings.density ?? 'balanced';
   const densityScale = density === 'compact' ? 0.84 : density === 'balanced' ? 0.94 : 1.08;
   const fontSize = view.state.settings.fontSize ?? 'medium';
   const fontScale = fontSize === 'small' ? 0.96 : fontSize === 'large' ? 1.15 : 1.04;

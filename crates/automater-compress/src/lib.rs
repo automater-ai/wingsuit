@@ -214,4 +214,116 @@ mod tests {
             .expect("worst-case 1.25x RLE1 expansion must stay within 900k BZh9 block limit");
         assert_eq!(restored, data);
     }
+
+    #[test]
+    fn gzip_multi_member_optional_headers_corrupt_trailers_and_decoder_reset() {
+        // 1. Single & multi-member GZIP roundtrip + GzEncoder/GzDecoder reset (flate2 1.2.0 parity)
+        let part1 = b"First GZIP member payload! ".repeat(16);
+        let part2 = b"Second concatenated GZIP member payload!".repeat(12);
+
+        let mut enc = super::deflate::GzEncoder::new(Vec::new());
+        enc.write_all(&part1).unwrap();
+        let gz1 = enc.reset(Vec::new()).unwrap();
+        enc.write_all(&part2).unwrap();
+        let gz2 = enc.finish().unwrap();
+
+        let mut multi = gz1.clone();
+        multi.extend_from_slice(&gz2);
+
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+        assert_eq!(super::deflate::gzip_decompress(&multi).unwrap(), expected);
+
+        //Cumulative limit across multi-member GZIP must reject when member 1 + member 2 > limit
+        assert!(super::deflate::gzip_decompress_with_limit(&multi, part1.len() + 8).is_err());
+
+        // GzDecoder + DeflateDecoder reset() state reuse
+        let mut gz_dec = super::deflate::GzDecoder::new(&gz1[..]);
+        let mut out1 = Vec::new();
+        gz_dec.read_to_end(&mut out1).unwrap();
+        assert_eq!(out1, part1);
+        gz_dec.reset(&gz2[..]);
+        let mut out2 = Vec::new();
+        gz_dec.read_to_end(&mut out2).unwrap();
+        assert_eq!(out2, part2);
+
+        let def1 = super::deflate::deflate_compress(b"alpha");
+        let def2 = super::deflate::deflate_compress(b"omega");
+        let mut def_dec = super::deflate::DeflateDecoder::new(&def1[..]);
+        let mut d_buf = Vec::new();
+        def_dec.read_to_end(&mut d_buf).unwrap();
+        assert_eq!(d_buf, b"alpha");
+        def_dec.reset(&def2[..]);
+        d_buf.clear();
+        def_dec.read_to_end(&mut d_buf).unwrap();
+        assert_eq!(d_buf, b"omega");
+
+        // 2. GZIP optional header flags: FEXTRA (0x04) | FNAME (0x08) | FCOMMENT (0x10) | FHCRC (0x02)
+        let body_deflate = super::deflate::deflate_compress(b"header-flags-ok");
+        let mut flagged = vec![0x1F, 0x8B, 0x08, 0x02 | 0x04 | 0x08 | 0x10, 1, 2, 3, 4, 0, 0x03];
+        flagged.extend_from_slice(&3u16.to_le_bytes()); // FEXTRA len=3
+        flagged.extend_from_slice(b"xyz");
+        flagged.extend_from_slice(b"test.txt\0"); // FNAME
+        flagged.extend_from_slice(b"comment here\0"); // FCOMMENT
+        let hdr_crc16 = (super::hash::crc32(&flagged) & 0xFFFF) as u16;
+        flagged.extend_from_slice(&hdr_crc16.to_le_bytes()); // FHCRC
+        let fhcrc_offset = flagged.len() - 2;
+        flagged.extend_from_slice(&body_deflate);
+        flagged.extend_from_slice(&super::hash::crc32(b"header-flags-ok").to_le_bytes());
+        flagged.extend_from_slice(&(15u32).to_le_bytes());
+        assert_eq!(super::deflate::gzip_decompress(&flagged).unwrap(), b"header-flags-ok");
+
+        // Corrupting FHCRC must fail
+        let mut bad_fhcrc = flagged.clone();
+        bad_fhcrc[fhcrc_offset] ^= 0x01;
+        assert!(super::deflate::gzip_decompress(&bad_fhcrc).is_err());
+
+        // Corrupting trailer CRC32 must fail
+        let mut bad_crc = gz1.clone();
+        let crc_idx = bad_crc.len() - 8;
+        bad_crc[crc_idx] ^= 0xFF;
+        assert!(super::deflate::gzip_decompress(&bad_crc).is_err());
+
+        // Corrupting trailer ISIZE must fail
+        let mut bad_isize = gz1.clone();
+        let isize_idx = bad_isize.len() - 4;
+        bad_isize[isize_idx] = bad_isize[isize_idx].wrapping_add(1);
+        assert!(super::deflate::gzip_decompress(&bad_isize).is_err());
+
+        // Truncated trailer and reserved flag bits must fail
+        assert!(super::deflate::gzip_decompress(&gz1[..gz1.len() - 2]).is_err());
+        let mut bad_flags = gz1.clone();
+        bad_flags[3] = 0x20;
+        assert!(super::deflate::gzip_decompress(&bad_flags).is_err());
+
+        // 3. Zlib CINFO > 7 and unsupported FDICT rejection
+        // CMF = 0x88 (CM=8, CINFO=8 > 7), FLG chosen so (0x8800 + FLG) % 31 == 0 -> 0x88 * 256 = 34816; 34816 % 31 = 3; FLG = 28
+        let bad_cinfo = [0x88u8, 28, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        assert!(super::deflate::zlib_decompress(&bad_cinfo).is_err());
+        // CMF = 0x78 (30720 % 31 = 30), FDICT bit 0x20 -> FLG = 0x20 + 30 = 62 -> (30720 + 62) = 30782; 30782 % 31 = 30 != 0 -> 30720 % 31 == 30, so +1 = 31 -> FLG = 0x3F (63: 30720+63=30783, 30783 = 31*993)
+        let bad_fdict = [0x78u8, 0x3F, 0, 0, 0, 0, 0x03, 0x00, 0, 0, 0, 1];
+        assert!(super::deflate::zlib_decompress(&bad_fdict).is_err());
+    }
+
+    #[test]
+    fn gzip_interop_with_host_gzip_cli_if_available() {
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("gzip")
+            .args(["-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let payload = b"Automater RFC 1952 GZIP host CLI interop verification! 0123456789\n".repeat(30);
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let output = child.wait_with_output().unwrap();
+        if !output.status.success() {
+            return;
+        }
+        let decoded = super::deflate::gzip_decompress(&output.stdout).unwrap();
+        assert_eq!(decoded, payload);
+    }
 }

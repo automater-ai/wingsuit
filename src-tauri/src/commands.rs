@@ -19,7 +19,6 @@ use std::{
     thread,
 };
 use tauri::{AppHandle, Emitter, Manager, Monitor, State, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 
 pub const STATE_EVENT: &str = "mini://state";
 pub const HOTKEY_ACTION_EVENT: &str = "mini://hotkey-action";
@@ -459,14 +458,10 @@ pub async fn mini_news_refresh(app: AppHandle) -> Result<MiniState, String> {
     .map_err(|_| "news_refresh_failed".to_string())
 }
 
-/// The system folder picker, over Mini's window; `folder_not_chosen` when
+/// The system folder picker; `folder_not_chosen` when
 /// the user closes it. Blocks, so only async commands call it.
-fn pick_folder(app: &AppHandle, window: &WebviewWindow) -> Result<PathBuf, String> {
-    app.dialog()
-        .file()
-        .set_parent(window)
-        .blocking_pick_folder()
-        .and_then(|picked| picked.into_path().ok())
+fn pick_folder(_app: &AppHandle, _window: &WebviewWindow) -> Result<PathBuf, String> {
+    automater_std::dialog::blocking_pick_folder(None)
         .ok_or_else(|| "folder_not_chosen".to_string())
 }
 

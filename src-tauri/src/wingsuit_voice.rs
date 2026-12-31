@@ -6,7 +6,7 @@
 //! dictation hotkey.
 //!
 //! Architecture (zero API keys required):
-//! 1. Captures 16 kHz mono audio via Mini's `AudioSource` (cpal WASAPI/CoreAudio).
+//! 1. Captures 16 kHz mono audio via Mini's `AudioSource` (native WASAPI/CoreAudio/ALSA).
 //! 2. Runs a continuous adaptive [`EnergyVad`] (adaptive room noise floor, 330 ms
 //!    pre-roll so first syllables are never clipped, 550 ms pause hangover, and
 //!    750 ms steady-noise escape for PC fans/hums). In hands-free mode, silence
