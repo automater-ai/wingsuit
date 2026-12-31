@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/media/wingsuit-logo.svg" alt="Automater Wingsuit" width="128" height="128">
+  <img src="docs/media/mini-logo.png" alt="Automater Mini" width="128" height="128">
   <h1>Wingsuit — Automater™ Mini</h1>
   <p><strong>Say the word. Mini does it.</strong></p>
   <p>
