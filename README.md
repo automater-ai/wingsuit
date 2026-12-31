@@ -21,7 +21,7 @@
 
 <br>
 
-https://github.com/user-attachments/assets/e61d9f0d-9113-4a2d-86ad-7ebd1fd50935
+https://github.com/user-attachments/assets/e341b7db-cf92-4362-a278-a432ac1bf929
 
 <p align="center">
   <sub><em>Automater Mini + Wingsuit (1:03) — plays inline with sound · <a href="https://automater.ai/mini/?watch=film&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=hero-film&src=github-wingsuit-readme">Watch 1080p with English captions on automater.ai →</a></em></sub>
@@ -278,7 +278,7 @@ Mini never reads your AI login tokens and never polls vendor usage APIs. If you 
   </picture>
 </p>
 
-https://github.com/user-attachments/assets/6c2bbb16-48c9-4b07-9bc8-1b3ddfbd66b8
+https://github.com/user-attachments/assets/53912b8b-2b52-46bd-86c8-5c3d463afa75
 
 <p align="center">
   <sub><em>Automater Lite Companion Tour (1:09) — plays inline with sound · <a href="https://automater.ai/?watch=lite&utm_source=github&utm_medium=referral&utm_campaign=wingsuit-readme&utm_content=lite-film&src=github-wingsuit-readme">Open on automater.ai →</a></em></sub>
