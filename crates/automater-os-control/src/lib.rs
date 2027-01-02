@@ -23,6 +23,7 @@ pub mod native_driver;
 mod picked_app;
 pub mod platforms;
 pub mod privacy;
+pub mod qa_deliver;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(target_os = "linux")]

@@ -1144,6 +1144,7 @@ function renderAutomaterAppsTab(view: View): string {
         <div class="sp-app-actions">
           <span class="sp-app-installed-note">Installed</span>
           <button type="button" class="sp-pill-btn" data-action="destination" data-value="mini-info">More info ↗</button>
+          <button type="button" class="sp-pill-btn" data-action="destination" data-value="mini-confirm" title="Optional. Confirm this installation in your browser.">Confirm install ↗</button>
         </div>
       </article>
       <article class="sp-app-card" aria-label="Automater Lite">

@@ -10587,6 +10587,7 @@ button.overview-summary::after, .overview-tile::after {
 }
 .sp-app-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 5px;
@@ -15506,6 +15507,7 @@ button.v13-hist-row:hover {
 }
 .v13-app-tile-acts {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   margin-top: auto;

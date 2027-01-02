@@ -175,6 +175,7 @@ export type Destination =
   | 'account'
   | 'website'
   | 'downloads'
+  | 'mini-confirm'
   | 'mini-info'
   | 'lite-info'
   | 'desktop-info'

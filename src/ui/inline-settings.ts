@@ -557,6 +557,7 @@ function renderAppsPanel(view: View): { body: string; foot: string } {
           <div class="v13-app-card-status"><span class="v13-acct-badge">Running</span></div>
           <div class="v13-app-tile-acts">
             <button type="button" class="v13-set-btn" data-action="destination" data-value="mini-info">More info ↗</button>
+            <button type="button" class="v13-set-btn" data-action="destination" data-value="mini-confirm" title="Optional. Confirm this installation in your browser.">Confirm install ↗</button>
           </div>
         </article>
         <article class="v13-app-card is-lite" style="--app-art:url('/apps/lite.webp')">

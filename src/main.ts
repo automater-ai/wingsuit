@@ -5215,6 +5215,7 @@ function onClick(event: MouseEvent): void {
         || value === 'desktop'
         || value === 'lite'
         || value === 'mobile'
+        || value === 'mini-confirm'
         || value === 'mini-info'
         || value === 'lite-info'
         || value === 'desktop-info'

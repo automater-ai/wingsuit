@@ -53,6 +53,7 @@ pub enum Destination {
     Account,
     Downloads,
     MiniInfo,
+    MiniConfirm,
     LiteInfo,
     DesktopInfo,
     MobileInfo,
@@ -75,6 +76,8 @@ fn destination_url(destination: &Destination, menu: Option<DestinationMenu>) -> 
         Destination::Website => "https://automater.ai/",
         Destination::Downloads => "https://automater.ai/downloads/",
         Destination::Account => "https://account.automater.ai/",
+        // Explicit user action only. No app identifier, referral tags or device data.
+        Destination::MiniConfirm => return "https://automater.ai/downloads/?app=mini#confirm-mini".into(),
         Destination::MiniInfo => "https://automater.ai/mini/",
         Destination::LiteInfo => "https://automater.ai/lite/",
         Destination::DesktopInfo => "https://automater.ai/desktop/",
@@ -1634,9 +1637,9 @@ pub fn mini_wingsuit_triage_reply(
 pub fn mini_wingsuit_answer_questions(
     app: AppHandle,
     session_id: String,
-    answers: Vec<crate::qa_deliver::QaQuestionAnswer>,
+    answers: crate::ipc_json::IpcJson<Vec<crate::qa_deliver::QaQuestionAnswer>>,
     ask_id: Option<String>,
-) -> Result<crate::qa_deliver::QaAnswerDeliveryResult, String> {
+) -> Result<crate::ipc_json::IpcJson<crate::qa_deliver::QaAnswerDeliveryResult>, String> {
     let host = app.state::<MiniHost>();
     let res = match host.wingsuit.answer_ask_questions(&session_id, ask_id.as_deref(), &answers) {
         Some(res) => res,
@@ -1646,7 +1649,7 @@ pub fn mini_wingsuit_answer_questions(
         host.play_alert_cue(crate::speech::AlertCue::TaskDone);
     }
     emit_state(&app, &host);
-    Ok(res)
+    Ok(crate::ipc_json::IpcJson(res))
 }
 
 /// Test the saved TypeSafe Jev (or OpenRouter `sk-or-`) BYOK key against `/v1/systemone`.
@@ -1822,6 +1825,15 @@ mod tests {
         assert_eq!(
             build_lite_open_url(Some("home"), Some(&too_long)).unwrap(),
             "automater-lite://open?tab=home"
+        );
+    }
+
+    #[test]
+    fn mini_confirmation_is_a_voluntary_untagged_browser_link() {
+        let parsed: Destination = serde_json::from_str(r#""mini-confirm""#).unwrap();
+        assert_eq!(
+            destination_url(&parsed, None),
+            "https://automater.ai/downloads/?app=mini#confirm-mini"
         );
     }
 
